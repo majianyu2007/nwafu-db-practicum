@@ -189,3 +189,21 @@ $ ("student_id", "course_id") -> {"score", "enroll_time"} $
   ),
   caption: [概念模型 E-R 图占位示例],
 ) <fig-sample-er>
+
+// 学术规范顺序（GB/T 7714）：正文章节 -> 参考文献 -> 附录
+#pagebreak()
+#heading(numbering: none)[参考文献]
+
+#[
+  #set par(first-line-indent: 0pt, hanging-indent: 2em, leading: 0.7em, spacing: 0.55em)
+  [1] 王珊, 杜小勇, 陈红. 数据库系统概论[M]. 6版. 北京: 高等教育出版社, 2023.
+  [2] Oracle Corporation. Oracle Database SQL Language Reference, 19c[EB/OL]. [2026-12-26]. https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/index.html.
+]
+
+#pagebreak()
+#heading(numbering: none)[附录 A 补充图表与说明]
+
+#[
+  #set par(first-line-indent: 2em)
+  正文与图注须使用客观学术设计陈述，严禁出现修订变更日志口吻（如“已拆分”“已补齐”“已解除 NOT NULL”“消除假双线”）或规格文件内部字段名。宽幅补充图可调用 `landscape-figure-page(...)` 独立置于横版页。
+]

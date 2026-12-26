@@ -1414,7 +1414,7 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
 
     tracker = _TrackReservation(min_pitch=_MIN_TRACK_PITCH)
     min_route_x = (left_margin + header_w + _SWIMLANE_BORDER_PAD) if use_lanes else 18.0
-    min_route_y = (top_start - 18.0) if title else 16.0
+    min_route_y = (top_start + 8.0) if use_lanes else ((top_start - 18.0) if title else 16.0)
     lane_dividers_y = [ln.bottom for ln in lane_nodes[:-1]]
     all_tfd_nodes = list(nodes_by_uid.values())
 
@@ -1440,7 +1440,11 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
 
     # Place labels cleanly away from all nodes, swimlane header strip, other labels, and other wires
     node_boxes = [_node_box(n, pad=0.0) for n in all_tfd_nodes]
-    header_forbidden = [(left_margin, 0.0, left_margin + header_w, 1e6)] if use_lanes else []
+    header_forbidden = (
+        [(left_margin, 0.0, left_margin + header_w, 1e6), (0.0, 0.0, 1e6, top_start + 2.0)]
+        if use_lanes
+        else []
+    )
     placed_labels: list[tuple[float, float, float, float]] = []
     pair_seen: dict[tuple[str, str], int] = defaultdict(int)
     edges: list[EdgeConnector] = []

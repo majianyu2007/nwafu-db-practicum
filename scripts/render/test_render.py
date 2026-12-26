@@ -672,6 +672,64 @@ class TestRenderTables(unittest.TestCase):
             tpath.write_text(typ_src, encoding="utf-8")
             _assert_typst_compiles_cleanly(self, tpath, Path(tmp) / "dd_widths.pdf")
 
+    def test_relation_constraints_deduplicated_across_bool_and_manual(self) -> None:
+        if str(RENDER_DIR) not in sys.path:
+            sys.path.insert(0, str(RENDER_DIR))
+        import render_tables as rt  # noqa: PLC0415
+
+        raw_rel = {
+            "relations": [
+                {
+                    "name": "EXPIRY_REMINDER",
+                    "description": "到期提醒",
+                    "attributes": ["RemindId", "CardNo", "RemindType", "RemindDate"],
+                    "primary_key": ["RemindId"],
+                    "foreign_keys": [
+                        {"columns": ["CardNo"], "ref_table": "MEMBER_CARD", "ref_columns": ["CardNo"]}
+                    ],
+                    "unique_keys": [["CardNo", "RemindType", "RemindDate"]],
+                    "column_specs": {
+                        "RemindId": {"type": "NUMBER(10)", "nullable": False, "constraints": ["PK", "NOT NULL"]},
+                        "CardNo": {
+                            "type": "CHAR(11)",
+                            "nullable": False,
+                            "constraints": "FK -> MEMBER_CARD(CardNo)、UK(CardNo, RemindType, RemindDate)、NOT NULL",
+                        },
+                        "RemindType": {
+                            "type": "VARCHAR2(20)",
+                            "nullable": False,
+                            "check": "RemindType IN ('提前7天','提前3天','已到期')",
+                            "constraints": [
+                                "NOT NULL",
+                                "UK(CardNo, RemindType, RemindDate)",
+                                "CHECK (RemindType IN ('提前7天','提前3天','已到期'))",
+                            ],
+                        },
+                        "RemindDate": {
+                            "type": "DATE",
+                            "nullable": False,
+                            "constraints": "UQ(CardNo,RemindDate,RemindType), not null",
+                        },
+                    },
+                    "functional_dependencies": [
+                        {"lhs": ["RemindId"], "rhs": ["CardNo", "RemindType", "RemindDate"]},
+                        {"lhs": ["CardNo", "RemindType", "RemindDate"], "rhs": ["RemindId"]},
+                    ],
+                }
+            ]
+        }
+        typ_out = rt.render_relations_typst(raw_rel, [], dd=None)
+        md_out = rt.render_relations_markdown(raw_rel, [], dd=None)
+        for out_name, text in (("typst", typ_out), ("markdown", md_out)):
+            for line in text.splitlines():
+                if "RemindId" in line or "CardNo" in line or "RemindType" in line or "RemindDate" in line:
+                    if "table" in line or line.startswith("    (") or line.startswith("| `"):
+                        self.assertLessEqual(line.count("NOT NULL"), 1, f"{out_name} duplicate NOT NULL: {line}")
+                        self.assertLessEqual(line.count("CHECK"), 1, f"{out_name} duplicate CHECK: {line}")
+                        self.assertLessEqual(line.count("FK"), 1, f"{out_name} duplicate FK: {line}")
+                        self.assertLessEqual(line.count("UK("), 1, f"{out_name} duplicate UK(: {line}")
+                        self.assertLessEqual(line.count("PK"), 1, f"{out_name} duplicate PK: {line}")
+
 
 if __name__ == "__main__":
     unittest.main()

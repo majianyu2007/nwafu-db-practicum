@@ -396,7 +396,7 @@ setlocal
 chcp {spec['chcp']} >nul
 set "NLS_LANG={spec['nls_lang']}"
 set "DEFAULT_CONN={service}"
-REM Oracle 19c user-mode backup script (matches references/official-docs/oracle-import-export.md)
+REM Oracle 19c user-mode backup script (exp utility)
 REM Passwords are entered interactively and are never stored on disk.
 
 set "DB_USER="
@@ -434,7 +434,7 @@ setlocal
 chcp {spec['chcp']} >nul
 set "NLS_LANG={spec['nls_lang']}"
 set "DEFAULT_CONN={service}"
-REM Oracle 19c cross-user restore script (matches references/official-docs/oracle-import-export.md)
+REM Oracle 19c cross-user restore script (imp utility)
 REM Passwords are entered interactively and are never stored on disk.
 REM Equivalent to answering "yes" at interactive step 6 (ignore=y) and step 9 (full=y).
 

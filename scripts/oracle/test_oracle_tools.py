@@ -118,6 +118,10 @@ class TestOracleValidatorPositive(unittest.TestCase):
             imp_bat = (utf8_dir / "imp_restore.bat").read_text(encoding="ascii")
             self.assertIn('owner="%DB_USER%"', exp_bat)
             self.assertIn("full=y ignore=y", imp_bat)
+            self.assertNotIn("references/", exp_bat)
+            self.assertNotIn("references/", imp_bat)
+            self.assertNotIn("oracle-import-export.md", exp_bat)
+            self.assertNotIn("oracle-import-export.md", imp_bat)
 
     def test_insert_all_row_counting(self) -> None:
         with tempfile.TemporaryDirectory() as td:

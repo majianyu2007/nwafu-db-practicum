@@ -1504,12 +1504,14 @@ def _route_orthogonal_reserved(
     tracker: _TrackReservation,
     *,
     boundary_box: tuple[float, float, float, float] | None = None,
+    hard_boxes: list[tuple[float, float, float, float]] | None = None,
 ) -> list[tuple[float, float]]:
     """Strict obstacle-avoiding orthogonal A* router with parallel-track separation.
 
-    Guarantees no routed segment penetrates any non-endpoint process/store/external box
-    or runs back across its own endpoint boxes.
+    Guarantees no routed segment penetrates any non-endpoint process/store/external box,
+    hard obstacle (such as a parent process boundary title bar), or its own endpoint boxes.
     """
+    extra_hard = list(hard_boxes) if hard_boxes else []
     bx, by = src.cpoint_world(from_cp)
     ex, ey = dst.cpoint_world(to_cp)
 
@@ -1525,7 +1527,7 @@ def _route_orthogonal_reserved(
     def _best_stub(pt: tuple[float, float], dxy: tuple[float, float], own_box: tuple[float, float, float, float]) -> tuple[float, float]:
         for ln in (22.0, 15.0, 10.0, 6.0):
             cand = (pt[0] + dxy[0] * ln, pt[1] + dxy[1] * ln)
-            if not any(_segment_hits_box(pt, cand, ob) for ob in other_boxes):
+            if not any(_segment_hits_box(pt, cand, ob) for ob in other_boxes + extra_hard):
                 if not _segment_hits_box(pt, cand, own_box):
                     return cand
         return (pt[0] + dxy[0] * 10.0, pt[1] + dxy[1] * 10.0)
@@ -1537,13 +1539,13 @@ def _route_orthogonal_reserved(
     if src_side in ("left", "right") and dst_side in ("left", "right") and abs(by - ey) < 1.5:
         if (bx < ex and src_side == "right" and dst_side == "left") or (bx > ex and src_side == "left" and dst_side == "right"):
             pts = [(bx, by), (ex, ey)]
-            if not _segment_crosses_any(pts, other_boxes) and not tracker._conflicts(tracker.h_tracks, by, bx, ex):
+            if not _segment_crosses_any(pts, other_boxes + extra_hard) and not tracker._conflicts(tracker.h_tracks, by, bx, ex):
                 tracker.register_polyline(pts)
                 return pts
     if src_side in ("top", "bottom") and dst_side in ("top", "bottom") and abs(bx - ex) < 1.5:
         if (by < ey and src_side == "bottom" and dst_side == "top") or (by > ey and src_side == "top" and dst_side == "bottom"):
             pts = [(bx, by), (ex, ey)]
-            if not _segment_crosses_any(pts, other_boxes) and not tracker._conflicts(tracker.v_tracks, bx, by, ey):
+            if not _segment_crosses_any(pts, other_boxes + extra_hard) and not tracker._conflicts(tracker.v_tracks, bx, by, ey):
                 tracker.register_polyline(pts)
                 return pts
 
@@ -1559,13 +1561,13 @@ def _route_orthogonal_reserved(
     xs_raw: list[float] = [bx, ex, sp[0], ep[0], (bx + ex) * 0.5]
     ys_raw: list[float] = [by, ey, sp[1], ep[1], (by + ey) * 0.5]
 
-    for ob in other_boxes + [src_inner, dst_inner]:
+    for ob in other_boxes + extra_hard + [src_inner, dst_inner]:
         l, t, r, b = ob
         xs_raw.extend([l - 12.0, l - 26.0, l - 40.0, r + 12.0, r + 26.0, r + 40.0, (l + r) * 0.5])
         ys_raw.extend([t - 12.0, t - 26.0, t - 40.0, b + 12.0, b + 26.0, b + 40.0, (t + b) * 0.5])
 
     # Add midpoint corridors between sorted X/Y box edges (great for running cleanly between stacks)
-    all_boxes = other_boxes + [src_inner, dst_inner]
+    all_boxes = other_boxes + extra_hard + [src_inner, dst_inner]
     bx_edges = sorted({ob[0] for ob in all_boxes} | {ob[2] for ob in all_boxes})
     by_edges = sorted({ob[1] for ob in all_boxes} | {ob[3] for ob in all_boxes})
     for a, b in zip(bx_edges, bx_edges[1:]):
@@ -1707,12 +1709,15 @@ def _route_orthogonal_reserved(
         full.extend([ep, (ex, ey)])
         return _simplify_polyline(full)
 
-    # First pass: strict zero penetration with endpoint boxes + inflated non-endpoint boxes
-    pts = _run_astar(other_boxes + [src_inner, dst_inner])
+    # First pass: strict zero penetration with endpoint boxes + inflated non-endpoint boxes + hard obstacles
+    pts = _run_astar(other_boxes + extra_hard + [src_inner, dst_inner])
     if pts is None:
-        # Second pass: shrink obstacle padding slightly if grid gaps are narrow
+        # Second pass: shrink obstacle padding slightly if grid gaps are narrow, keeping hard obstacles intact
         tighter = [(ob[0] + 6.0, ob[1] + 6.0, ob[2] - 6.0, ob[3] - 6.0) for ob in other_boxes]
-        pts = _run_astar(tighter + [src_inner, dst_inner])
+        pts = _run_astar(tighter + extra_hard + [src_inner, dst_inner])
+    if pts is None:
+        # Third pass: relax extra_hard padding if still stuck (never drop title box itself)
+        pts = _run_astar(extra_hard + [src_inner, dst_inner])
     if pts is None:
         # Last resort: pure L-bend avoiding crash
         pts = [(bx, by), (sp[0], by), (sp[0], ep[1]), (ep[0], ep[1]), (ex, ey)]
@@ -2034,6 +2039,7 @@ def _layout_multi_rank_dfd(
     node_boxes = [(n.left, n.top, n.right, n.bottom) for n in nodes_by_uid.values()]
     boundary_box: tuple[float, float, float, float] | None = None
     boundary_strips: list[tuple[float, float, float, float]] = []
+    boundary_title_obstacles: list[tuple[float, float, float, float]] = []
     if boundary_node is not None:
         bl, bt, br, bb = boundary_node.left, boundary_node.top, boundary_node.right, boundary_node.bottom
         boundary_box = (bl, bt, br, bb)
@@ -2043,6 +2049,10 @@ def _layout_multi_rank_dfd(
             (bl - 5.0, bt, bl + 5.0, bb),
             (br - 5.0, bt, br + 5.0, bb),
         ]
+        if boundary_node.label:
+            bt_w = estimate_text_width(boundary_node.label, boundary_node.font_size)
+            # Match svg_writer.py anchored at (bl + 14, bt + 16), plus generous clearance
+            boundary_title_obstacles.append((bl + 6.0, bt - 4.0, bl + 14.0 + bt_w + 10.0, bt + 28.0))
 
     # Pick clean port sides based on relative position + shadowed-store check so
     # vertical P<->S stacks (e.g. P2.2 -> S1, S2, S6) enter secondary stores from the side!
@@ -2122,7 +2132,9 @@ def _layout_multi_rank_dfd(
             if n.uid not in (u, v)
         ]
         pts = _route_orthogonal_reserved(
-            nu, nv, from_cp, to_cp, src_s, dst_s, other_boxes, tracker, boundary_box=boundary_box,
+            nu, nv, from_cp, to_cp, src_s, dst_s, other_boxes, tracker,
+            boundary_box=boundary_box,
+            hard_boxes=boundary_title_obstacles,
         )
         routed_items.append((f_idx, f, u, v, from_cp, to_cp, pts))
 

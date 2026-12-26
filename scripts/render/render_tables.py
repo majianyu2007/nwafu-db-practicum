@@ -1229,6 +1229,75 @@ def _collect_unique_maps(rel: dict[str, Any]) -> tuple[set[str], dict[str, list[
     return single_uk, composite_uk_notes
 
 
+def _split_constraint_tokens(text: str) -> list[str]:
+    """Split a compound constraint string on top-level separators without breaking parens."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch in "(（":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")）":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif depth == 0 and ch in "、,，;；":
+            tok = "".join(buf).strip()
+            if tok and tok not in ("—", "-"):
+                tokens.append(tok)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail and tail not in ("—", "-"):
+        tokens.append(tail)
+    return tokens
+
+
+def _canonical_constraint_key(token: str) -> str:
+    """Normalize a single constraint token so equivalent declarations deduplicate cleanly."""
+    t = re.sub(r"\s+", " ", token.strip())
+    t = t.replace("（", "(").replace("）", ")")
+    t = t.replace("->", "→").replace("=>", "→")
+    t = re.sub(r"\s*→\s*", " → ", t)
+    t = re.sub(r"\s*,\s*", ",", t)
+    t = re.sub(r"\(\s+", "(", t)
+    t = re.sub(r"\s+\)", ")", t)
+    up = t.upper()
+    if up in ("PRIMARY KEY", "PK"):
+        return "PK"
+    if up in ("NOT NULL", "NN", "NON-NULL", "非空"):
+        return "NOT NULL"
+    if up in ("UNIQUE", "UQ", "UK", "唯一"):
+        return "UNIQUE"
+    if up.startswith("CHECK("):
+        return "CHECK " + up[5:]
+    if up.startswith("CHECK "):
+        return "CHECK " + up[6:].strip()
+    if up.startswith("UK(") or up.startswith("UQ(") or up.startswith("UNIQUE("):
+        inner = up[up.index("("):]
+        return "UK" + inner
+    if up.startswith("FK → ") or up.startswith("FK→"):
+        return "FK → " + re.sub(r"^FK\s*→\s*", "", up)
+    if up.startswith("DEFAULT "):
+        return "DEFAULT " + up[8:].strip()
+    return up
+
+
+def _dedup_constraint_tokens(tokens: list[str]) -> list[str]:
+    """Expand compound constraint strings and deduplicate PK/FK/NOT NULL/UK/CHECK/DEFAULT."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in tokens:
+        for tok in _split_constraint_tokens(str(raw)):
+            key = _canonical_constraint_key(tok)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append(tok)
+    return out
+
+
 def _format_constraints_and_meta(
     col: str,
     rel: dict[str, Any],
@@ -1260,8 +1329,7 @@ def _format_constraints_and_meta(
         tokens.append(uk_note)
 
     if col_meta.get("nullable") is False or (col in pk_set and col_meta.get("nullable") is not True):
-        if "NOT NULL" not in tokens:
-            tokens.append("NOT NULL")
+        tokens.append("NOT NULL")
 
     if col_meta.get("default") is not None and str(col_meta["default"]).strip() != "":
         tokens.append(f"DEFAULT {str(col_meta['default']).strip()}")
@@ -1277,18 +1345,26 @@ def _format_constraints_and_meta(
         elif str(extra_constraint).strip():
             tokens.append(str(extra_constraint).strip())
 
+    deduped = _dedup_constraint_tokens(tokens)
+    seen_keys = {_canonical_constraint_key(t) for t in deduped}
+
     # Append DD `range` constraint hint only when not already superseded by column_specs
     if di_row is not None and not col_meta.get("check") and not extra_constraint:
         rng = _clean_text(di_row.get("range"), empty="")
         if rng and rng not in ("—", "-"):
-            if "非空" in rng and col_meta.get("nullable") is not True and "NOT NULL" not in tokens:
-                tokens.append("NOT NULL")
-            if "唯一" in rng and "PK" not in tokens and "UNIQUE" not in tokens and col not in fk_by_col:
-                tokens.append("UNIQUE")
+            if "非空" in rng and col_meta.get("nullable") is not True and "NOT NULL" not in seen_keys:
+                deduped.append("NOT NULL")
+                seen_keys.add("NOT NULL")
+            if "唯一" in rng and "PK" not in seen_keys and "UNIQUE" not in seen_keys and col not in fk_by_col:
+                deduped.append("UNIQUE")
+                seen_keys.add("UNIQUE")
             if re.search(r"[<>=]", rng):
-                tokens.append(f"CHECK ({rng})")
+                chk_tok = f"CHECK ({rng})"
+                if _canonical_constraint_key(chk_tok) not in seen_keys:
+                    deduped.append(chk_tok)
+                    seen_keys.add(_canonical_constraint_key(chk_tok))
 
-    constraints = "、".join(dict.fromkeys(tokens)) if tokens else "—"
+    constraints = "、".join(_dedup_constraint_tokens(deduped)) if deduped else "—"
 
     desc = (
         col_meta.get("description")

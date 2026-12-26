@@ -557,6 +557,147 @@ class TestEdrawRound2Fixes(unittest.TestCase):
             self.assertIsNotNone(blk)
             self.assertIn("#FDE68A", blk.group(1))
 
+    def test_dfd_l2_boundary_title_box_not_pierced(self) -> None:
+        # Mirror P1/P2 topologies where top-mounted stores sit directly above the parent title bar
+        p1_spec = {
+            "title": "会员办卡与签到管理细化（2层图——P1）",
+            "page_name": "第二层——P1",
+            "boundary": {"id": "P1", "label": "P1 会员办卡与签到管理"},
+            "externals": [{"id": "E1", "name": "会员", "side": "left"}, {"id": "E3", "name": "前台", "side": "left"}],
+            "processes": [
+                {"id": "P1.1", "name": "办理开卡与变更"},
+                {"id": "P1.2", "name": "处理储值充值与流水"},
+                {"id": "P1.3", "name": "登记访客单次体验"},
+                {"id": "P1.4", "name": "核验到店刷卡签到"},
+            ],
+            "stores": [
+                {"id": "S1", "name": "会员与卡种档案", "inside_boundary": False},
+                {"id": "S2", "name": "充值与消费流水", "inside_boundary": False},
+                {"id": "S3", "name": "访客体验记录", "inside_boundary": False},
+                {"id": "S4", "name": "到店签到记录", "inside_boundary": False},
+            ],
+            "flows": [
+                {"id": "F1", "from": "E1", "to": "P1.1", "label": "办卡申请"},
+                {"id": "F48", "from": "P1.1", "to": "P1.2", "label": "开卡指令"},
+                {"id": "F19", "from": "P1.1", "to": "S1", "label": "会员写入"},
+                {"id": "F21", "from": "P1.2", "to": "S2", "label": "充值流水"},
+                {"id": "F2", "from": "P1.2", "to": "E1", "label": "消费回执"},
+                {"id": "F7", "from": "E3", "to": "P1.3", "label": "访客登记"},
+                {"id": "F22", "from": "P1.3", "to": "S3", "label": "体验明细"},
+                {"id": "F8", "from": "P1.3", "to": "E3", "label": "体验凭证"},
+                {"id": "F3", "from": "E1", "to": "P1.4", "label": "刷卡签到"},
+                {"id": "F20", "from": "S1", "to": "P1.4", "label": "卡效校验"},
+                {"id": "F23", "from": "P1.4", "to": "S4", "label": "签到流水"},
+                {"id": "F4", "from": "P1.4", "to": "E1", "label": "签到反馈"},
+            ],
+        }
+        p2_spec = {
+            "title": "课程售卖与预约消课管理细化（2层图——P2）",
+            "page_name": "第二层——P2",
+            "boundary": {"id": "P2", "label": "P2 课程售卖与预约消课管理"},
+            "externals": [{"id": "E1", "name": "会员", "side": "left"}, {"id": "E2", "name": "教练", "side": "right"}],
+            "processes": [
+                {"id": "P2.1", "name": "发布课程与排课"},
+                {"id": "P2.2", "name": "办理课程售卖"},
+                {"id": "P2.3", "name": "处理线上预约"},
+                {"id": "P2.4", "name": "核验上课签到与消课"},
+            ],
+            "stores": [
+                {"id": "S1", "name": "会员与卡种档案", "inside_boundary": False},
+                {"id": "S2", "name": "充值与消费流水", "inside_boundary": False},
+                {"id": "S5", "name": "课程与排课档案", "inside_boundary": False},
+                {"id": "S6", "name": "课程售卖与购课记录", "inside_boundary": False},
+                {"id": "S7", "name": "预约与消课记录", "inside_boundary": False},
+                {"id": "S8", "name": "教练排班档案", "inside_boundary": False},
+            ],
+            "flows": [
+                {"id": "F9", "from": "E2", "to": "P2.1", "label": "排课申请"},
+                {"id": "F27", "from": "S8", "to": "P2.1", "label": "可用排班"},
+                {"id": "F28", "from": "P2.1", "to": "S5", "label": "排课写入"},
+                {"id": "F49", "from": "P2.1", "to": "P2.4", "label": "签到通知"},
+                {"id": "F5", "from": "E1", "to": "P2.2", "label": "购课请求"},
+                {"id": "F24", "from": "S1", "to": "P2.2", "label": "余额核验"},
+                {"id": "F25", "from": "P2.2", "to": "S1", "label": "扣款更新"},
+                {"id": "F26", "from": "P2.2", "to": "S2", "label": "购课流水"},
+                {"id": "F30", "from": "P2.2", "to": "S6", "label": "订单写入"},
+                {"id": "F50", "from": "P2.2", "to": "P2.3", "label": "资格转发"},
+                {"id": "F29", "from": "S5", "to": "P2.3", "label": "余量查询"},
+                {"id": "F31", "from": "S6", "to": "P2.3", "label": "课时核验"},
+                {"id": "F16", "from": "P2.3", "to": "E1", "label": "预约回执"},
+                {"id": "F51", "from": "P2.3", "to": "P2.4", "label": "签到清单"},
+                {"id": "F33", "from": "S7", "to": "P2.4", "label": "预约核验"},
+                {"id": "F32", "from": "P2.4", "to": "S7", "label": "消课写入"},
+                {"id": "F17", "from": "P2.4", "to": "E2", "label": "消课回执"},
+            ],
+        }
+        for spec in (p1_spec, p2_spec):
+            page = build_dfd_page(spec)
+            self.assertEqual(page.errors, [])
+            bnode = next(n for n in page.nodes if n.kind == "dfd_boundary")
+            bt_w = estimate_text_width(bnode.label, bnode.font_size)
+            title_box = (bnode.left + 8.0, bnode.top, bnode.left + 14.0 + bt_w + 4.0, bnode.top + 24.0)
+            for e in page.edges:
+                for p0, p1 in zip(e.points, e.points[1:]):
+                    self.assertFalse(
+                        _segment_hits_box(p0, p1, title_box),
+                        f"{spec['page_name']}: edge {e.label} ({p0}->{p1}) pierces boundary title box {title_box}",
+                    )
+
+    def test_tfd_routes_stay_inside_top_swimlane_boundary(self) -> None:
+        spec = {
+            "title": "设备登记与故障报修业务流程图（TFD-3）",
+            "page_name": "TFD-3",
+            "roles": [
+                {"id": "ops", "name": "前台与运营人员"},
+                {"id": "maint", "name": "设备维修人员"},
+                {"id": "mgr", "name": "管理层"},
+            ],
+            "nodes": [
+                {"id": "A1", "type": "action", "role": "ops", "name": "采购设备建档"},
+                {"id": "L1", "type": "ledger", "role": "ops", "code": "S9", "name": "设备档案"},
+                {"id": "A2", "type": "action", "role": "ops", "name": "巡检登记故障"},
+                {"id": "L2", "type": "ledger", "role": "ops", "code": "S11", "name": "维修工单记录"},
+                {"id": "D1", "type": "document", "role": "ops", "name": "故障报修派单"},
+                {"id": "A3", "type": "action", "role": "maint", "name": "接单检修设备"},
+                {"id": "Q1", "type": "decision", "role": "maint", "name": "修复合格？"},
+                {"id": "A4", "type": "action", "role": "maint", "name": "反馈完工记录"},
+                {"id": "A5", "type": "action", "role": "maint", "name": "申请报废停用"},
+                {"id": "A6", "type": "action", "role": "ops", "name": "验收更新状态"},
+                {"id": "C1", "type": "card", "role": "mgr", "name": "设备完好率报表"},
+            ],
+            "flows": [
+                {"from": "A1", "to": "L1"},
+                {"from": "A2", "to": "D1"},
+                {"from": "A2", "to": "L1", "dashed": True, "label": "状态置维修中"},
+                {"from": "A2", "to": "L2", "dashed": True, "label": "新建工单"},
+                {"from": "D1", "to": "A3", "label": "派单"},
+                {"from": "A3", "to": "Q1"},
+                {"from": "Q1", "to": "A4", "label": "已修复"},
+                {"from": "Q1", "to": "A5", "label": "需报废"},
+                {"from": "A4", "to": "A6"},
+                {"from": "A5", "to": "A6"},
+                {"from": "A6", "to": "L1", "label": "更新状态"},
+                {"from": "A6", "to": "L2", "dashed": True, "label": "工单结单"},
+                {"from": "L1", "to": "C1", "dashed": True, "label": "设备汇总"},
+                {"from": "L2", "to": "C1", "dashed": True, "label": "报修统计"},
+            ],
+        }
+        page = build_tfd_page(spec)
+        self.assertEqual(page.errors, [])
+        lanes = [n for n in page.nodes if n.kind == "tfd_lane"]
+        top_lane_y = min(ln.top for ln in lanes)
+        for e in page.edges:
+            for x, y in e.points:
+                self.assertGreaterEqual(
+                    y, top_lane_y + 1.0,
+                    f"TFD edge {e.from_uid}->{e.to_uid} ({e.label}) escaped above top swimlane ({y:.1f} < {top_lane_y:.1f})",
+                )
+            if e.label_pos is not None:
+                self.assertGreaterEqual(
+                    e.label_pos[1], top_lane_y + 4.0,
+                    f"TFD label '{e.label}' escaped above top swimlane ({e.label_pos[1]:.1f} < {top_lane_y:.1f})",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
