@@ -35,7 +35,7 @@
 
 ### 模块二：概念结构设计
 - **自底向上两步法**：先按业务模块画**分 E-R 图**，再消除**属性冲突、命名冲突、结构冲突**及不必要冗余（保留效率冗余须说明理由并配约束/触发器维护），合成为**全局 E-R 图**。
-- **符号规范**：矩形=实体、椭圆=属性（主码加下划线）、菱形=联系（标 `1:1`/`1:n`/`m:n` 与方向，勿漏联系属性）。实体多时全局图画骨架，属性单列表。
+- **符号规范**：矩形=实体、椭圆=属性（主码加下划线）、菱形=联系（标 `1:1`/`1:n`/`m:n` 与方向，勿漏联系属性）。实体多时全局图画骨架，属性单列表。全局 E-R 须全部连通（禁零联系孤立实体）；禁止把签到/消课等属性机械拆成 1:1 流水链实体。
 - **参考与工具**：[`../official-docs/ch07-database-design-slides.md`](../official-docs/ch07-database-design-slides.md)（§2）、[`../edraw/README.md`](../edraw/README.md)（`--mode er`）、[`附录教务样例`](../textbook/chapters/appendix-高校本科教务管理ER与关系模式.md)。
 
 ### 模块三：逻辑与物理结构设计
@@ -48,12 +48,12 @@
 
 ### 模块四：Oracle 19c 数据库实施
 语法与 PL/SQL Developer 排错口径见 [`../course-notes/README.md`](../course-notes/README.md#三nwafu-课堂-oracle-19c-与-plsql-developer-口径备忘)。必须落地 6 类交付物：
-1. **表与三类完整性约束**：显式命名 `CONSTRAINT`（`PK`/`FK`/`NOT NULL`/`UNIQUE`/`CHECK`/`DEFAULT`）；
+1. **表与三类完整性约束**：显式命名 `CONSTRAINT`（`PK`/`FK`/`NOT NULL`/`UNIQUE`/`CHECK`/`DEFAULT`），标识符 ≤ 30 字符，补齐中文 `COMMENT ON TABLE/COLUMN`；中文列显式用 `VARCHAR2(n CHAR)` 或确保 `AL32UTF8` 字节余量充足；禁止为躲多行查询而给订单表误加过严约束（如 `UNIQUE(CardNo)` 限制一卡一单）。
 2. **真实原始数据**：符合业务语境，**每表 10–20 行**（禁用 `user1`/`test`/`张三`/`李四`），先父后子插入，日期用 `TO_DATE`，末尾显式 `COMMIT;`；
-3. **索引**：`CREATE [UNIQUE] INDEX ...`；
-4. **视图**：`CREATE OR REPLACE VIEW ... [WITH CHECK OPTION]` 并验证；
+3. **索引与序列**：`CREATE [UNIQUE] INDEX ...`；自动生成主键/单号须用 `SEQUENCE.NEXTVAL` 或 `IDENTITY`（禁 `COUNT(*)+1`/`MAX(...)+1`）；
+4. **视图**：`CREATE OR REPLACE VIEW ... [WITH CHECK OPTION]`（`GROUP BY` 表达式与 `SELECT`/`ORDER BY` 严格一致防 `ORA-00979`，视图内勿无故写 `ORDER BY`）；
 5. **存储过程**：覆盖 `IN`/`OUT`、游标、`EXCEPTION` 与事务控制；
-6. **触发器**：改本表列值必须用 `BEFORE ... FOR EACH ROW` 赋 `:NEW`。
+6. **触发器**：改本表列值必须用 `BEFORE ... FOR EACH ROW` 赋 `:NEW`；测试脚本 `04_verify.sql` 用 `SAVEPOINT` / `ROLLBACK TO` 安全回滚测试数据。
 
 校验与打包见 [`../oracle/README.md`](../oracle/README.md)（`validate_oracle_sql.py` + `package_sql.py --encoding both`）；`exp`/`imp` 备份迁移见 [`../official-docs/oracle-import-export.md`](../official-docs/oracle-import-export.md)（导入时“忽略创建错误”与“导入整个导出文件”均答 `yes`），并保留纯文本 `.sql` 脚本。
 

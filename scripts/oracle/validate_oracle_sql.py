@@ -276,6 +276,8 @@ class BundleSummary:
     index_defs: list[IndexDef] = field(default_factory=list)
     insert_rows: list[InsertRow] = field(default_factory=list)
     next_insert_seq: int = 0
+    comment_count: int = 0
+    sequences: list[str] = field(default_factory=list)
 
 
 def _norm_ident(raw: str) -> str:
@@ -1083,6 +1085,370 @@ def _check_trigger_body(filename: str, unit: SqlUnit) -> list[Issue]:
     return issues
 
 
+RE_AGG_FUNCS = re.compile(
+    r"\b(?:COUNT|SUM|AVG|MIN|MAX|LISTAGG|MEDIAN|STDDEV|STDDEV_POP|STDDEV_SAMP|VARIANCE|VAR_POP|VAR_SAMP|FIRST_VALUE|LAST_VALUE|WM_CONCAT)\s*\(",
+    flags=re.IGNORECASE,
+)
+
+RE_CLAUSE_KW = re.compile(
+    r"\b(?:SELECT|FROM|WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|FETCH|OFFSET|UNION|INTERSECT|MINUS)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _check_ident_len(
+    issues: list[Issue],
+    kind: str,
+    name: str,
+    filename: str,
+    line: int,
+) -> None:
+    """ORC-D16: warn on identifiers > 30 chars for classic Oracle compatibility."""
+    if name and name != "<UNKNOWN>" and len(name) > 30:
+        issues.append(
+            Issue(
+                severity="WARNING",
+                code="ORC-D16",
+                file=filename,
+                line=line,
+                message=f"{kind} identifier `{name}` is {len(name)} chars (> 30), violating classic Oracle identifier length limit.",
+                hint="Shorten the identifier to <= 30 characters for compatibility with Oracle 11g/12.1 and classic course standards.",
+            )
+        )
+
+
+def _find_top_level_clauses(query: str) -> dict[str, tuple[int, int]]:
+    """Locate top-level SELECT/FROM/WHERE/GROUP BY/HAVING/ORDER BY/FETCH spans in a query."""
+    # Blank out anything inside parentheses while preserving character offsets.
+    flat_chars: list[str] = []
+    depth = 0
+    for ch in query:
+        if ch == "(":
+            depth += 1
+            flat_chars.append(" ")
+        elif ch == ")":
+            if depth > 0:
+                depth -= 1
+            flat_chars.append(" ")
+        elif depth > 0:
+            flat_chars.append("\n" if ch == "\n" else " ")
+        else:
+            flat_chars.append(ch)
+    flat = "".join(flat_chars)
+
+    hits: list[tuple[str, int, int]] = []
+    for m in RE_CLAUSE_KW.finditer(flat):
+        kw = re.sub(r"\s+", " ", m.group(0).upper())
+        # Stop scanning top-level clauses once a set operator begins a new branch
+        if kw in ("UNION", "INTERSECT", "MINUS") and hits:
+            hits.append(("__END__", m.start(), m.end()))
+            break
+        hits.append((kw, m.start(), m.end()))
+
+    spans: dict[str, tuple[int, int]] = {}
+    for idx, (kw, _s, body_start) in enumerate(hits):
+        if kw == "__END__":
+            break
+        body_end = hits[idx + 1][1] if idx + 1 < len(hits) else len(query)
+        # Keep the first SELECT / GROUP BY / ORDER BY in the primary query block
+        if kw not in spans:
+            spans[kw] = (body_start, body_end)
+    return spans
+
+
+def _mask_balanced_calls(expr: str, pattern: re.Pattern[str]) -> str:
+    """Replace matched function calls `FUNC(...)` (and optional `WITHIN GROUP (...)`/`OVER (...)`) with spaces."""
+    out = list(expr)
+    pos = 0
+    while True:
+        m = pattern.search(expr, pos)
+        if not m:
+            break
+        open_idx = m.end() - 1
+        close_idx = _extract_matching_paren(expr, open_idx)
+        if close_idx == -1:
+            pos = m.end()
+            continue
+        end_idx = close_idx + 1
+        # Also consume optional WITHIN GROUP (...) / OVER (...)
+        while True:
+            tail_m = re.match(r"\s*(?:WITHIN\s+GROUP|OVER)\s*\(", expr[end_idx:], flags=re.IGNORECASE)
+            if not tail_m:
+                break
+            t_open = end_idx + tail_m.end() - 1
+            t_close = _extract_matching_paren(expr, t_open)
+            if t_close == -1:
+                break
+            end_idx = t_close + 1
+        for k in range(m.start(), end_idx):
+            if out[k] != "\n":
+                out[k] = " "
+        pos = end_idx
+    return "".join(out)
+
+
+def _norm_expr_ws(s: str) -> str:
+    return re.sub(r"\s+", "", s).upper()
+
+
+def _strip_select_alias(item: str) -> str:
+    """Remove trailing `AS alias` or bare `alias` from a SELECT projection item."""
+    s = item.strip()
+    m_as = re.search(r"\bAS\s+(?:\"[^\"]+\"|[A-Za-z][A-Za-z0-9_$#]*)\s*$", s, flags=re.IGNORECASE)
+    if m_as:
+        return s[: m_as.start()].strip()
+    # Trailing bare alias after ')' or identifier/literal (not preceded by operator/comma)
+    m_bare = re.match(r"^(.+?[\)\"A-Za-z0-9_$#])\s+([A-Za-z][A-Za-z0-9_$#]*|\"[^\"]+\")\s*$", s, flags=re.DOTALL)
+    if m_bare:
+        last_tok = m_bare.group(2).upper()
+        if last_tok not in ("END", "NULL", "ASC", "DESC", "FIRST", "LAST", "TRUE", "FALSE"):
+            # Ensure prefix doesn't end with a keyword operator
+            prev = m_bare.group(1).rstrip()
+            if not re.search(r"\b(?:AS|AND|OR|NOT|CASE|WHEN|THEN|ELSE|END|DISTINCT|ALL|FROM)\s*$", prev, flags=re.IGNORECASE):
+                return prev
+    return s
+
+
+def _strip_order_dir(item: str) -> str:
+    s = item.strip()
+    s = re.sub(r"\s+NULLS\s+(?:FIRST|LAST)\s*$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+(?:ASC|DESC)\s*$", "", s, flags=re.IGNORECASE)
+    return s.strip()
+
+
+def _extract_col_refs(expr: str) -> list[str]:
+    """Extract normalized bare column names referenced in an expression (ignoring function names)."""
+    skip_kw = {
+        "AND", "OR", "NOT", "NULL", "IS", "IN", "AS", "CASE", "WHEN", "THEN", "ELSE", "END",
+        "ASC", "DESC", "NULLS", "FIRST", "LAST", "DISTINCT", "ALL", "TRUE", "FALSE",
+        "DATE", "TIMESTAMP", "INTERVAL", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND",
+        "SYSDATE", "SYSTIMESTAMP", "USER", "LEVEL", "ROWNUM", "ROWID",
+    }
+    cols: list[str] = []
+    # Match optional table.col, skipping identifiers immediately followed by '(' (function calls)
+    for m in re.finditer(rf"(?:({IDENT_PART})\.)?({IDENT_PART})", expr):
+        tail = expr[m.end() :]
+        if re.match(r"^\s*\(", tail):
+            continue
+        col = _norm_ident(m.group(2))
+        if col in skip_kw:
+            continue
+        cols.append(col)
+    return cols
+
+
+def _check_view_statement(
+    filename: str,
+    unit: SqlUnit,
+    view_name: str,
+) -> list[Issue]:
+    """Check CREATE VIEW for ORC-V01 (ORA-00979 GROUP BY mismatch) and ORC-V02 (ORDER BY in view)."""
+    issues: list[Issue] = []
+    sm = unit.masked_text
+    # Find top-level AS <query>
+    m_as = re.search(r"\bAS\s+(SELECT|WITH)\b", sm, flags=re.IGNORECASE)
+    if not m_as:
+        return issues
+    query_start = m_as.start(1)
+    query = sm[query_start:]
+    if query.endswith(";"):
+        query = query[:-1]
+
+    # If CTE (WITH ... AS (...)), advance to final top-level SELECT
+    if query[:4].upper() == "WITH":
+        depth = 0
+        final_sel = -1
+        for m in re.finditer(r"[()]|\bSELECT\b", query, flags=re.IGNORECASE):
+            tok = m.group(0).upper()
+            if tok == "(":
+                depth += 1
+            elif tok == ")" and depth > 0:
+                depth -= 1
+            elif tok == "SELECT" and depth == 0:
+                final_sel = m.start()
+                break
+        if final_sel == -1:
+            return issues
+        query_offset = query_start + final_sel
+        query = query[final_sel:]
+    else:
+        query_offset = query_start
+
+    spans = _find_top_level_clauses(query)
+
+    # ORC-V02: ORDER BY inside CREATE VIEW without FETCH FIRST / ROWNUM
+    if "ORDER BY" in spans:
+        ob_s, ob_e = spans["ORDER BY"]
+        ob_line = unit.start_line + sm[: query_offset + ob_s].count("\n")
+        has_fetch = "FETCH" in spans or "OFFSET" in spans
+        where_text = query[spans["WHERE"][0] : spans["WHERE"][1]] if "WHERE" in spans else ""
+        has_rownum = bool(re.search(r"\bROWNUM\b", where_text, flags=re.IGNORECASE))
+        if not has_fetch and not has_rownum:
+            issues.append(
+                Issue(
+                    severity="WARNING",
+                    code="ORC-V02",
+                    file=filename,
+                    line=ob_line,
+                    message=f"View `{view_name}` contains `ORDER BY` without `FETCH FIRST` / `OFFSET`.",
+                    hint="Oracle views do not guarantee row order unless queried with ORDER BY; remove ORDER BY from the view (or pair with FETCH FIRST N ROWS ONLY).",
+                )
+            )
+
+    # ORC-V01: GROUP BY <expr> with bare column from TRUNC(col)/TO_CHAR(col) in SELECT or ORDER BY (ORA-00979)
+    if "GROUP BY" not in spans:
+        return issues
+    gb_s, gb_e = spans["GROUP BY"]
+    gb_items = [_strip_order_dir(p) for p in _split_top_level_commas(query[gb_s:gb_e]) if p.strip()]
+    standalone_cols: set[str] = set()
+    wrapped_cols: dict[str, str] = {}  # bare col -> original group expr
+    exact_exprs: list[str] = []
+
+    for item in gb_items:
+        norm = _norm_expr_ws(item)
+        exact_exprs.append(norm)
+        if "(" in item:
+            # Check wrapped expressions like TRUNC(col), TO_CHAR(col, ...), etc.
+            for col in _extract_col_refs(item):
+                wrapped_cols.setdefault(col, item.strip())
+        else:
+            for col in _extract_col_refs(item):
+                standalone_cols.add(col)
+
+    # Only columns that appear inside a function in GROUP BY and NOT standalone in GROUP BY
+    unguarded_cols = {c: expr for c, expr in wrapped_cols.items() if c not in standalone_cols}
+    if not unguarded_cols:
+        return issues
+
+    def _mask_grouped_exprs(text_part: str) -> str:
+        # Remove exact grouped expressions such as TRUNC(ExpireDate) or TO_CHAR(dt, 'YYYY-MM')
+        # Match whitespace-insensitively on the unmasked expression
+        result = text_part
+        for gexpr in sorted(gb_items, key=len, reverse=True):
+            if "(" not in gexpr:
+                continue
+            tokens = re.findall(r'[A-Za-z_][A-Za-z0-9_$#]*|[0-9]+|[^\s\w]', gexpr)
+            if not tokens:
+                continue
+            pat = r"\s*".join(re.escape(t) for t in tokens)
+            result = re.sub(pat, " ", result, flags=re.IGNORECASE)
+        return result
+
+    # Collect SELECT aliases so `ORDER BY <alias>` is NOT falsely flagged
+    select_aliases: set[str] = set()
+    if "SELECT" in spans:
+        sel_s, sel_e = spans["SELECT"]
+        for raw_sel in _split_top_level_commas(query[sel_s:sel_e]):
+            m_al = re.search(r"\bAS\s+([A-Za-z][A-Za-z0-9_$#]*|\"[^\"]+\")\s*$", raw_sel.strip(), flags=re.IGNORECASE)
+            if m_al:
+                select_aliases.add(_norm_ident(m_al.group(1)))
+
+    # Inspect SELECT items
+    if "SELECT" in spans:
+        sel_s, sel_e = spans["SELECT"]
+        sel_line = unit.start_line + sm[: query_offset + sel_s].count("\n")
+        for raw_sel in _split_top_level_commas(query[sel_s:sel_e]):
+            expr = _strip_select_alias(raw_sel)
+            # Remove aggregates and exact grouped expressions
+            cleaned = _mask_balanced_calls(expr, RE_AGG_FUNCS)
+            cleaned = _mask_grouped_exprs(cleaned)
+            for col in _extract_col_refs(cleaned):
+                if col in unguarded_cols:
+                    issues.append(
+                        Issue(
+                            severity="ERROR",
+                            code="ORC-V01",
+                            file=filename,
+                            line=sel_line,
+                            message=(
+                                f"View `{view_name}` SELECT references bare column `{col}` which is only grouped as "
+                                f"`{unguarded_cols[col]}` (ORA-00979: not a GROUP BY expression)."
+                            ),
+                            hint=f"Replace bare `{col}` with `{unguarded_cols[col]}` or wrap it in an aggregate function (e.g. MIN/MAX).",
+                        )
+                    )
+                    break
+
+    # Inspect ORDER BY items
+    if "ORDER BY" in spans:
+        ob_s, ob_e = spans["ORDER BY"]
+        ob_line = unit.start_line + sm[: query_offset + ob_s].count("\n")
+        for raw_ob in _split_top_level_commas(query[ob_s:ob_e]):
+            expr = _strip_order_dir(raw_ob)
+            if _norm_ident(expr) in select_aliases:
+                continue
+            cleaned = _mask_balanced_calls(expr, RE_AGG_FUNCS)
+            cleaned = _mask_grouped_exprs(cleaned)
+            for col in _extract_col_refs(cleaned):
+                if col in unguarded_cols:
+                    issues.append(
+                        Issue(
+                            severity="ERROR",
+                            code="ORC-V01",
+                            file=filename,
+                            line=ob_line,
+                            message=(
+                                f"View `{view_name}` ORDER BY references bare column `{col}` which is only grouped as "
+                                f"`{unguarded_cols[col]}` (ORA-00979: not a GROUP BY expression)."
+                            ),
+                            hint=f"Order by `{unguarded_cols[col]}` (or its SELECT alias) instead of bare `{col}`, or remove ORDER BY from the view.",
+                        )
+                    )
+                    break
+
+    return issues
+
+
+def _check_plsql_id_synthesis(filename: str, unit: SqlUnit) -> list[Issue]:
+    """ORC-Q02: warn on COUNT(*)+1 or MAX(col)+1 PK synthesis inside PL/SQL units."""
+    issues: list[Issue] = []
+    # Match SELECT ... COUNT(*|1|col) ... + 1 or SELECT ... MAX(...) ... + 1, or direct assignment `:= v_cnt + 1` after COUNT
+    pat = re.compile(
+        r"\b(?:COUNT|MAX)\s*\(\s*(?:\*|1|[A-Za-z0-9_.$#\"]+)\s*\)\s*\+\s*1\b",
+        flags=re.IGNORECASE,
+    )
+    # Also catch `SELECT COUNT(*) + 1`, `NVL(MAX(col), 0) + 1`, `COALESCE(MAX(col), 0) + 1`
+    pat_nvl = re.compile(
+        r"\b(?:NVL|COALESCE)\s*\(\s*MAX\s*\([^)]+\)\s*,\s*0\s*\)\s*\+\s*1\b",
+        flags=re.IGNORECASE,
+    )
+    for rx in (pat, pat_nvl):
+        for m in rx.finditer(unit.masked_text):
+            line_no = unit.start_line + unit.masked_text.count("\n", 0, m.start())
+            issues.append(
+                Issue(
+                    severity="WARNING",
+                    code="ORC-Q02",
+                    file=filename,
+                    line=line_no,
+                    message=f"{unit.object_type} `{unit.name}` synthesizes an ID via `{m.group(0).strip()}` (risk of ORA-00001 on delete or concurrency).",
+                    hint="Use an Oracle `SEQUENCE` (`seq_name.NEXTVAL`) or `GENERATED BY DEFAULT AS IDENTITY` instead of COUNT/MAX + 1.",
+                )
+            )
+    # Also catch two-step pattern: `SELECT COUNT(*) INTO v_x ...; ... v_x + 1`
+    for m_sel in re.finditer(
+        r"\bSELECT\s+COUNT\s*\(\s*(?:\*|1|[A-Za-z0-9_.$#\"]+)\s*\)\s+INTO\s+([A-Za-z][A-Za-z0-9_$#]*)",
+        unit.masked_text,
+        flags=re.IGNORECASE,
+    ):
+        var_name = m_sel.group(1)
+        tail = unit.masked_text[m_sel.end() :]
+        m_plus = re.search(rf"\b{re.escape(var_name)}\s*\+\s*1\b", tail, flags=re.IGNORECASE)
+        if m_plus:
+            line_no = unit.start_line + unit.masked_text.count("\n", 0, m_sel.end() + m_plus.start())
+            issues.append(
+                Issue(
+                    severity="WARNING",
+                    code="ORC-Q02",
+                    file=filename,
+                    line=line_no,
+                    message=f"{unit.object_type} `{unit.name}` derives an ID from `COUNT(*) INTO {var_name}` then `{m_plus.group(0).strip()}` (risk of ORA-00001 on delete or concurrency).",
+                    hint="Replace COUNT(*)+1 with an Oracle `SEQUENCE` (`seq_name.NEXTVAL`) to guarantee collision-free IDs.",
+                )
+            )
+    return issues
+
+
 def _parse_table_constraints(
     stmt_masked: str,
     summary: BundleSummary,
@@ -1110,6 +1476,24 @@ def _parse_table_constraints(
         item = raw_item.strip()
         if not item:
             continue
+
+        # ORC-D16: check explicit constraint names on this item
+        for m_cn in re.finditer(rf"\bCONSTRAINT\s+({IDENT_PART})\b", item, flags=re.IGNORECASE):
+            cn = _norm_ident(m_cn.group(1))
+            # Avoid duplicate warning later if also parsed
+            if len(cn) > 30:
+                summary.schemas[table_name]  # ensure exists
+                setattr(summary, "_pending_issues", getattr(summary, "_pending_issues", []))
+                getattr(summary, "_pending_issues").append(
+                    Issue(
+                        severity="WARNING",
+                        code="ORC-D16",
+                        file=filename,
+                        line=start_line + stmt_masked[: stmt_masked.find(item)].count("\n") if item in stmt_masked else start_line,
+                        message=f"Constraint identifier `{cn}` is {len(cn)} chars (> 30), violating classic Oracle identifier length limit.",
+                        hint="Shorten the constraint name to <= 30 characters.",
+                    )
+                )
 
         # Count constraints as before
         if re.search(r"\bPRIMARY\s+KEY\b", item, flags=re.IGNORECASE):
@@ -1188,6 +1572,18 @@ def _parse_table_constraints(
             continue
         raw_col = m_col.group(1).strip()
         col_name = _norm_ident(raw_col)
+        if len(col_name) > 30:
+            setattr(summary, "_pending_issues", getattr(summary, "_pending_issues", []))
+            getattr(summary, "_pending_issues").append(
+                Issue(
+                    severity="WARNING",
+                    code="ORC-D16",
+                    file=filename,
+                    line=start_line + stmt_masked[: stmt_masked.find(item)].count("\n") if item in stmt_masked else start_line,
+                    message=f"Column identifier `{col_name}` on `{table_name}` is {len(col_name)} chars (> 30), violating classic Oracle identifier length limit.",
+                    hint="Shorten the column name to <= 30 characters.",
+                )
+            )
         rest = m_col.group(2).strip()
 
         data_type = ""
@@ -1555,8 +1951,10 @@ def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
                         )
                     )
 
-            # Record PL/SQL objects
+            # Record PL/SQL objects & check ORC-D16 / ORC-Q02
             if unit.kind == "PLSQL_DDL":
+                _check_ident_len(issues, unit.object_type, unit.name, fname, unit.start_line)
+                issues.extend(_check_plsql_id_synthesis(fname, unit))
                 if unit.object_type == "PROCEDURE":
                     summary.procedures.append(unit.name)
                 elif unit.object_type == "FUNCTION":
@@ -1578,20 +1976,41 @@ def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
         if re.match(r"^\s*COMMIT\b", sm, flags=re.IGNORECASE):
             has_commit = True
 
+        # COMMENT ON TABLE / COLUMN
+        if re.match(r"^\s*COMMENT\s+ON\s+(?:TABLE|COLUMN)\b", sm, flags=re.IGNORECASE):
+            summary.comment_count += 1
+            continue
+
+        # CREATE SEQUENCE
+        m_seq = re.match(rf"^\s*CREATE\s+SEQUENCE\s+{QUAL_IDENT}\b", sm, flags=re.IGNORECASE)
+        if m_seq:
+            seq_name = _norm_ident(m_seq.group(2))
+            if seq_name not in summary.sequences:
+                summary.sequences.append(seq_name)
+            _check_ident_len(issues, "SEQUENCE", seq_name, fname, unit.start_line)
+            continue
+
         # CREATE TABLE
         m_tbl = re.match(rf"^\s*CREATE\s+(?:GLOBAL\s+TEMPORARY\s+|PRIVATE\s+TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{QUAL_IDENT}\b", sm, flags=re.IGNORECASE)
         if m_tbl:
             tbl = _norm_ident(m_tbl.group(2))
+            _check_ident_len(issues, "TABLE", tbl, fname, unit.start_line)
             if tbl not in summary.tables:
                 summary.tables.append(tbl)
             summary.row_counts.setdefault(tbl, 0)
             _parse_table_constraints(sm, summary, tbl, filename=fname, start_line=unit.start_line)
+            pending = getattr(summary, "_pending_issues", None)
+            if pending:
+                issues.extend(pending)
+                pending.clear()
             continue
 
         # ALTER TABLE ... ADD/MODIFY constraints
         m_alt = re.match(rf"^\s*ALTER\s+TABLE\s+{QUAL_IDENT}\b", sm, flags=re.IGNORECASE)
         if m_alt:
             tbl = _norm_ident(m_alt.group(2))
+            for m_cn in re.finditer(rf"\bCONSTRAINT\s+({IDENT_PART})\b", sm, flags=re.IGNORECASE):
+                _check_ident_len(issues, "Constraint", _norm_ident(m_cn.group(1)), fname, unit.start_line)
             if re.search(r"\bADD\b.*\bPRIMARY\s+KEY\b", sm, flags=re.IGNORECASE | re.DOTALL):
                 summary.constraints["PRIMARY KEY"] += 1
                 summary.tables_with_pk.add(tbl)
@@ -1611,6 +2030,7 @@ def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
         if m_idx:
             is_unique = bool(m_idx.group(1) and m_idx.group(1).strip().upper() == "UNIQUE")
             idx_name = _norm_ident(m_idx.group(3))
+            _check_ident_len(issues, "INDEX", idx_name, fname, unit.start_line)
             summary.indexes.append(idx_name)
             _parse_create_index_def(sm, idx_name, is_unique, fname, unit.start_line, summary)
             continue
@@ -1618,7 +2038,10 @@ def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
         # CREATE VIEW
         m_view = re.match(rf"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?VIEW\s+{QUAL_IDENT}\b", sm, flags=re.IGNORECASE)
         if m_view:
-            summary.views.append(_norm_ident(m_view.group(2)))
+            v_name = _norm_ident(m_view.group(2))
+            _check_ident_len(issues, "VIEW", v_name, fname, unit.start_line)
+            summary.views.append(v_name)
+            issues.extend(_check_view_statement(fname, unit, v_name))
             continue
 
         # INSERT statements
@@ -1697,6 +2120,19 @@ def _check_bundle_completeness(
                     hint="Define an explicit `CONSTRAINT pk_<table> PRIMARY KEY (...)`.",
                 )
             )
+
+    # ORC-Q03: schema DDL with CREATE TABLE but 0 COMMENT ON TABLE/COLUMN statements
+    if summary.tables and summary.comment_count == 0:
+        issues.append(
+            Issue(
+                severity="WARNING",
+                code="ORC-Q03",
+                file=anchor_file,
+                line=1,
+                message=f"Schema defines {len(summary.tables)} table(s) but has 0 `COMMENT ON TABLE/COLUMN` statements.",
+                hint="Add Chinese `COMMENT ON TABLE` and `COMMENT ON COLUMN` statements for maintainability and practicum grading.",
+            )
+        )
 
     # Required object categories check
     counts = {

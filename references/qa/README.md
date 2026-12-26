@@ -39,9 +39,10 @@ python3 scripts/qa/test_qa.py
 4. `processes`（`Pn.m`，**仅叶子**）：`id`, `name`, `description`, `inputs`, `logic`, `outputs`, `frequency`
 5. `data_stores`（`Sn`）：`id`, `name`, `description`, `composition`, `related_processes`
 
-带 `*` 允许空串或 `"—"`。校验 `DI`/`DS` 引用与无环（`DD-DS-CYCLE`），以及与 DFD 的 `Fn`/`Sn`/叶子 `Pn.m`（禁非叶子 `X-DFD-DD-PROC-NONLEAF`）和输入输出流集合双向一致。
+带 `*` 允许空串或 `"—"`。校验 `DI`/`DS` 引用与无环（`DD-DS-CYCLE`）、禁止截断省略号（`DD-TRUNCATED`：`description`/`logic`/`meaning` 不得含 `…` 或末尾 `...`），以及与 DFD 的 `Fn`/`Sn`/叶子 `Pn.m`（禁非叶子 `X-DFD-DD-PROC-NONLEAF`）和输入输出流集合双向一致。
 
 ### 2.3 E-R → 关系模式与 3NF
+- 全局 E-R 须连通：`ER-ISOLATED-ENTITY`（warning：零联系的孤立实体）、`ER-DISCONNECTED-COMP`（warning：存在多个不连通分量）。
 - 实体须有对应关系（`X-ER-REL-MISSING-ENTITY`）；`m:n` / 多元联系须独立建表（`X-ER-REL-MISSING-MN` / `X-ER-REL-MN-MERGED`）；支持 `"source_er": "id"` 或 `["entity_id", "rel_id"]`。
 - 非空 PK；FK 目标须为目标表 PK / 候选码 / `unique_keys`（`REL-FK-NOT-PK`）。
 - 基于 Armstrong 闭包 `X+` 自动发现全部最小候选码并判定：

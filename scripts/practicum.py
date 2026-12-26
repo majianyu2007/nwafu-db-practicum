@@ -446,6 +446,15 @@ CREATE TABLE SaleItem (
     CONSTRAINT ck_si_qty CHECK (Qty > 0),
     CONSTRAINT ck_si_price CHECK (UnitPrice > 0)
 );
+
+COMMENT ON TABLE Supplier IS '供应商信息表';
+COMMENT ON TABLE Toy IS '玩具商品与库存表';
+COMMENT ON TABLE Customer IS '客户信息表';
+COMMENT ON TABLE Purchase IS '采购入库单表';
+COMMENT ON TABLE PurchaseItem IS '采购明细表';
+COMMENT ON TABLE Damage IS '报损记录表';
+COMMENT ON TABLE Sale IS '销售单表';
+COMMENT ON TABLE SaleItem IS '销售明细表';
 """
     sup_names = [
         "星辰积木厂", "乐童木玩", "云帆模型", "童趣毛绒", "智慧拼图",

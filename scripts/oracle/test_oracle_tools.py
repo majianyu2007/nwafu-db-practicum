@@ -422,6 +422,7 @@ CREATE TABLE lab_device (
     dev_name VARCHAR2(80)  CONSTRAINT nn_dev_name NOT NULL,
     memo     VARCHAR2(120)
 );
+COMMENT ON TABLE lab_device IS '实验室设备台账';
 """,
         )
         rows = "\n".join(
@@ -955,6 +956,7 @@ CREATE TABLE GHOST_TBL (id NUMBER(5) PRIMARY KEY);
                 """-- Encoding: UTF-8 (AL32UTF8)
 SET DEFINE OFF;
 CREATE TABLE t_gym (id VARCHAR2(10) PRIMARY KEY, nm VARCHAR2(40));
+COMMENT ON TABLE t_gym IS '健身课程表';
 """,
             )
             _write(
@@ -1026,6 +1028,108 @@ SELECT COUNT(*) FROM t_gym;
             r_dist = validate_paths([str(dist)], check_bundle=True)
             self.assertEqual(r_dist["summary"]["error_count"], 0, r_dist["issues"])
             self.assertEqual(r_dist["summary"]["warning_count"], 0, r_dist["issues"])
+
+    def test_r1_view_ora00979_and_order_by(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p_bad = _write(
+                Path(td),
+                "bad_views.sql",
+                """SET DEFINE OFF;
+CREATE OR REPLACE VIEW v_member_expire_stat AS
+SELECT TRUNC(ExpireDate) AS ExpireDay, COUNT(*) AS Cnt
+FROM MemberCard
+GROUP BY TRUNC(ExpireDate)
+ORDER BY ExpireDate;
+
+CREATE OR REPLACE VIEW v_sel_bad AS
+SELECT TO_CHAR(PayTime, 'YYYY-MM') AS ym, PayTime, SUM(Amount) AS total_amt
+FROM PayLog
+GROUP BY TO_CHAR(PayTime, 'YYYY-MM');
+
+CREATE OR REPLACE VIEW v_order_warn AS
+SELECT id, nm
+FROM t_item
+ORDER BY nm;
+""",
+            )
+            r = validate_paths([str(p_bad)], check_bundle=False)
+            v01 = [i for i in r["issues"] if i["code"] == "ORC-V01"]
+            v02 = [i for i in r["issues"] if i["code"] == "ORC-V02"]
+            self.assertEqual(len(v01), 2, r["issues"])
+            self.assertEqual(len(v02), 2, r["issues"])
+
+            p_good = _write(
+                Path(td),
+                "good_views.sql",
+                """SET DEFINE OFF;
+CREATE OR REPLACE VIEW v_member_expire_ok AS
+SELECT TRUNC(ExpireDate) AS ExpireDay, COUNT(*) AS Cnt
+FROM MemberCard
+GROUP BY TRUNC(ExpireDate);
+
+CREATE OR REPLACE VIEW v_top_items AS
+SELECT id, nm
+FROM t_item
+ORDER BY nm
+FETCH FIRST 10 ROWS ONLY;
+""",
+            )
+            r_ok = validate_paths([str(p_good)], check_bundle=False)
+            self.assertEqual(r_ok["summary"]["error_count"], 0, r_ok["issues"])
+            self.assertEqual(r_ok["summary"]["warning_count"], 0, r_ok["issues"])
+
+    def test_r1_q02_q03_d16(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _write(
+                base,
+                "01_schema.sql",
+                """SET DEFINE OFF;
+CREATE TABLE t_member_demo (
+    id VARCHAR2(10) CONSTRAINT pk_t_member_demo PRIMARY KEY,
+    very_long_column_name_exceeding_30_chars VARCHAR2(20),
+    CONSTRAINT uq_coachshift_coachno_workdate_starttime UNIQUE (id)
+);
+CREATE SEQUENCE seq_with_an_extremely_long_identifier_name START WITH 1;
+""",
+            )
+            _write(
+                base,
+                "03_objects.sql",
+                """SET DEFINE OFF;
+CREATE OR REPLACE PROCEDURE sp_bad_id(p_new_id OUT NUMBER) AS
+    v_cnt NUMBER;
+BEGIN
+    SELECT COUNT(*) + 1 INTO p_new_id FROM t_member_demo;
+    SELECT COUNT(*) INTO v_cnt FROM t_member_demo;
+    p_new_id := v_cnt + 1;
+END sp_bad_id;
+/
+CREATE OR REPLACE PROCEDURE sp_ok_id(p_new_id OUT NUMBER) AS
+BEGIN
+    SELECT seq_with_an_extremely_long_identifier_name.NEXTVAL INTO p_new_id FROM dual;
+END sp_ok_id;
+/
+""",
+            )
+            r = validate_paths([str(base)], check_bundle=True)
+            codes = _codes(r)
+            self.assertIn("ORC-Q02", codes)
+            self.assertIn("ORC-Q03", codes)
+            self.assertIn("ORC-D16", codes)
+            d16 = [i for i in r["issues"] if i["code"] == "ORC-D16"]
+            self.assertGreaterEqual(len(d16), 3, d16)
+            q02 = [i for i in r["issues"] if i["code"] == "ORC-Q02"]
+            self.assertGreaterEqual(len(q02), 2, q02)
+
+            # Adding COMMENT ON clears ORC-Q03
+            _write(
+                base,
+                "01_comments.sql",
+                "SET DEFINE OFF;\nCOMMENT ON TABLE t_member_demo IS 'Member demo table';\n",
+            )
+            r2 = validate_paths([str(base)], check_bundle=True)
+            self.assertNotIn("ORC-Q03", _codes(r2))
 
 
 if __name__ == "__main__":

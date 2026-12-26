@@ -151,6 +151,80 @@ def _fmt_set(s: frozenset[str] | set[str]) -> str:
     return "{" + ", ".join(sorted(s)) + "}"
 
 
+def _check_er_connectivity(er_spec: dict[str, Any], issues: list[Issue]) -> None:
+    """Warn on isolated entities (0 relationships) and multiple disconnected components."""
+    er_entities: dict[str, str] = {}
+    for ent in er_spec.get("entities", []) or []:
+        if isinstance(ent, dict) and ent.get("id"):
+            eid = str(ent["id"]).strip()
+            er_entities[eid] = str(ent.get("name", eid)).strip() or eid
+    if not er_entities:
+        return
+
+    adj: dict[str, set[str]] = {eid: set() for eid in er_entities}
+    degree: dict[str, int] = {eid: 0 for eid in er_entities}
+    for rel in er_spec.get("relationships", []) or []:
+        if not isinstance(rel, dict):
+            continue
+        ends = rel.get("ends", []) or []
+        rel_ents: list[str] = []
+        for end in ends:
+            if isinstance(end, dict) and end.get("entity"):
+                eid = str(end["entity"]).strip()
+                if eid in er_entities:
+                    rel_ents.append(eid)
+        for eid in rel_ents:
+            degree[eid] += 1
+        for i, a in enumerate(rel_ents):
+            for b in rel_ents[i + 1 :]:
+                if a != b:
+                    adj[a].add(b)
+                    adj[b].add(a)
+
+    for eid in sorted(er_entities):
+        if degree[eid] == 0:
+            issues.append(
+                Issue(
+                    "warning",
+                    "ER-ISOLATED-ENTITY",
+                    f"Global E-R entity '{eid}' ({er_entities[eid]}) participates in 0 relationships (isolated entity)",
+                    eid,
+                )
+            )
+
+    # Connected components via BFS
+    visited: set[str] = set()
+    components: list[list[str]] = []
+    for eid in sorted(er_entities):
+        if eid in visited:
+            continue
+        comp: list[str] = []
+        q: deque[str] = deque([eid])
+        visited.add(eid)
+        while q:
+            u = q.popleft()
+            comp.append(u)
+            for v in sorted(adj[u]):
+                if v not in visited:
+                    visited.add(v)
+                    q.append(v)
+        components.append(comp)
+
+    if len(components) > 1:
+        comp_desc = "; ".join(
+            "{" + ", ".join(f"{e}({er_entities[e]})" for e in c) + "}"
+            for c in components
+        )
+        issues.append(
+            Issue(
+                "warning",
+                "ER-DISCONNECTED-COMP",
+                f"Global E-R diagram has {len(components)} disconnected components: {comp_desc}",
+                "",
+            )
+        )
+
+
 def check_er_and_relations(
     er_path: Path | None,
     relations_path: Path | None,
@@ -166,6 +240,10 @@ def check_er_and_relations(
                 er_spec = _select_global_er(raw_er, summary.issues, er_path)
             except (OSError, json.JSONDecodeError) as exc:
                 summary.issues.append(Issue("error", "ER-JSON-INVALID", f"Failed to parse {er_path}: {exc}"))
+
+    if er_spec is not None:
+        # Check global E-R connectivity (isolated entities & disconnected components)
+        _check_er_connectivity(er_spec, summary.issues)
 
     if relations_path is None:
         return summary

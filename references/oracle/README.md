@@ -45,6 +45,9 @@ python3 scripts/oracle/test_oracle_tools.py
 | `ORC-D13` | WARNING | `VARCHAR(n)` | `VARCHAR2(n)` |
 | `ORC-D14` | ERROR | 向 `DATE`/`TIMESTAMP` 列插入裸日期字符串 `'YYYY-MM-DD'` | 使用 `TO_DATE(...)`/`TO_TIMESTAMP(...)`/`DATE '...'`（防 `ORA-01861`） |
 | `ORC-D15` | ERROR | 字符串 UTF-8 字节/字符长度超出 `VARCHAR2`/`CHAR` 列宽 | 缩短内容或扩大列宽 / 改用 `n CHAR`（防 `ORA-12899`） |
+| `ORC-D16` | WARNING | 表/列/约束/索引/视图/过程/函数/触发器/包/序列标识符超过 30 字符 | 缩短至 ≤ 30 字符（兼容经典 Oracle 规范） |
+| `ORC-V01` | ERROR | `CREATE VIEW` 中 `GROUP BY <函数表达式>` 但 `SELECT`/`ORDER BY` 直接引用未分组裸列 | 改用完全一致的分组表达式或聚合函数（防 `ORA-00979`） |
+| `ORC-V02` | WARNING | `CREATE VIEW` 内含 `ORDER BY` 且未搭配 `FETCH FIRST` / `OFFSET` | 移出视图并在外部查询排序（或补 `FETCH FIRST`） |
 | `ORC-I01` | ERROR | 外键引用不存在的父表/列或列数不匹配 | 核对父表 `CREATE TABLE` 定义（防 `ORA-00942`/`ORA-02270`） |
 | `ORC-I02` | ERROR | `INSERT` 中字面量主键值重复 | 保证主键值唯一（防 `ORA-00001`） |
 | `ORC-I03` | ERROR | 子表 `INSERT` 引用缺失父键或插在父表之前 | 先插父表再插子表（防 `ORA-02291`） |
@@ -63,6 +66,8 @@ python3 scripts/oracle/test_oracle_tools.py
 | `ORC-C02` | WARNING | 缺六类必需对象之一（表/约束/索引/视图/过程/触发器） | 补齐缺失对象 |
 | `ORC-C03` | WARNING | `CREATE TABLE` 未检测到主键约束 | 添加 `CONSTRAINT pk_xxx PRIMARY KEY (...)` |
 | `ORC-Q01` | WARNING | `INSERT` 含 `张三`/`李四`/`user1`/`test` | 替换为真实业务数据 |
+| `ORC-Q02` | WARNING | PL/SQL 内用 `COUNT(*)+1`/`MAX(...)+1` 拼主键 | 改用 `SEQUENCE.NEXTVAL` 或 `IDENTITY`（防并发/删行撞 `ORA-00001`） |
+| `ORC-Q03` | WARNING | 含 `CREATE TABLE` 但 0 条 `COMMENT ON TABLE/COLUMN` | 补充中文表注释与列注释 |
 | `ORC-E01` | ERROR | 非法字节序列（跳过回退 `U+FFFD` 风暴）或持久化的 `\ufffd`（单文件最多采样 3 行） | 恢复干净源并按匹配 `NLS_LANG` 重打包 |
 | `ORC-E02` | WARNING | 非 UTF-8 编码（GBK） | Windows 运行前设 `chcp 936` 与 `ZHS16GBK` |
 | `ORC-E03` | WARNING | 同目录混用多种编码 | 统一主目录编码（推荐 `both`） |

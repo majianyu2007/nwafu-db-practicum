@@ -168,6 +168,7 @@ $ pi_("stu_name", "course_name") (sigma_("total_score" >= 90)("t_student" join "
 4. **题注方向与类型**：表题在上、图题在下（`show figure.where(kind: table): set figure.caption(position: top)`）；自定义 `box`/`grid` 矢量图包 `#figure` 时显式设 `kind: image`。
 5. **编程连字**：对 `raw` 设 `ligatures: false`，防 `>=`/`<=`/`!=` 变形。
 6. **伪粗体**：正文优先用自带 400/700 字重的 `Songti SC` / `Source Han Serif SC`，标题用 `PingFang SC` / `Source Han Sans SC` / `Microsoft YaHei`。
+7. **摘要与参考文献层级**：目录前须设独立 `摘 要` + `关键词` 页；文末 `参考文献` 用 `#heading(numbering: none)[参考文献]`（与章同级、无编号），严禁挂成 `6.1 参考文献`。
 
 ## 6. 论文交付口径与双模式实机截图规范
 

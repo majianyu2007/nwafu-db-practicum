@@ -435,6 +435,41 @@ class TestSchemaAnd3NF(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
 
+    def test_er_isolated_entity_and_disconnected_components(self) -> None:
+        er_spec = {
+            "entities": [
+                {"id": "member", "name": "会员"},
+                {"id": "card", "name": "会员卡"},
+                {"id": "trial", "name": "访客体验"},
+                {"id": "equip", "name": "健身设备"},
+                {"id": "repair", "name": "故障报修"},
+            ],
+            "relationships": [
+                {"id": "r1", "name": "办理", "ends": [{"entity": "member", "card": "1"}, {"entity": "card", "card": "n"}]},
+                {"id": "r2", "name": "报修", "ends": [{"entity": "equip", "card": "1"}, {"entity": "repair", "card": "n"}]},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            er_p = Path(tmp) / "er_iso.json"
+            er_p.write_text(json.dumps(er_spec, ensure_ascii=False), encoding="utf-8")
+            report = run_qa(er_file=str(er_p))
+            warn_codes = _codes(report, "warning")
+            self.assertIn("ER-ISOLATED-ENTITY", warn_codes)
+            self.assertIn("ER-DISCONNECTED-COMP", warn_codes)
+            self.assertEqual(report["counts"]["errors"], 0)
+
+    def test_dd_truncated_detection(self) -> None:
+        dd = json.loads((VALID_DIR / "dd.json").read_text(encoding="utf-8"))
+        dd["processes"][0]["description"] = "核验客户身份并创建或变更会员档案…"
+        dd["data_flows"][0]["description"] = "会员开卡信息提交..."
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "dd_trunc.json"
+            p.write_text(json.dumps(dd, ensure_ascii=False), encoding="utf-8")
+            report = run_qa(dd_file=str(p))
+            trunc = [i for i in report["issues"] if i["code"] == "DD-TRUNCATED"]
+            self.assertEqual(len(trunc), 2, trunc)
+            self.assertFalse(report["ok"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

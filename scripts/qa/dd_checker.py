@@ -175,6 +175,17 @@ def check_dd(dd_path: Path, dfd: DfdSummary | None = None) -> DdSummary:
                     summary.issues.append(
                         Issue("error", "DD-COL-EMPTY", f"{key} entry '{rid}' has empty value for required column '{matched_col}'", rid)
                     )
+                elif col in ("description", "logic", "meaning") and isinstance(row[matched_col], str):
+                    txt_val = row[matched_col].rstrip()
+                    if "…" in txt_val or txt_val.endswith("..."):
+                        summary.issues.append(
+                            Issue(
+                                "error",
+                                "DD-TRUNCATED",
+                                f"{key} entry '{rid}' field '{matched_col}' appears truncated (contains '…' or trailing '...')",
+                                rid,
+                            )
+                        )
         tables[key] = tbl
         summary.counts[key] = len(tbl)
 

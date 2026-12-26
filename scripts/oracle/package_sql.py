@@ -96,6 +96,16 @@ CREATE TABLE lab_loan (
     CONSTRAINT ck_loan_dates CHECK (due_date >= loan_date),
     CONSTRAINT ck_loan_state CHECK (return_state IN ('OPEN', 'RETURNED'))
 );
+
+COMMENT ON TABLE lab_equipment IS 'Laboratory equipment master catalog';
+COMMENT ON COLUMN lab_equipment.equip_id IS 'Equipment ID (primary key)';
+COMMENT ON COLUMN lab_equipment.equip_name IS 'Equipment name (unique)';
+COMMENT ON COLUMN lab_equipment.status IS 'Current state: AVAILABLE/BORROWED/REPAIR';
+
+COMMENT ON TABLE lab_loan IS 'Equipment borrowing records';
+COMMENT ON COLUMN lab_loan.loan_id IS 'Loan record ID (identity primary key)';
+COMMENT ON COLUMN lab_loan.equip_id IS 'Borrowed equipment ID';
+COMMENT ON COLUMN lab_loan.return_state IS 'Loan state: OPEN/RETURNED';
 """
 
 SKELETON_02_DATA = """-- =====================================================================
