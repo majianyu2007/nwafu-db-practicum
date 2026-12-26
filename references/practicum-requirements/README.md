@@ -60,9 +60,10 @@
 ### 模块五：课程论文（50%）
 - **推荐 6 章**：① 绪论/选题背景 → ② 需求分析（三层 DFD + 五表 DD）→ ③ 概念设计（分/全局 E-R 与冲突消解）→ ④ 逻辑与物理设计（关系模式、3NF 证明、表结构、视图、索引）→ ⑤ Oracle 19c 实施与测试（核心脚本、行数与样例、实测/拦截截图）→ ⑥ 总结与心得（仅写实际踩坑）。
 - **工具**：[`../workspace.md`](../workspace.md)、[`../render/README.md`](../render/README.md)、[`../typst/guide.md`](../typst/guide.md)、[`../qu-ai-wei/db-practicum-adaptation.md`](../qu-ai-wei/db-practicum-adaptation.md)。
+- **表达与截图红线**：严禁出现内部脚本/`.json`/工具名（`Typst`/`SSOT`/`qu-ai-wei`/`Skill`/`Agent`）、开发批注（`微调间距`/`待补截图`/`占位`）或黑话（`下沉库内`/`收敛`/`赋能`/`抓手`/`闭环`/`颗粒度`/`痛点 01`/`消解`/`演进`）；无法直连实机时**禁放空 `[待补截图]` 框**，须先用真实核心 SQL + 预期结果表填充，并向用户给出 3–4 张 PL/SQL Developer 截图清单及待替换页码（详见 [`db-practicum-adaptation.md` §6](../qu-ai-wei/db-practicum-adaptation.md#6-交付物零泄漏学生口吻与实机截图协议)）。
 
 ### 模块六：交流汇报与归档（20%）
-- **~5 分钟 PPT（8–10 页）**：默认 [`../ppt/README.md`](../ppt/README.md)（`build_pptx.py` 可编辑 16:9 `.pptx` + 讲稿，双端强制过 `qu-ai-wei` 与 `audit_pptx_quality.py`）；可选 `typst_slides_starter.typ`。答辩后修订论文并归档全套材料（论文、`.sql`/`.dmp`、PPT、阶段文档）。
+- **~5 分钟 PPT（8–10 页）**：默认 [`../ppt/README.md`](../ppt/README.md)（`build_pptx.py` 可编辑 16:9 `.pptx` + 讲稿，双端强制过 `qu-ai-wei` 与 `audit_pptx_quality.py`）；可选 `typst_slides_starter.typ`。幻灯片**禁现 `建议用时`、`本页要点` 及小于 14pt 正文**（计时仅放讲稿），并遵守模块五的零泄漏、大学生口吻与实机截图协议。答辩后修订论文并归档全套材料（论文、`.sql`/`.dmp`、PPT、阶段文档）。
 
 ## 三、交稿前自检清单
 
@@ -72,3 +73,5 @@
 - [ ] 逻辑与物理设计：全表标 PK/FK、通过 3NF 论证，配视图与索引表。
 - [ ] Oracle 19c 实施：PL/SQL Developer 跑通，6 类对象齐全，每表 **10–20 行真实数据**。
 - [ ] 论文与汇报：图文代码一致并去 AI 味；备好 ~5 分钟 PPT 并答辩后归档。
+- [ ] 零内部泄漏与学生口吻：论文、PPT、讲稿及超星提交物无内部脚本/`.json`/工具名（`Typst`/`SSOT`/`qu-ai-wei`/`Skill`/`Agent`）、开发批注（`微调间距`/`待补截图`/`占位`）或黑话（`下沉库内`/`收敛`/`赋能`/`抓手`/`闭环`/`颗粒度`/`痛点 01`/`消解`/`演进`）；PPT 无 `建议用时`、`本页要点` 及小于 14pt 正文。
+- [ ] 实机截图规范：未接入实机前无空白 `[待补截图]` 占位框，已用真实核心 SQL + 预期结果表填实并向用户提供 3–4 张截图清单与替换页码。

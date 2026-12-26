@@ -21,6 +21,10 @@ description: 西北农林科技大学《数据库综合实践》（Oracle 19c + 
    - **凭证隔离**：不索要、打印或提交密码、验证码、Cookie、UID/`cpi` 或 PII；运行态 Profile 与 Cookie 仅存 `$HOME/.nwafu-db-practicum/`（`0600`），仓库内仅用相对路径 / `$HOME`。
    - **超星边界**：`scripts/chaoxing/cli.py` 默认只读（写入命令须 `--ack-risk`）；`scripts/browser/chaoxing_copilot.py` **默认半自动**（仅预填），全自动发送须同时传 `--auto-send --ack-risk`；**严禁自动提交考试/作业/签到**或绕过验证码/门禁。
    - **数据真实**：每表 **10–20 行**真实业务数据（禁用 `user1`/`张三`/`test`）；不编造运行结果、耗时或踩坑心得。
+5. **交付物面向学生与教师（零泄漏 · 学生口吻 · 实机截图）**
+   - **零 Skill 内部泄漏**：论文、PPT、讲稿及超星提交物**严禁**出现内部脚本（`check_artifacts.py`/`validate_oracle_sql.py`/`package_sql.py`/`render_tables.py`/`generate_edraw.py`/`build_pptx.py`/`practicum.py`/`search_kb.py`）、中间文件（`dd.json`/`relations.json`/`deck.json`）、工具/元术语（`Typst`/`SSOT`/`qu-ai-wei`/`Skill`/`Agent`）或开发批注（`微调间距`/`待补截图`/`占位`）；改写为学生工程表达（详见 [`db-practicum-adaptation.md`](references/qu-ai-wei/db-practicum-adaptation.md#6-交付物零泄漏学生口吻与实机截图协议)）。
+   - **大学生口吻**：禁用架构/大厂黑话（`下沉库内`/`收敛`/`赋能`/`抓手`/`闭环`/`颗粒度`/`痛点 01`/`消解`/`演进`）；PPT 页面**禁现 `建议用时`、`本页要点` 及小于 14pt 正文**（计时仅放讲稿）。
+   - **实机截图协作**：无法直连 Oracle 19c / PL/SQL Developer 时**禁放空 `[待补截图]` 占位框**；须先给出 **3–4 张截图清单**（文件名 + 截取内容），并暂用**真实核心 SQL + 格式化预期结果表**填实对应章节/幻灯片，同时在对话中注明待用户发图后可替换的页码。
 
 ## 二、任务路由表
 
@@ -58,5 +62,5 @@ description: 西北农林科技大学《数据库综合实践》（Oracle 19c + 
 
 ### 3. Typst、PPT 与 `qu-ai-wei` 门禁
 - 教师模板未下发前不臆造封面版式；收到后按 [`references/typst/guide.md`](references/typst/guide.md) 1:1 重建。
-- 5 分钟 PPT 默认用 `build_pptx.py` 直出 8–10 页可编辑 16:9 `.pptx`（自动审计）；可选 `typst_slides_starter.typ`。幻灯片正文与讲稿双端均须过 `qu-ai-wei` 内嵌模式。
+- 5 分钟 PPT 默认用 `build_pptx.py` 直出 8–10 页可编辑 16:9 `.pptx`（自动审计）；可选 `typst_slides_starter.typ`。幻灯片正文与讲稿双端均须过 `qu-ai-wei` 内嵌模式，且遵守第 5 条零泄漏与大学生口吻门禁。
 - 流水线内使用**内嵌模式**（不向正文/`.typ` 写入 `【门检】`/`【打磨报告】`）；单章润色用**普通模式**。严格保护 SQL/PL-SQL、对象名、E-R 基数、3NF、实测结果与 Typst 标记；仅用于提升可读性，不用于规避查重或 AIGC 规范。

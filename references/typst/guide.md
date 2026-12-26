@@ -168,3 +168,9 @@ $ pi_("stu_name", "course_name") (sigma_("total_score" >= 90)("t_student" join "
 4. **题注方向与类型**：表题在上、图题在下（`show figure.where(kind: table): set figure.caption(position: top)`）；自定义 `box`/`grid` 矢量图包 `#figure` 时显式设 `kind: image`。
 5. **编程连字**：对 `raw` 设 `ligatures: false`，防 `>=`/`<=`/`!=` 变形。
 6. **伪粗体**：正文优先用自带 400/700 字重的 `Songti SC` / `Source Han Serif SC`，标题用 `PingFang SC` / `Source Han Sans SC` / `Microsoft YaHei`。
+
+## 6. 论文交付口径与实机截图规范
+
+1. **零内部信息泄漏**：编译后的课程论文 PDF 严禁出现工具/元术语（`Typst`、`SSOT`、`qu-ai-wei`、`Skill`、`Agent`）、内部脚本与 `.json` 文件名（如 `check_artifacts.py`、`dd.json`）及开发批注（`微调间距`、`待补截图`、`占位`）；统一改写为学生工程表达（如「经函数依赖与范式分析，各关系表均满足 3NF/BCNF」「SQL 脚本按建表、导数、对象、验证四步组织」）。
+2. **正常大学生口吻**：禁用 `下沉库内`、`收敛`、`赋能`、`抓手`、`闭环`、`颗粒度`、`痛点 01`、`消解`、`演进` 等架构黑话，详见 [`../qu-ai-wei/db-practicum-adaptation.md`](../qu-ai-wei/db-practicum-adaptation.md#6-交付物零泄漏学生口吻与实机截图协议)。
+3. **无实机截图时禁止留空框**：无法直连 Oracle 19c / PL/SQL Developer 时，不得在正文中放空白 `[待补截图]` 框；应先排入**真实核心 SQL + 三线表格式的预期查询/执行结果**，并在对话中给出 3–4 张截图清单（文件名 + 内容）及可替换页码，待用户发图后替换并重新编译。
