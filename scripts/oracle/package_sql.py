@@ -300,12 +300,12 @@ set NLS_LANG={spec['nls_lang']}
 REM Oracle 19c user-mode backup script (matches references/official-docs/oracle-import-export.md)
 REM Replace <user>/<pass>@{service} with your own credentials before running. Never commit real passwords!
 
-set BACKUP_DIR=C:\\db_backup
-set BACKUP_FILE=%BACKUP_DIR%\\{dmp_name}
+set "BACKUP_DIR=%~dp0backup"
+set "BACKUP_FILE=%BACKUP_DIR%\\{dmp_name}"
 
 if not exist "%BACKUP_DIR%" mkdir "%BACKUP_DIR%"
 
-exp <user>/<pass>@{service} file=%BACKUP_FILE% owner=<user>
+exp <user>/<pass>@{service} file="%BACKUP_FILE%" owner=<user>
 echo.
 echo Verify output ends with "Export terminated successfully without warnings."
 pause
@@ -321,9 +321,12 @@ REM Oracle 19c cross-user restore script (matches references/official-docs/oracl
 REM Replace <user>/<pass>@{service} with the target schema credentials before running.
 REM Equivalent to answering "yes" at interactive step 6 (ignore=y) and step 9 (full=y).
 
-set BACKUP_FILE=C:\\db_backup\\{dmp_name}
+set "BACKUP_DIR=%~dp0backup"
+set "BACKUP_FILE=%BACKUP_DIR%\\{dmp_name}"
 
-imp <user>/<pass>@{service} file=%BACKUP_FILE% full=y ignore=y
+if not exist "%BACKUP_DIR%" mkdir "%BACKUP_DIR%"
+
+imp <user>/<pass>@{service} file="%BACKUP_FILE%" full=y ignore=y
 echo.
 echo Note: "exported by <source_user>" and charset conversion warnings are normal on cross-user import.
 pause
@@ -472,6 +475,27 @@ def init_bundle(out_dir: Path, service: str, dmp_name: str, encoding: str = "utf
     return _write_bundle(out_dir, contents, service, dmp_name, encoding=encoding)
 
 
+def _leading_directives(text: str) -> tuple[bool, bool]:
+    """Check whether leading non-comment directives already set DEFINE OFF / SERVEROUTPUT ON."""
+    has_define_off = False
+    has_serveroutput = False
+    _masked, raw_nc, _lits = _scan_sql(text)
+    for line in raw_nc.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if re.match(r"^SET\s+DEF(?:INE)?\s+OFF\b", s, flags=re.IGNORECASE):
+            has_define_off = True
+            continue
+        if re.match(r"^SET\s+SERVEROUTPUT\s+ON\b", s, flags=re.IGNORECASE):
+            has_serveroutput = True
+            continue
+        if re.match(r"^(?:SET|REM|PROMPT)\b", s, flags=re.IGNORECASE):
+            continue
+        break
+    return has_define_off, has_serveroutput
+
+
 def package_from_dir(
     src_dir: Path,
     out_dir: Path,
@@ -498,8 +522,14 @@ def package_from_dir(
     report: dict[str, object] | None = None
     if not skip_validate:
         report = validate_paths([str(p) for p in sql_files], check_bundle=True)
-        err_cnt = int(report["summary"]["error_count"])
-        warn_cnt = int(report["summary"]["warning_count"])
+        # Packaging itself generates run_all.sql and .bat runners with explicit NLS_LANG,
+        # so ignore ORC-E04 during pre-packaging checks of raw source directories.
+        err_cnt = sum(1 for i in report["issues"] if i["severity"] == "ERROR")
+        warn_cnt = sum(
+            1
+            for i in report["issues"]
+            if i["severity"] == "WARNING" and i["code"] != "ORC-E04"
+        )
         if err_cnt > 0 and not force:
             return [], report, 1
         if strict and warn_cnt > 0 and not force:
@@ -519,18 +549,29 @@ def package_from_dir(
         buckets[target].append(f"-- Source: {rel}\n{text}\n")
 
     contents: dict[str, str] = {}
-    headers = {
-        "01_schema.sql": "-- 01_schema.sql : Tables & Integrity Constraints\nSET DEFINE OFF;\n",
-        "02_data.sql": "-- 02_data.sql : Seed Data\nSET DEFINE OFF;\n",
-        "03_objects.sql": "-- 03_objects.sql : Indexes, Views, Procedures, Functions & Triggers\nSET DEFINE OFF;\n",
-        "04_verify.sql": "-- 04_verify.sql : Verification Queries & Tests\nSET DEFINE OFF;\nSET SERVEROUTPUT ON SIZE UNLIMITED;\n",
+    titles = {
+        "01_schema.sql": "-- 01_schema.sql : Tables & Integrity Constraints",
+        "02_data.sql": "-- 02_data.sql : Seed Data",
+        "03_objects.sql": "-- 03_objects.sql : Indexes, Views, Procedures, Functions & Triggers",
+        "04_verify.sql": "-- 04_verify.sql : Verification Queries & Tests",
     }
     for name in buckets:
         if buckets[name]:
+            has_def_off, has_srv_out = _leading_directives(buckets[name][0])
+            header_lines = [titles[name]]
+            if not has_def_off:
+                header_lines.append("SET DEFINE OFF;")
+            if name == "04_verify.sql" and not has_srv_out:
+                header_lines.append("SET SERVEROUTPUT ON SIZE UNLIMITED;")
+            header = "\n".join(header_lines) + "\n"
             body = "\n".join(buckets[name])
-            contents[name] = f"{headers[name]}\n{body}"
+            contents[name] = f"{header}\n{body}"
         else:
-            contents[name] = f"{headers[name]}\n-- (No source statements assigned to this step.)\n"
+            header_lines = [titles[name], "SET DEFINE OFF;"]
+            if name == "04_verify.sql":
+                header_lines.append("SET SERVEROUTPUT ON SIZE UNLIMITED;")
+            header = "\n".join(header_lines) + "\n"
+            contents[name] = f"{header}\n-- (No source statements assigned to this step.)\n"
 
     written = _write_bundle(out_dir, contents, service, dmp_name, encoding=encoding)
     return written, report, 0

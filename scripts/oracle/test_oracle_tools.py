@@ -645,5 +645,388 @@ SELECT COUNT(*) FROM lab_device;
             self.assertNotIn("\ufffd", (out / "02_data.sql").read_text(encoding="utf-8"))
 
 
+class TestOracleDdlDmlSemantics(unittest.TestCase):
+    def test_orc_d14_bare_date_literal_vs_to_date(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad = _write(
+                Path(td),
+                "bad_date.sql",
+                """SET DEFINE OFF;
+CREATE TABLE ev (
+    id NUMBER(5) PRIMARY KEY,
+    d1 DATE NOT NULL,
+    t1 TIMESTAMP(6)
+);
+INSERT INTO ev (id, d1, t1) VALUES (1, '2026-12-26', '2026-12-26 14:30:00');
+INSERT INTO ev (id, d1, t1) VALUES (2, '2026/12/27', TO_TIMESTAMP('2026-12-27 09:00:00', 'YYYY-MM-DD HH24:MI:SS'));
+COMMIT;
+""",
+            )
+            r_bad = validate_paths([str(bad)], check_bundle=False)
+            d14 = [i for i in r_bad["issues"] if i["code"] == "ORC-D14"]
+            self.assertEqual(len(d14), 3, d14)
+            self.assertTrue(all(i["severity"] == "ERROR" for i in d14))
+
+            good = _write(
+                Path(td),
+                "good_date.sql",
+                """SET DEFINE OFF;
+CREATE TABLE ev (
+    id NUMBER(5) PRIMARY KEY,
+    d1 DATE NOT NULL,
+    t1 TIMESTAMP(6)
+);
+INSERT INTO ev (id, d1, t1) VALUES (1, TO_DATE('2026-12-26', 'YYYY-MM-DD'), TO_TIMESTAMP('2026-12-26 14:30:00', 'YYYY-MM-DD HH24:MI:SS'));
+INSERT INTO ev (id, d1, t1) VALUES (2, DATE '2026-12-27', SYSTIMESTAMP);
+INSERT INTO ev (id, d1, t1) VALUES (3, SYSDATE, NULL);
+COMMIT;
+""",
+            )
+            r_good = validate_paths([str(good)], check_bundle=False)
+            self.assertEqual(r_good["summary"]["error_count"], 0, r_good["issues"])
+
+    def test_orc_d15_utf8_byte_length_and_char_semantics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad = _write(
+                Path(td),
+                "bad_len.sql",
+                """SET DEFINE OFF;
+CREATE TABLE member_t (
+    id VARCHAR2(10) PRIMARY KEY,
+    nm VARCHAR2(12) NOT NULL,
+    code CHAR(3) NOT NULL,
+    nm_char VARCHAR2(8 CHAR)
+);
+-- '超长中文姓名测试' is 8 chars = 24 UTF-8 bytes > VARCHAR2(12 BYTE)
+INSERT INTO member_t (id, nm, code, nm_char) VALUES ('M1', '超长中文姓名测试', '中文', '超长中文姓名测试');
+-- '超长中文姓名测试多' is 9 chars > VARCHAR2(8 CHAR)
+INSERT INTO member_t (id, nm, code, nm_char) VALUES ('M2', '周明轩', 'ABC', '超长中文姓名测试多');
+COMMIT;
+""",
+            )
+            r_bad = validate_paths([str(bad)], check_bundle=False)
+            d15 = [i for i in r_bad["issues"] if i["code"] == "ORC-D15"]
+            self.assertEqual(len(d15), 3, d15)
+            self.assertTrue(all(i["severity"] == "ERROR" for i in d15))
+
+            good = _write(
+                Path(td),
+                "good_len.sql",
+                """SET DEFINE OFF;
+CREATE TABLE member_t (
+    id VARCHAR2(10) PRIMARY KEY,
+    nm VARCHAR2(12) NOT NULL,
+    code CHAR(6) NOT NULL,
+    nm_char VARCHAR2(8 CHAR)
+);
+INSERT INTO member_t (id, nm, code, nm_char) VALUES ('M1', '周明轩林', '中文', '超长中文姓名测试');
+COMMIT;
+""",
+            )
+            r_good = validate_paths([str(good)], check_bundle=False)
+            self.assertEqual(r_good["summary"]["error_count"], 0, r_good["issues"])
+
+    def test_orc_i01_i02_i03_fk_pk_and_insert_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # I01: missing parent table & missing parent column
+            i01 = _write(
+                Path(td),
+                "i01.sql",
+                """SET DEFINE OFF;
+CREATE TABLE parent_ok (id VARCHAR2(10) PRIMARY KEY);
+CREATE TABLE child_bad (
+    cid VARCHAR2(10) PRIMARY KEY,
+    p_ghost VARCHAR2(10) REFERENCES non_existent_parent(id),
+    p_badcol VARCHAR2(10) REFERENCES parent_ok(no_such_col)
+);
+""",
+            )
+            r_i01 = validate_paths([str(i01)], check_bundle=False)
+            e_i01 = [i for i in r_i01["issues"] if i["code"] == "ORC-I01"]
+            self.assertEqual(len(e_i01), 2, e_i01)
+            self.assertTrue(all(i["severity"] == "ERROR" for i in e_i01))
+
+            # I02: duplicate PK (single, composite, numeric normalization, INSERT ALL)
+            i02 = _write(
+                Path(td),
+                "i02.sql",
+                """SET DEFINE OFF;
+CREATE TABLE t_pk (id VARCHAR2(10) PRIMARY KEY, nm VARCHAR2(20));
+CREATE TABLE t_comp (a NUMBER(5), b VARCHAR2(10), PRIMARY KEY (a, b));
+INSERT INTO t_pk VALUES ('P1', 'Alice');
+INSERT INTO t_pk VALUES ('P1', 'Bob');
+INSERT ALL
+  INTO t_comp (a, b) VALUES (1, 'X')
+  INTO t_comp (a, b) VALUES (1.00, 'X')
+SELECT 1 FROM dual;
+COMMIT;
+""",
+            )
+            r_i02 = validate_paths([str(i02)], check_bundle=False)
+            e_i02 = [i for i in r_i02["issues"] if i["code"] == "ORC-I02"]
+            self.assertEqual(len(e_i02), 2, e_i02)
+            self.assertTrue(all(i["severity"] == "ERROR" for i in e_i02))
+
+            # I03: child before parent & missing parent PK & valid NULL FK / parent-first
+            i03_bad = _write(
+                Path(td),
+                "i03_bad.sql",
+                """SET DEFINE OFF;
+CREATE TABLE p_parent (id VARCHAR2(10) PRIMARY KEY, code VARCHAR2(10) UNIQUE);
+CREATE TABLE p_child (
+    cid VARCHAR2(10) PRIMARY KEY,
+    pid VARCHAR2(10) REFERENCES p_parent(id),
+    pcode VARCHAR2(10),
+    CONSTRAINT fk_pcode FOREIGN KEY (pcode) REFERENCES p_parent(code)
+);
+INSERT INTO p_child (cid, pid, pcode) VALUES ('C1', 'P1', NULL);
+INSERT INTO p_child (cid, pid, pcode) VALUES ('C2', 'P999', 'NOPE');
+INSERT INTO p_parent (id, code) VALUES ('P1', 'K1');
+COMMIT;
+""",
+            )
+            r_i03 = validate_paths([str(i03_bad)], check_bundle=False)
+            e_i03 = [i for i in r_i03["issues"] if i["code"] == "ORC-I03"]
+            self.assertEqual(len(e_i03), 3, e_i03)  # C1 late P1 + C2 missing P999 + C2 missing NOPE
+            self.assertTrue(all(i["severity"] == "ERROR" for i in e_i03))
+
+            # Valid parent-first + NULL self-FK + identity PK parent
+            i03_ok = _write(
+                Path(td),
+                "i03_ok.sql",
+                """SET DEFINE OFF;
+CREATE TABLE p_parent (
+    id NUMBER(10) GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    code VARCHAR2(10) UNIQUE,
+    boss_id NUMBER(10) REFERENCES p_parent(id)
+);
+CREATE TABLE p_child (
+    cid VARCHAR2(10) PRIMARY KEY,
+    pid NUMBER(10) REFERENCES p_parent(id),
+    pcode VARCHAR2(10) REFERENCES p_parent(code)
+);
+INSERT INTO p_parent (code, boss_id) VALUES ('K1', NULL);
+INSERT INTO p_child (cid, pid, pcode) VALUES ('C1', 1, 'K1');
+COMMIT;
+""",
+            )
+            r_ok = validate_paths([str(i03_ok)], check_bundle=False)
+            self.assertEqual(r_ok["summary"]["error_count"], 0, r_ok["issues"])
+
+            # Values containing commas inside quotes must parse cleanly
+            commas = _write(
+                Path(td),
+                "commas.sql",
+                """SET DEFINE OFF;
+CREATE TABLE note_t (id VARCHAR2(10) PRIMARY KEY, txt VARCHAR2(40), dt DATE);
+INSERT INTO note_t (id, txt, dt) VALUES ('N1', 'hello, world (test)', TO_DATE('2026-12-26', 'YYYY-MM-DD'));
+COMMIT;
+""",
+            )
+            r_commas = validate_paths([str(commas)], check_bundle=False)
+            self.assertEqual(r_commas["summary"]["error_count"], 0, r_commas["issues"])
+
+    def test_orc_i04_duplicate_index_on_pk_or_unique(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = _write(
+                Path(td),
+                "dup_idx.sql",
+                """SET DEFINE OFF;
+CREATE TABLE orders_t (
+    ord_id VARCHAR2(12) CONSTRAINT pk_orders_t PRIMARY KEY,
+    ord_no VARCHAR2(20),
+    memo   VARCHAR2(50),
+    CONSTRAINT uq_ord_no UNIQUE (ord_no, memo)
+);
+CREATE INDEX idx_dup_pk ON orders_t (ord_id);
+CREATE UNIQUE INDEX idx_dup_uk ON orders_t (ord_no, memo DESC);
+CREATE INDEX idx_ok_memo ON orders_t (memo);
+CREATE INDEX idx_ok_func ON orders_t (UPPER(ord_id));
+""",
+            )
+            r = validate_paths([str(p)], check_bundle=False)
+            i04 = [i for i in r["issues"] if i["code"] == "ORC-I04"]
+            self.assertEqual(len(i04), 2, i04)
+            self.assertTrue(all(i["severity"] == "ERROR" for i in i04))
+
+    def test_relations_json_crosscheck(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            rel_path = base / "relations.json"
+            rel_path.write_text(
+                json.dumps(
+                    {
+                        "relations": [
+                            {
+                                "name": "DEPT",
+                                "attributes": ["DeptId", "DeptName"],
+                                "primary_key": ["DeptId"],
+                                "foreign_keys": [],
+                            },
+                            {
+                                "name": "EMP",
+                                "attributes": ["EmpId", "EmpName", "DeptId"],
+                                "primary_key": ["EmpId"],
+                                "foreign_keys": [
+                                    {"columns": ["DeptId"], "ref_table": "DEPT", "ref_columns": ["DeptId"]}
+                                ],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            good_sql = _write(
+                base,
+                "good.sql",
+                """SET DEFINE OFF;
+CREATE TABLE DEPT (
+    DeptId VARCHAR2(10) PRIMARY KEY,
+    DeptName VARCHAR2(40) NOT NULL
+);
+CREATE TABLE EMP (
+    EmpId VARCHAR2(10) PRIMARY KEY,
+    EmpName VARCHAR2(40) NOT NULL,
+    DeptId VARCHAR2(10) REFERENCES DEPT(DeptId)
+);
+""",
+            )
+            r_good = subprocess.run(
+                [sys.executable, str(VALIDATOR), str(good_sql), "--relations", str(rel_path), "--no-bundle-checks", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_good.returncode, 0, r_good.stdout)
+            data_good = json.loads(r_good.stdout)
+            self.assertTrue(data_good["summary"]["relations_checked"])
+            self.assertEqual(data_good["summary"]["relations_count"], 2)
+            self.assertEqual(data_good["summary"]["error_count"], 0)
+            self.assertEqual(data_good["summary"]["warning_count"], 0)
+
+            bad_sql = _write(
+                base,
+                "bad.sql",
+                """SET DEFINE OFF;
+CREATE TABLE DEPT (
+    DeptId VARCHAR2(10) PRIMARY KEY,
+    ExtraCol VARCHAR2(10)
+);
+CREATE TABLE GHOST_TBL (id NUMBER(5) PRIMARY KEY);
+""",
+            )
+            r_bad = validate_paths([str(bad_sql)], check_bundle=False, relations_path=rel_path)
+            r_codes = _codes(r_bad)
+            self.assertIn("ORC-R01", r_codes)
+            self.assertEqual(r_bad["summary"]["error_count"], 2)  # missing DeptName + missing EMP
+
+    def test_gbk_corruption_no_ufffd_storm_and_ufffd_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # Valid GBK with many Chinese rows + corrupt trailing bytes -> exactly 1 ORC-E01
+            gbk_lines = ["SET DEFINE OFF;"] + [
+                f"INSERT INTO t VALUES ({i}, '陕西杨陵健身房测试数据第{i}条记录');" for i in range(1, 51)
+            ]
+            corrupt_gbk = base / "corrupt_gbk.sql"
+            corrupt_gbk.write_bytes("\r\n".join(gbk_lines).encode("gbk") + b"\r\n\xff\xfe\r\n")
+            r_corrupt = validate_paths([str(corrupt_gbk)], check_bundle=False)
+            e01_corrupt = [i for i in r_corrupt["issues"] if i["code"] == "ORC-E01"]
+            self.assertEqual(len(e01_corrupt), 1, e01_corrupt)
+
+            # Valid UTF-8 with 10 lines containing persisted U+FFFD -> 3 samples + 1 summary = 4
+            ufffd_sql = _write(
+                base,
+                "ufffd_many.sql",
+                "SET DEFINE OFF;\n" + "\n".join(f"SELECT '坏\ufffd{i}' FROM dual;" for i in range(1, 11)) + "\n",
+            )
+            r_ufffd = validate_paths([str(ufffd_sql)], check_bundle=False)
+            e01_ufffd = [i for i in r_ufffd["issues"] if i["code"] == "ORC-E01"]
+            self.assertEqual(len(e01_ufffd), 4, e01_ufffd)
+            self.assertIn("7 additional line(s)", e01_ufffd[-1]["message"])
+
+    def test_orc_e04_stray_comment_and_packager_dedup_and_relative_backup_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src = base / "src"
+            # Stray AL32UTF8 / UTF-8 comment without NLS_LANG= must STILL trigger ORC-E04
+            _write(
+                src,
+                "01_schema.sql",
+                """-- Encoding: UTF-8 (AL32UTF8)
+SET DEFINE OFF;
+CREATE TABLE t_gym (id VARCHAR2(10) PRIMARY KEY, nm VARCHAR2(40));
+""",
+            )
+            _write(
+                src,
+                "02_data.sql",
+                "SET DEFINE OFF;\n"
+                + "\n".join(f"INSERT INTO t_gym VALUES ('G{i:02d}', '课程{i}');" for i in range(1, 11))
+                + "\nCOMMIT;\n",
+            )
+            _write(
+                src,
+                "03_objects.sql",
+                """SET DEFINE OFF;
+CREATE INDEX idx_gym_nm ON t_gym (nm);
+CREATE OR REPLACE VIEW v_gym AS SELECT id, nm FROM t_gym;
+CREATE OR REPLACE PROCEDURE sp_gym(p_cnt OUT NUMBER) AS
+BEGIN
+    SELECT COUNT(*) INTO p_cnt FROM t_gym;
+END sp_gym;
+/
+CREATE OR REPLACE TRIGGER trg_gym
+BEFORE INSERT ON t_gym
+FOR EACH ROW
+BEGIN
+    NULL;
+END trg_gym;
+/
+""",
+            )
+            _write(
+                src,
+                "04_verify.sql",
+                """SET SERVEROUTPUT ON;
+SET DEFINE OFF;
+SELECT COUNT(*) FROM t_gym;
+""",
+            )
+            _write(src, "README.md", "本目录为 UTF-8 编码。")
+
+            r_src = validate_paths([str(src)], check_bundle=True)
+            self.assertIn("ORC-E04", _codes(r_src))
+
+            # Packaging raw src with --strict succeeds (packager adds NLS_LANG= runners)
+            dist = base / "dist"
+            proc = subprocess.run(
+                [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(dist), "--encoding", "both", "--strict"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            # No duplicate SET DEFINE OFF or SET SERVEROUTPUT ON in packaged SQL
+            for fn in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql"):
+                txt = (dist / fn).read_text(encoding="utf-8")
+                self.assertEqual(txt.upper().count("SET DEFINE OFF"), 1, fn)
+            v_txt = (dist / "04_verify.sql").read_text(encoding="utf-8")
+            self.assertEqual(v_txt.upper().count("SET SERVEROUTPUT ON"), 1)
+
+            # Portable relative BACKUP_DIR in exp/imp .bat scripts (no hardcoded C:\db_backup)
+            for bat_dir in (dist, dist / "gbk"):
+                for bat_name in ("exp_backup.bat", "imp_restore.bat"):
+                    bat_txt = (bat_dir / bat_name).read_text(encoding="ascii")
+                    self.assertIn('set "BACKUP_DIR=%~dp0backup"', bat_txt)
+                    self.assertIn('if not exist "%BACKUP_DIR%" mkdir "%BACKUP_DIR%"', bat_txt)
+                    self.assertNotIn("C:\\db_backup", bat_txt)
+
+            # Packaged dist passes --strict with 0 errors and 0 warnings
+            r_dist = validate_paths([str(dist)], check_bundle=True)
+            self.assertEqual(r_dist["summary"]["error_count"], 0, r_dist["issues"])
+            self.assertEqual(r_dist["summary"]["warning_count"], 0, r_dist["issues"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

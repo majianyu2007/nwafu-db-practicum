@@ -63,9 +63,14 @@ DUMMY_LITERALS = {
 RE_TOKEN = re.compile(r'"[^"]*"|[A-Za-z_][A-Za-z0-9_$#]*|[0-9]+|[:;().,/]|[^\s\w]')
 RE_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 RE_ENCODING_NOTE = re.compile(
-    r"\b(?:NLS_LANG|AL32UTF8|ZHS16GBK|UTF-?8|UTF8-BOM|GBK|GB18030|CHCP\s+(?:65001|936))\b",
+    r"\bNLS_LANG\s*=",
     flags=re.IGNORECASE,
 )
+RE_DATE_LIKE_LITERAL = re.compile(
+    r"^\d{4}[-/]\d{2}[-/]\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$"
+)
+RE_NUMERIC_LITERAL = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+MAX_UFFFD_SAMPLES = 3
 
 
 def read_sql_file(path: Path) -> tuple[str, str, list[Issue]]:
@@ -120,21 +125,42 @@ def read_sql_file(path: Path) -> tuple[str, str, list[Issue]]:
                     )
                 )
 
-    # Check for U+FFFD replacement characters already persisted in the file
-    if "\ufffd" in text:
+    # Check for U+FFFD replacement characters already persisted in the file.
+    # Skip when encoding == "invalid" because fallback replace-decoding of a
+    # corrupt GBK file otherwise floods hundreds of bogus U+FFFD errors.
+    if encoding != "invalid" and "\ufffd" in text:
+        found = 0
+        extra = 0
+        last_line = 1
         for line_no, line in enumerate(text.splitlines(), start=1):
             if "\ufffd" in line:
-                col = line.index("\ufffd") + 1
-                issues.append(
-                    Issue(
-                        severity="ERROR",
-                        code="ORC-E01",
-                        file=fname,
-                        line=line_no,
-                        message=f"Garbled replacement character U+FFFD detected at column {col}.",
-                        hint="Restore the original Chinese text from a clean source and repackage with matching NLS_LANG (AL32UTF8 or ZHS16GBK).",
+                found += 1
+                last_line = line_no
+                if found <= MAX_UFFFD_SAMPLES:
+                    col = line.index("\ufffd") + 1
+                    issues.append(
+                        Issue(
+                            severity="ERROR",
+                            code="ORC-E01",
+                            file=fname,
+                            line=line_no,
+                            message=f"Garbled replacement character U+FFFD detected at column {col}.",
+                            hint="Restore the original Chinese text from a clean source and repackage with matching NLS_LANG (AL32UTF8 or ZHS16GBK).",
+                        )
                     )
+                else:
+                    extra += 1
+        if extra > 0:
+            issues.append(
+                Issue(
+                    severity="ERROR",
+                    code="ORC-E01",
+                    file=fname,
+                    line=last_line,
+                    message=f"Garbled replacement character U+FFFD also detected on {extra} additional line(s) (truncated at {MAX_UFFFD_SAMPLES} samples).",
+                    hint="Restore the original Chinese text from a clean source and repackage with matching NLS_LANG (AL32UTF8 or ZHS16GBK).",
                 )
+            )
 
     return text, encoding, issues
 
@@ -166,6 +192,62 @@ class SqlUnit:
 
 
 @dataclass
+class ColumnDef:
+    name: str
+    raw_name: str
+    data_type: str
+    length: int | None = None
+    length_unit: str = "BYTE"
+    is_identity: bool = False
+
+
+@dataclass
+class ForeignKeyDef:
+    columns: list[str]
+    ref_table: str
+    ref_columns: list[str]
+    file: str
+    line: int
+    constraint_name: str = ""
+
+
+@dataclass
+class TableSchema:
+    name: str
+    file: str
+    line: int
+    declared: bool = True
+    columns: dict[str, ColumnDef] = field(default_factory=dict)
+    column_order: list[str] = field(default_factory=list)
+    primary_key: list[str] = field(default_factory=list)
+    unique_keys: list[list[str]] = field(default_factory=list)
+    foreign_keys: list[ForeignKeyDef] = field(default_factory=list)
+    pk_name: str = ""
+    uk_names: dict[tuple[str, ...], str] = field(default_factory=dict)
+
+
+@dataclass
+class IndexDef:
+    name: str
+    table: str
+    columns: list[str]
+    unique: bool
+    file: str
+    line: int
+    has_expression: bool = False
+
+
+@dataclass
+class InsertRow:
+    table: str
+    columns: list[str] | None
+    values: list[str]
+    file: str
+    line: int
+    seq: int
+
+
+@dataclass
 class BundleSummary:
     files: list[str] = field(default_factory=list)
     tables: list[str] = field(default_factory=list)
@@ -190,6 +272,10 @@ class BundleSummary:
     encodings: dict[str, str] = field(default_factory=dict)
     has_cjk: bool = False
     has_encoding_note: bool = False
+    schemas: dict[str, TableSchema] = field(default_factory=dict)
+    index_defs: list[IndexDef] = field(default_factory=list)
+    insert_rows: list[InsertRow] = field(default_factory=list)
+    next_insert_seq: int = 0
 
 
 def _norm_ident(raw: str) -> str:
@@ -310,33 +396,167 @@ def _scan_sql(text: str) -> tuple[str, str, list[tuple[int, int, str]]]:
 
 
 def _split_top_level_commas(text: str) -> list[str]:
-    """Split text on commas at parenthesis depth 0."""
+    """Split text on commas at parenthesis depth 0, respecting SQL quotes."""
     parts: list[str] = []
     depth = 0
     start = 0
-    for idx, ch in enumerate(text):
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch in ("q", "Q") and nxt == "'" and i + 2 < n:
+            opener = text[i + 2]
+            closer = {"[": "]", "(": ")", "{": "}", "<": ">"}.get(opener, opener)
+            j = i + 3
+            while j < n:
+                if text[j] == closer and j + 1 < n and text[j + 1] == "'":
+                    i = j + 2
+                    break
+                j += 1
+            else:
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if text[i] == "'":
+                    if i + 1 < n and text[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 1
+            i += 1
+            continue
         if ch == "(":
             depth += 1
         elif ch == ")" and depth > 0:
             depth -= 1
         elif ch == "," and depth == 0:
-            parts.append(text[start:idx])
-            start = idx + 1
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
     parts.append(text[start:])
     return parts
 
 
 def _extract_matching_paren(text: str, open_idx: int) -> int:
-    """Return index of matching ')' for '(' at open_idx, or -1."""
+    """Return index of matching ')' for '(' at open_idx, respecting SQL quotes, or -1."""
     depth = 0
-    for i in range(open_idx, len(text)):
-        if text[i] == "(":
+    n = len(text)
+    i = open_idx
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch in ("q", "Q") and nxt == "'" and i + 2 < n:
+            opener = text[i + 2]
+            closer = {"[": "]", "(": ")", "{": "}", "<": ">"}.get(opener, opener)
+            j = i + 3
+            while j < n:
+                if text[j] == closer and j + 1 < n and text[j + 1] == "'":
+                    i = j + 2
+                    break
+                j += 1
+            else:
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                if text[i] == "'":
+                    if i + 1 < n and text[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 1
+            i += 1
+            continue
+        if ch == "(":
             depth += 1
-        elif text[i] == ")":
+        elif ch == ")":
             depth -= 1
             if depth == 0:
                 return i
+        i += 1
     return -1
+
+
+def _extract_string_literal(expr: str) -> str | None:
+    """If expr is a single SQL string literal ('...' or q'[...]'), return its unescaped value."""
+    s = expr.strip()
+    n = len(s)
+    if n < 2:
+        return None
+    if s[0] in ("q", "Q") and s[1] == "'" and n >= 5:
+        opener = s[2]
+        closer = {"[": "]", "(": ")", "{": "}", "<": ">"}.get(opener, opener)
+        if s[-2] == closer and s[-1] == "'":
+            return s[3:-2]
+        return None
+    if s[0] == "'":
+        i = 1
+        buf: list[str] = []
+        while i < n:
+            if s[i] == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                if i == n - 1:
+                    return "".join(buf)
+                return None
+            buf.append(s[i])
+            i += 1
+    return None
+
+
+def _parse_ident_list(raw: str) -> list[str]:
+    cols: list[str] = []
+    for part in _split_top_level_commas(raw):
+        tok = part.strip()
+        if not tok:
+            continue
+        cols.append(_norm_ident(tok))
+    return cols
+
+
+def _is_null_literal(expr: str) -> bool:
+    return expr.strip().upper() == "NULL"
+
+
+def _parse_literal_key_value(expr: str) -> tuple[str, str] | None:
+    """Return a hashable canonical tuple for pure string/numeric literals, else None."""
+    s = _extract_string_literal(expr)
+    if s is not None:
+        return ("STR", s)
+    t = expr.strip()
+    if RE_NUMERIC_LITERAL.match(t):
+        if "." in t:
+            int_part, frac_part = t.split(".", 1)
+            frac_part = frac_part.rstrip("0")
+            sign = "-" if int_part.startswith("-") else ""
+            digits = int_part.lstrip("+-").lstrip("0") or "0"
+            canon = f"{sign}{digits}.{frac_part}" if frac_part else f"{sign}{digits}"
+        else:
+            sign = "-" if t.startswith("-") else ""
+            digits = t.lstrip("+-").lstrip("0") or "0"
+            canon = f"{sign}{digits}"
+        if canon == "-0":
+            canon = "0"
+        return ("NUM", canon)
+    return None
 
 
 def _has_standalone_slash_after(raw_no_comments: str, pos: int) -> tuple[bool, int | None]:
@@ -863,7 +1083,22 @@ def _check_trigger_body(filename: str, unit: SqlUnit) -> list[Issue]:
     return issues
 
 
-def _parse_table_constraints(stmt_masked: str, summary: BundleSummary, table_name: str) -> None:
+def _parse_table_constraints(
+    stmt_masked: str,
+    summary: BundleSummary,
+    table_name: str,
+    filename: str = "",
+    start_line: int = 1,
+) -> None:
+    schema = summary.schemas.get(table_name)
+    if schema is None:
+        schema = TableSchema(name=table_name, file=filename, line=start_line, declared=True)
+        summary.schemas[table_name] = schema
+    elif not schema.declared:
+        schema.declared = True
+        schema.file = filename
+        schema.line = start_line
+
     open_idx = stmt_masked.find("(")
     if open_idx == -1:
         return
@@ -871,7 +1106,12 @@ def _parse_table_constraints(stmt_masked: str, summary: BundleSummary, table_nam
     if close_idx == -1:
         return
     inner = stmt_masked[open_idx + 1 : close_idx]
-    for item in _split_top_level_commas(inner):
+    for raw_item in _split_top_level_commas(inner):
+        item = raw_item.strip()
+        if not item:
+            continue
+
+        # Count constraints as before
         if re.search(r"\bPRIMARY\s+KEY\b", item, flags=re.IGNORECASE):
             summary.constraints["PRIMARY KEY"] += 1
             summary.tables_with_pk.add(table_name)
@@ -884,11 +1124,303 @@ def _parse_table_constraints(stmt_masked: str, summary: BundleSummary, table_nam
         if re.search(r"\bUNIQUE\b", item, flags=re.IGNORECASE):
             summary.constraints["UNIQUE"] += 1
 
+        # Table-level PRIMARY KEY
+        m_tpk = re.match(
+            rf"^(?:CONSTRAINT\s+({IDENT_PART})\s+)?PRIMARY\s+KEY\s*\(([^)]+)\)",
+            item,
+            flags=re.IGNORECASE,
+        )
+        if m_tpk:
+            cname = _norm_ident(m_tpk.group(1)) if m_tpk.group(1) else ""
+            cols = _parse_ident_list(m_tpk.group(2))
+            if cols:
+                schema.primary_key = cols
+                schema.pk_name = cname
+            continue
 
-def _record_insert_rows(stmt_masked: str, summary: BundleSummary) -> None:
+        # Table-level UNIQUE
+        m_tuk = re.match(
+            rf"^(?:CONSTRAINT\s+({IDENT_PART})\s+)?UNIQUE\s*\(([^)]+)\)",
+            item,
+            flags=re.IGNORECASE,
+        )
+        if m_tuk:
+            cname = _norm_ident(m_tuk.group(1)) if m_tuk.group(1) else ""
+            cols = _parse_ident_list(m_tuk.group(2))
+            if cols:
+                schema.unique_keys.append(cols)
+                if cname:
+                    schema.uk_names[tuple(cols)] = cname
+            continue
+
+        # Table-level FOREIGN KEY
+        m_tfk = re.match(
+            rf"^(?:CONSTRAINT\s+({IDENT_PART})\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+{QUAL_IDENT}(?:\s*\(([^)]+)\))?",
+            item,
+            flags=re.IGNORECASE,
+        )
+        if m_tfk:
+            cname = _norm_ident(m_tfk.group(1)) if m_tfk.group(1) else ""
+            local_cols = _parse_ident_list(m_tfk.group(2))
+            ref_tbl = _norm_ident(m_tfk.group(4))
+            ref_cols = _parse_ident_list(m_tfk.group(5)) if m_tfk.group(5) else []
+            schema.foreign_keys.append(
+                ForeignKeyDef(
+                    columns=local_cols,
+                    ref_table=ref_tbl,
+                    ref_columns=ref_cols,
+                    file=filename,
+                    line=start_line,
+                    constraint_name=cname,
+                )
+            )
+            continue
+
+        # Table-level CHECK / supplemental clauses (not a column definition)
+        if re.match(rf"^(?:CONSTRAINT\s+{IDENT_PART}\s+)?CHECK\s*\(", item, flags=re.IGNORECASE):
+            continue
+        if re.match(r"^(?:SUPPLEMENTAL|PERIOD)\b", item, flags=re.IGNORECASE):
+            continue
+
+        # Column definition
+        m_col = re.match(rf"^({IDENT_PART})\s+(.+)$", item, flags=re.IGNORECASE | re.DOTALL)
+        if not m_col:
+            continue
+        raw_col = m_col.group(1).strip()
+        col_name = _norm_ident(raw_col)
+        rest = m_col.group(2).strip()
+
+        data_type = ""
+        length: int | None = None
+        length_unit = "BYTE"
+
+        m_str_t = re.match(
+            r"^(VARCHAR2|VARCHAR|CHAR)\s*\(\s*(\d+)\s*(BYTE|CHAR)?\s*\)",
+            rest,
+            flags=re.IGNORECASE,
+        )
+        m_nstr_t = re.match(
+            r"^(NVARCHAR2|NCHAR)\s*\(\s*(\d+)\s*\)",
+            rest,
+            flags=re.IGNORECASE,
+        )
+        m_ts_t = re.match(
+            r"^TIMESTAMP(?:\s*\(\s*\d+\s*\))?(?:\s+WITH(?:\s+LOCAL)?\s+TIME\s+ZONE)?\b",
+            rest,
+            flags=re.IGNORECASE,
+        )
+        m_date_t = re.match(r"^DATE\b", rest, flags=re.IGNORECASE)
+        m_gen_t = re.match(r"^([A-Za-z][A-Za-z0-9_]*)", rest)
+
+        if m_str_t:
+            data_type = m_str_t.group(1).upper()
+            length = int(m_str_t.group(2))
+            length_unit = m_str_t.group(3).upper() if m_str_t.group(3) else "BYTE"
+        elif m_nstr_t:
+            data_type = m_nstr_t.group(1).upper()
+            length = int(m_nstr_t.group(2))
+            length_unit = "CHAR"
+        elif m_ts_t:
+            data_type = "TIMESTAMP"
+        elif m_date_t:
+            data_type = "DATE"
+        elif m_gen_t:
+            data_type = m_gen_t.group(1).upper()
+
+        is_identity = bool(re.search(r"\bGENERATED\b.*\bAS\s+IDENTITY\b", rest, flags=re.IGNORECASE | re.DOTALL))
+        schema.columns[col_name] = ColumnDef(
+            name=col_name,
+            raw_name=raw_col,
+            data_type=data_type,
+            length=length,
+            length_unit=length_unit,
+            is_identity=is_identity,
+        )
+        if col_name not in schema.column_order:
+            schema.column_order.append(col_name)
+
+        # Inline PRIMARY KEY
+        m_ipk = re.search(rf"(?:CONSTRAINT\s+({IDENT_PART})\s+)?PRIMARY\s+KEY\b", rest, flags=re.IGNORECASE)
+        if m_ipk:
+            schema.primary_key = [col_name]
+            schema.pk_name = _norm_ident(m_ipk.group(1)) if m_ipk.group(1) else ""
+
+        # Inline UNIQUE
+        m_iuk = re.search(rf"(?:CONSTRAINT\s+({IDENT_PART})\s+)?UNIQUE\b", rest, flags=re.IGNORECASE)
+        if m_iuk:
+            schema.unique_keys.append([col_name])
+            if m_iuk.group(1):
+                schema.uk_names[(col_name,)] = _norm_ident(m_iuk.group(1))
+
+        # Inline REFERENCES
+        m_ifk = re.search(
+            rf"(?:CONSTRAINT\s+({IDENT_PART})\s+)?REFERENCES\s+{QUAL_IDENT}(?:\s*\(([^)]+)\))?",
+            rest,
+            flags=re.IGNORECASE,
+        )
+        if m_ifk:
+            cname = _norm_ident(m_ifk.group(1)) if m_ifk.group(1) else ""
+            ref_tbl = _norm_ident(m_ifk.group(3))
+            ref_cols = _parse_ident_list(m_ifk.group(4)) if m_ifk.group(4) else []
+            schema.foreign_keys.append(
+                ForeignKeyDef(
+                    columns=[col_name],
+                    ref_table=ref_tbl,
+                    ref_columns=ref_cols,
+                    file=filename,
+                    line=start_line,
+                    constraint_name=cname,
+                )
+            )
+
+
+def _parse_alter_table_schema(
+    stmt_masked: str,
+    table_name: str,
+    filename: str,
+    start_line: int,
+    summary: BundleSummary,
+) -> None:
+    if not re.search(r"\bADD\b", stmt_masked, flags=re.IGNORECASE):
+        return
+    schema = summary.schemas.get(table_name)
+    if schema is None:
+        schema = TableSchema(name=table_name, file=filename, line=start_line, declared=False)
+        summary.schemas[table_name] = schema
+
+    for m_pk in re.finditer(
+        rf"(?:CONSTRAINT\s+({IDENT_PART})\s+)?PRIMARY\s+KEY\s*\(([^)]+)\)",
+        stmt_masked,
+        flags=re.IGNORECASE,
+    ):
+        cols = _parse_ident_list(m_pk.group(2))
+        if cols:
+            schema.primary_key = cols
+            schema.pk_name = _norm_ident(m_pk.group(1)) if m_pk.group(1) else ""
+
+    for m_uk in re.finditer(
+        rf"(?:CONSTRAINT\s+({IDENT_PART})\s+)?UNIQUE\s*\(([^)]+)\)",
+        stmt_masked,
+        flags=re.IGNORECASE,
+    ):
+        cols = _parse_ident_list(m_uk.group(2))
+        if cols:
+            schema.unique_keys.append(cols)
+            if m_uk.group(1):
+                schema.uk_names[tuple(cols)] = _norm_ident(m_uk.group(1))
+
+    for m_fk in re.finditer(
+        rf"(?:CONSTRAINT\s+({IDENT_PART})\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+{QUAL_IDENT}(?:\s*\(([^)]+)\))?",
+        stmt_masked,
+        flags=re.IGNORECASE,
+    ):
+        cname = _norm_ident(m_fk.group(1)) if m_fk.group(1) else ""
+        local_cols = _parse_ident_list(m_fk.group(2))
+        ref_tbl = _norm_ident(m_fk.group(4))
+        ref_cols = _parse_ident_list(m_fk.group(5)) if m_fk.group(5) else []
+        schema.foreign_keys.append(
+            ForeignKeyDef(
+                columns=local_cols,
+                ref_table=ref_tbl,
+                ref_columns=ref_cols,
+                file=filename,
+                line=start_line,
+                constraint_name=cname,
+            )
+        )
+
+
+def _parse_create_index_def(
+    stmt_masked: str,
+    idx_name: str,
+    is_unique: bool,
+    filename: str,
+    start_line: int,
+    summary: BundleSummary,
+) -> None:
+    m_on = re.search(rf"\bON\s+{QUAL_IDENT}\s*\(", stmt_masked, flags=re.IGNORECASE)
+    if not m_on:
+        return
+    tbl = _norm_ident(m_on.group(2))
+    open_idx = m_on.end() - 1
+    close_idx = _extract_matching_paren(stmt_masked, open_idx)
+    if close_idx == -1:
+        return
+    inner = stmt_masked[open_idx + 1 : close_idx]
+    cols: list[str] = []
+    has_expr = False
+    for raw_part in _split_top_level_commas(inner):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if "(" in part or ")" in part:
+            has_expr = True
+            cols.append(part.upper())
+            continue
+        part = re.sub(r"\s+(?:ASC|DESC)(?:\s+NULLS\s+(?:FIRST|LAST))?\s*$", "", part, flags=re.IGNORECASE)
+        part = re.sub(r"\s+NULLS\s+(?:FIRST|LAST)\s*$", "", part, flags=re.IGNORECASE).strip()
+        cols.append(_norm_ident(part))
+    summary.index_defs.append(
+        IndexDef(
+            name=idx_name,
+            table=tbl,
+            columns=cols,
+            unique=is_unique,
+            file=filename,
+            line=start_line,
+            has_expression=has_expr,
+        )
+    )
+
+
+def _parse_single_into_values(
+    masked: str,
+    raw_nc: str,
+    pos: int,
+) -> tuple[str, list[str] | None, list[str] | None, int] | None:
+    """Parse `<tbl> [(cols)] VALUES (vals)` starting right after `INTO`.
+
+    Returns (table_name, cols_or_none, values_or_none, next_pos) or None.
+    """
+    m_tbl = re.match(rf"\s*{QUAL_IDENT}", masked[pos:], flags=re.IGNORECASE)
+    if not m_tbl:
+        return None
+    tbl = _norm_ident(m_tbl.group(2))
+    cur = pos + m_tbl.end()
+    n = len(masked)
+    while cur < n and masked[cur].isspace():
+        cur += 1
+
+    cols: list[str] | None = None
+    if cur < n and masked[cur] == "(":
+        close_col = _extract_matching_paren(raw_nc, cur)
+        if close_col == -1:
+            return None
+        cols = _parse_ident_list(raw_nc[cur + 1 : close_col])
+        cur = close_col + 1
+        while cur < n and masked[cur].isspace():
+            cur += 1
+
+    m_val = re.match(r"VALUES\s*\(", masked[cur:], flags=re.IGNORECASE)
+    if not m_val:
+        return tbl, cols, None, cur
+    open_val = cur + m_val.end() - 1
+    close_val = _extract_matching_paren(raw_nc, open_val)
+    if close_val == -1:
+        return tbl, cols, None, cur
+    vals = [v.strip() for v in _split_top_level_commas(raw_nc[open_val + 1 : close_val])]
+    return tbl, cols, vals, close_val + 1
+
+
+def _record_insert_rows(
+    stmt_masked: str,
+    stmt_raw_nc: str,
+    summary: BundleSummary,
+    filename: str = "",
+    start_line: int = 1,
+) -> None:
     # INSERT ALL / INSERT FIRST multi-table or multi-row insert
     if re.match(r"^\s*INSERT\s+(?:ALL|FIRST)\b", stmt_masked, flags=re.IGNORECASE):
-        # Stop before final SELECT clause at paren depth 0
         depth = 0
         sel_pos = len(stmt_masked)
         for m in re.finditer(r"[()]|\bSELECT\b", stmt_masked, flags=re.IGNORECASE):
@@ -900,20 +1432,50 @@ def _record_insert_rows(stmt_masked: str, summary: BundleSummary) -> None:
             elif tok == "SELECT" and depth == 0:
                 sel_pos = m.start()
                 break
-        prefix = stmt_masked[:sel_pos]
-        for m in re.finditer(rf"\bINTO\s+{QUAL_IDENT}\b", prefix, flags=re.IGNORECASE):
-            tbl = _norm_ident(m.group(2))
+        prefix_masked = stmt_masked[:sel_pos]
+        for m in re.finditer(r"\bINTO\b", prefix_masked, flags=re.IGNORECASE):
+            parsed = _parse_single_into_values(prefix_masked, stmt_raw_nc[:sel_pos], m.end())
+            if not parsed:
+                continue
+            tbl, cols, vals, _nxt = parsed
             summary.row_counts[tbl] = summary.row_counts.get(tbl, 0) + 1
+            if vals is not None:
+                line_no = start_line + stmt_masked.count("\n", 0, m.start())
+                summary.next_insert_seq += 1
+                summary.insert_rows.append(
+                    InsertRow(
+                        table=tbl,
+                        columns=cols,
+                        values=vals,
+                        file=filename,
+                        line=line_no,
+                        seq=summary.next_insert_seq,
+                    )
+                )
         return
 
-    # Standard INSERT INTO table ... VALUES (...)
-    m = re.match(rf"^\s*INSERT\s+INTO\s+{QUAL_IDENT}\b", stmt_masked, flags=re.IGNORECASE)
+    # Standard INSERT INTO table [(cols)] VALUES (...)
+    m = re.match(r"^\s*INSERT\s+INTO\b", stmt_masked, flags=re.IGNORECASE)
     if not m:
         return
-    tbl = _norm_ident(m.group(2))
-    if re.search(r"\bVALUES\s*\(", stmt_masked[m.end() :], flags=re.IGNORECASE):
+    parsed = _parse_single_into_values(stmt_masked, stmt_raw_nc, m.end())
+    if not parsed:
+        return
+    tbl, cols, vals, nxt = parsed
+    if vals is not None:
         summary.row_counts[tbl] = summary.row_counts.get(tbl, 0) + 1
-    elif re.search(r"\bSELECT\b", stmt_masked[m.end() :], flags=re.IGNORECASE):
+        summary.next_insert_seq += 1
+        summary.insert_rows.append(
+            InsertRow(
+                table=tbl,
+                columns=cols,
+                values=vals,
+                file=filename,
+                line=start_line,
+                seq=summary.next_insert_seq,
+            )
+        )
+    elif re.search(r"\bSELECT\b", stmt_masked[nxt:], flags=re.IGNORECASE):
         summary.select_inserts[tbl] = summary.select_inserts.get(tbl, 0) + 1
 
 
@@ -1023,7 +1585,7 @@ def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
             if tbl not in summary.tables:
                 summary.tables.append(tbl)
             summary.row_counts.setdefault(tbl, 0)
-            _parse_table_constraints(sm, summary, tbl)
+            _parse_table_constraints(sm, summary, tbl, filename=fname, start_line=unit.start_line)
             continue
 
         # ALTER TABLE ... ADD/MODIFY constraints
@@ -1041,12 +1603,16 @@ def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
                 summary.constraints["UNIQUE"] += 1
             if re.search(r"\bMODIFY\b.*\bNOT\s+NULL\b", sm, flags=re.IGNORECASE | re.DOTALL):
                 summary.constraints["NOT NULL"] += 1
+            _parse_alter_table_schema(sm, tbl, fname, unit.start_line, summary)
             continue
 
         # CREATE INDEX
-        m_idx = re.match(rf"^\s*CREATE\s+(?:UNIQUE\s+|BITMAP\s+)?INDEX\s+{QUAL_IDENT}\b", sm, flags=re.IGNORECASE)
+        m_idx = re.match(rf"^\s*CREATE\s+(UNIQUE\s+|BITMAP\s+)?INDEX\s+{QUAL_IDENT}\b", sm, flags=re.IGNORECASE)
         if m_idx:
-            summary.indexes.append(_norm_ident(m_idx.group(2)))
+            is_unique = bool(m_idx.group(1) and m_idx.group(1).strip().upper() == "UNIQUE")
+            idx_name = _norm_ident(m_idx.group(3))
+            summary.indexes.append(idx_name)
+            _parse_create_index_def(sm, idx_name, is_unique, fname, unit.start_line, summary)
             continue
 
         # CREATE VIEW
@@ -1058,7 +1624,7 @@ def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
         # INSERT statements
         if re.match(r"^\s*INSERT\b", sm, flags=re.IGNORECASE):
             has_top_level_insert = True
-            _record_insert_rows(sm, summary)
+            _record_insert_rows(sm, unit.raw_no_comments, summary, filename=fname, start_line=unit.start_line)
 
     # 4. COMMIT check for scripts with top-level INSERT
     if has_top_level_insert and not has_commit:
@@ -1156,8 +1722,417 @@ def _check_bundle_completeness(
     return issues, missing
 
 
+def _check_ddl_dml_semantics(summary: BundleSummary) -> list[Issue]:
+    """Static cross-statement Oracle 19c checks:
+    - ORC-D14: bare date-like literal into DATE/TIMESTAMP without TO_DATE/TO_TIMESTAMP/DATE '...' (ORA-01861)
+    - ORC-D15: string literal UTF-8 byte/char length exceeding VARCHAR2/CHAR column size (ORA-12899)
+    - ORC-I01: FK referencing non-existent parent table or column (ORA-00942/ORA-02270)
+    - ORC-I02: duplicate literal PK tuple within INSERT rows (ORA-00001)
+    - ORC-I03: child INSERT referencing missing parent key or inserted before parent row (ORA-02291)
+    - ORC-I04: explicit CREATE [UNIQUE] INDEX duplicating PK or UNIQUE constraint column list (ORA-01408)
+    """
+    issues: list[Issue] = []
+
+    # 1. ORC-I01: FK target table/column existence
+    for tbl_name, schema in summary.schemas.items():
+        if not schema.foreign_keys:
+            continue
+        for fk in schema.foreign_keys:
+            parent = summary.schemas.get(fk.ref_table)
+            if parent is None or not parent.declared:
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="ORC-I01",
+                        file=fk.file or schema.file,
+                        line=fk.line or schema.line,
+                        message=f"FOREIGN KEY on `{tbl_name}({', '.join(fk.columns)})` references non-existent parent table `{fk.ref_table}` (ORA-00942).",
+                        hint="Verify the referenced table name spelling and ensure parent CREATE TABLE appears in the bundle.",
+                    )
+                )
+                continue
+            ref_cols = fk.ref_columns if fk.ref_columns else parent.primary_key
+            if not ref_cols:
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="ORC-I01",
+                        file=fk.file or schema.file,
+                        line=fk.line or schema.line,
+                        message=f"FOREIGN KEY on `{tbl_name}({', '.join(fk.columns)})` omits referenced columns, but parent `{fk.ref_table}` has no PRIMARY KEY (ORA-02270).",
+                        hint="Define a PRIMARY KEY on the parent table or explicitly specify REFERENCES parent(col).",
+                    )
+                )
+                continue
+            missing_ref = [c for c in ref_cols if c not in parent.columns]
+            if missing_ref:
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="ORC-I01",
+                        file=fk.file or schema.file,
+                        line=fk.line or schema.line,
+                        message=f"FOREIGN KEY on `{tbl_name}({', '.join(fk.columns)})` references non-existent column(s) `{', '.join(missing_ref)}` in `{fk.ref_table}` (ORA-02270).",
+                        hint="Fix the referenced column name(s) to match the parent table's CREATE TABLE definition.",
+                    )
+                )
+                continue
+            if len(fk.columns) != len(ref_cols):
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="ORC-I01",
+                        file=fk.file or schema.file,
+                        line=fk.line or schema.line,
+                        message=f"FOREIGN KEY column count mismatch: `{tbl_name}({', '.join(fk.columns)})` vs `{fk.ref_table}({', '.join(ref_cols)})` (ORA-02256).",
+                        hint="Ensure the number of FK columns matches the referenced parent key columns.",
+                    )
+                )
+
+    # 2. ORC-D14, ORC-D15, ORC-I02 & index parent keys for ORC-I03
+    pk_index: dict[str, dict[tuple[tuple[str, str], ...], tuple[str, int, int]]] = {}
+    uk_index: dict[tuple[str, tuple[str, ...]], dict[tuple[tuple[str, str], ...], int]] = {}
+    dynamic_pk_tables: set[str] = {
+        tbl for tbl, cnt in summary.select_inserts.items() if cnt > 0
+    }
+    row_col_maps: list[tuple[InsertRow, dict[str, str]]] = []
+
+    for row in summary.insert_rows:
+        schema = summary.schemas.get(row.table)
+        if schema is None or not schema.declared:
+            continue
+        cols = row.columns if row.columns is not None else schema.column_order
+        col_map = dict(zip(cols, row.values))
+        row_col_maps.append((row, col_map))
+
+        # ORC-D14 & ORC-D15 per column value
+        for col_name, val_expr in col_map.items():
+            col_def = schema.columns.get(col_name)
+            if col_def is None:
+                continue
+            str_val = _extract_string_literal(val_expr)
+            if str_val is None:
+                continue
+
+            if col_def.data_type in ("DATE", "TIMESTAMP") and RE_DATE_LIKE_LITERAL.match(str_val.strip()):
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="ORC-D14",
+                        file=row.file,
+                        line=row.line,
+                        message=f"Bare date literal `'{str_val}'` inserted into {col_def.data_type} column `{row.table}.{col_def.raw_name}` without TO_DATE/TO_TIMESTAMP/DATE literal (ORA-01861).",
+                        hint="Wrap date strings in TO_DATE('YYYY-MM-DD', 'YYYY-MM-DD') or TO_TIMESTAMP(...) so NLS_DATE_FORMAT cannot break execution.",
+                    )
+                )
+
+            if col_def.data_type in ("VARCHAR2", "VARCHAR", "CHAR", "NVARCHAR2", "NCHAR") and col_def.length is not None:
+                if col_def.length_unit == "CHAR":
+                    char_len = len(str_val)
+                    if char_len > col_def.length:
+                        issues.append(
+                            Issue(
+                                severity="ERROR",
+                                code="ORC-D15",
+                                file=row.file,
+                                line=row.line,
+                                message=f"String literal `'{str_val}'` ({char_len} char(s)) exceeds `{row.table}.{col_def.raw_name}` {col_def.data_type}({col_def.length} CHAR) (ORA-12899).",
+                                hint=f"Shorten the value or widen `{col_def.raw_name}` to at least {col_def.data_type}({char_len} CHAR).",
+                            )
+                        )
+                else:
+                    byte_len = len(str_val.encode("utf-8"))
+                    if byte_len > col_def.length:
+                        issues.append(
+                            Issue(
+                                severity="ERROR",
+                                code="ORC-D15",
+                                file=row.file,
+                                line=row.line,
+                                message=f"String literal `'{str_val}'` ({len(str_val)} char(s), {byte_len} UTF-8 byte(s)) exceeds `{row.table}.{col_def.raw_name}` {col_def.data_type}({col_def.length} BYTE) (ORA-12899).",
+                                hint=f"In AL32UTF8, Chinese characters take 3 bytes each; widen `{col_def.raw_name}` to {col_def.data_type}({byte_len}) or {col_def.data_type}({len(str_val)} CHAR).",
+                            )
+                        )
+
+        # ORC-I02: duplicate literal PK tuple
+        if schema.primary_key:
+            seen = pk_index.setdefault(row.table, {})
+            if all(pkc in col_map for pkc in schema.primary_key):
+                pk_vals = [_parse_literal_key_value(col_map[pkc]) for pkc in schema.primary_key]
+                if all(v is not None for v in pk_vals):
+                    pk_key = tuple(v for v in pk_vals if v is not None)
+                    if pk_key in seen:
+                        prev_file, prev_line, _prev_seq = seen[pk_key]
+                        disp = ", ".join(v[1] for v in pk_key)
+                        issues.append(
+                            Issue(
+                                severity="ERROR",
+                                code="ORC-I02",
+                                file=row.file,
+                                line=row.line,
+                                message=f"Duplicate PRIMARY KEY value ({disp}) for `{row.table}({', '.join(schema.primary_key)})`; first seen at {prev_file}:{prev_line} (ORA-00001).",
+                                hint="Ensure every INSERT row has a unique primary key value.",
+                            )
+                        )
+                    else:
+                        seen[pk_key] = (row.file, row.line, row.seq)
+                else:
+                    dynamic_pk_tables.add(row.table)
+            else:
+                dynamic_pk_tables.add(row.table)
+
+        # Index literal UNIQUE key values for FK references targeting a UK
+        for uk in schema.unique_keys:
+            if all(uc in col_map for uc in uk):
+                uk_vals = [_parse_literal_key_value(col_map[uc]) for uc in uk]
+                if all(v is not None for v in uk_vals):
+                    uk_key = tuple(v for v in uk_vals if v is not None)
+                    uk_map = uk_index.setdefault((row.table, tuple(uk)), {})
+                    uk_map.setdefault(uk_key, row.seq)
+
+    # 3. ORC-I03: child FK referencing missing parent key or inserted BEFORE parent row
+    for row, col_map in row_col_maps:
+        schema = summary.schemas.get(row.table)
+        if schema is None or not schema.foreign_keys:
+            continue
+        for fk in schema.foreign_keys:
+            parent = summary.schemas.get(fk.ref_table)
+            if parent is None or not parent.declared:
+                continue
+            ref_cols = fk.ref_columns if fk.ref_columns else parent.primary_key
+            if not ref_cols or len(fk.columns) != len(ref_cols):
+                continue
+            if any(c not in parent.columns for c in ref_cols):
+                continue
+            if any(c not in col_map for c in fk.columns):
+                continue
+            raw_vals = [col_map[c] for c in fk.columns]
+            if any(_is_null_literal(v) for v in raw_vals):
+                continue
+            lit_vals = [_parse_literal_key_value(v) for v in raw_vals]
+            if any(v is None for v in lit_vals):
+                continue
+            fk_key = tuple(v for v in lit_vals if v is not None)
+            disp = ", ".join(v[1] for v in fk_key)
+            ref_tuple = tuple(ref_cols)
+
+            if parent.primary_key and ref_tuple == tuple(parent.primary_key):
+                if parent.name in dynamic_pk_tables:
+                    continue
+                parent_map = pk_index.get(parent.name, {})
+                if fk_key not in parent_map:
+                    issues.append(
+                        Issue(
+                            severity="ERROR",
+                            code="ORC-I03",
+                            file=row.file,
+                            line=row.line,
+                            message=f"Child INSERT into `{row.table}({', '.join(fk.columns)})` references missing parent key ({disp}) in `{parent.name}({', '.join(ref_cols)})` (ORA-02291).",
+                            hint=f"Insert parent row ({disp}) into `{parent.name}` before inserting referencing child rows.",
+                        )
+                    )
+                else:
+                    p_file, p_line, p_seq = parent_map[fk_key]
+                    if p_seq > row.seq:
+                        issues.append(
+                            Issue(
+                                severity="ERROR",
+                                code="ORC-I03",
+                                file=row.file,
+                                line=row.line,
+                                message=f"Child INSERT into `{row.table}({', '.join(fk.columns)})` references parent key ({disp}) inserted later in `{parent.name}` at {p_file}:{p_line} (ORA-02291).",
+                                hint=f"Reorder seed data so parent table `{parent.name}` INSERT rows appear before child table `{row.table}`.",
+                            )
+                        )
+            elif any(ref_tuple == tuple(uk) for uk in parent.unique_keys):
+                if summary.select_inserts.get(parent.name, 0) > 0:
+                    continue
+                parent_uk_map = uk_index.get((parent.name, ref_tuple), {})
+                if fk_key not in parent_uk_map:
+                    issues.append(
+                        Issue(
+                            severity="ERROR",
+                            code="ORC-I03",
+                            file=row.file,
+                            line=row.line,
+                            message=f"Child INSERT into `{row.table}({', '.join(fk.columns)})` references missing parent UNIQUE key ({disp}) in `{parent.name}({', '.join(ref_cols)})` (ORA-02291).",
+                            hint=f"Insert parent row ({disp}) into `{parent.name}` before inserting referencing child rows.",
+                        )
+                    )
+                elif parent_uk_map[fk_key] > row.seq:
+                    issues.append(
+                        Issue(
+                            severity="ERROR",
+                            code="ORC-I03",
+                            file=row.file,
+                            line=row.line,
+                            message=f"Child INSERT into `{row.table}({', '.join(fk.columns)})` references parent UNIQUE key ({disp}) inserted later in `{parent.name}` (ORA-02291).",
+                            hint=f"Reorder seed data so parent table `{parent.name}` INSERT rows appear before child table `{row.table}`.",
+                        )
+                    )
+
+    # 4. ORC-I04: explicit index duplicating PK/UNIQUE column list (ORA-01408)
+    for idx in summary.index_defs:
+        if idx.has_expression or not idx.columns:
+            continue
+        schema = summary.schemas.get(idx.table)
+        if schema is None or not schema.declared:
+            continue
+        idx_cols = tuple(idx.columns)
+        if schema.primary_key and idx_cols == tuple(schema.primary_key):
+            pk_label = f" ({schema.pk_name})" if schema.pk_name else ""
+            issues.append(
+                Issue(
+                    severity="ERROR",
+                    code="ORC-I04",
+                    file=idx.file,
+                    line=idx.line,
+                    message=f"Index `{idx.name}` on `{idx.table}({', '.join(idx.columns)})` duplicates the automatic PRIMARY KEY{pk_label} index (ORA-01408).",
+                    hint="Remove the redundant CREATE INDEX; Oracle automatically creates a unique index for PRIMARY KEY constraints.",
+                )
+            )
+            continue
+        for uk in schema.unique_keys:
+            if idx_cols == tuple(uk):
+                uk_name = schema.uk_names.get(tuple(uk), "")
+                uk_label = f" ({uk_name})" if uk_name else ""
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="ORC-I04",
+                        file=idx.file,
+                        line=idx.line,
+                        message=f"Index `{idx.name}` on `{idx.table}({', '.join(idx.columns)})` duplicates the automatic UNIQUE constraint{uk_label} index (ORA-01408).",
+                        hint="Remove the redundant CREATE INDEX; Oracle automatically creates a unique index for UNIQUE constraints.",
+                    )
+                )
+                break
+
+    return issues
+
+
+def _check_relations_alignment(
+    summary: BundleSummary,
+    relations_path: Path,
+) -> tuple[list[Issue], int]:
+    """Cross-check DDL tables/columns/PK/FK against specs/relations.json."""
+    issues: list[Issue] = []
+    if not relations_path.is_file():
+        raise FileNotFoundError(f"relations.json not found: {relations_path}")
+    data = json.loads(relations_path.read_text(encoding="utf-8"))
+    rel_list = data.get("relations") if isinstance(data, dict) else data
+    if not isinstance(rel_list, list):
+        raise ValueError(f"Invalid relations.json format in {relations_path}: expected object with 'relations' list.")
+
+    anchor_file = summary.files[0] if summary.files else str(relations_path)
+    spec_tables: set[str] = set()
+
+    for rel in rel_list:
+        rname = _norm_ident(str(rel["name"]))
+        spec_tables.add(rname)
+        rcols = [_norm_ident(str(c)) for c in rel.get("attributes", [])]
+        schema = summary.schemas.get(rname)
+        if schema is None or not schema.declared:
+            issues.append(
+                Issue(
+                    severity="ERROR",
+                    code="ORC-R01",
+                    file=anchor_file,
+                    line=1,
+                    message=f"Table `{rname}` defined in `{relations_path.name}` is missing from SQL DDL (CREATE TABLE).",
+                    hint=f"Add CREATE TABLE {rname} matching `{relations_path.name}`.",
+                )
+            )
+            continue
+
+        ddl_col_set = set(schema.column_order)
+        spec_col_set = set(rcols)
+        missing_cols = [c for c in rcols if c not in ddl_col_set]
+        extra_cols = [c for c in schema.column_order if c not in spec_col_set]
+        if missing_cols:
+            issues.append(
+                Issue(
+                    severity="ERROR",
+                    code="ORC-R01",
+                    file=schema.file,
+                    line=schema.line,
+                    message=f"Table `{rname}` is missing column(s) declared in `{relations_path.name}`: {', '.join(missing_cols)}.",
+                    hint="Align CREATE TABLE columns with relations.json.",
+                )
+            )
+        if extra_cols:
+            issues.append(
+                Issue(
+                    severity="WARNING",
+                    code="ORC-R01",
+                    file=schema.file,
+                    line=schema.line,
+                    message=f"Table `{rname}` has extra column(s) not listed in `{relations_path.name}`: {', '.join(extra_cols)}.",
+                    hint="Update relations.json or remove unintended columns from CREATE TABLE.",
+                )
+            )
+
+        rpk = [_norm_ident(str(c)) for c in rel.get("primary_key", [])]
+        if rpk and schema.primary_key and rpk != schema.primary_key:
+            issues.append(
+                Issue(
+                    severity="WARNING",
+                    code="ORC-R02",
+                    file=schema.file,
+                    line=schema.line,
+                    message=f"Table `{rname}` PRIMARY KEY mismatch: DDL ({', '.join(schema.primary_key)}) vs `{relations_path.name}` ({', '.join(rpk)}).",
+                    hint="Align PRIMARY KEY columns between DDL and relations.json.",
+                )
+            )
+
+        spec_fks = rel.get("foreign_keys", []) or []
+        ddl_fk_sigs = {
+            (
+                tuple(fk.columns),
+                fk.ref_table,
+                tuple(
+                    fk.ref_columns
+                    if fk.ref_columns
+                    else (summary.schemas[fk.ref_table].primary_key if fk.ref_table in summary.schemas else [])
+                ),
+            )
+            for fk in schema.foreign_keys
+        }
+        for sfk in spec_fks:
+            scols = tuple(_norm_ident(str(c)) for c in sfk.get("columns", []))
+            sref_tbl = _norm_ident(str(sfk.get("ref_table", "")))
+            sref_cols = tuple(_norm_ident(str(c)) for c in sfk.get("ref_columns", []))
+            if (scols, sref_tbl, sref_cols) not in ddl_fk_sigs:
+                issues.append(
+                    Issue(
+                        severity="WARNING",
+                        code="ORC-R02",
+                        file=schema.file,
+                        line=schema.line,
+                        message=f"Table `{rname}` missing FK declared in `{relations_path.name}`: ({', '.join(scols)}) -> {sref_tbl}({', '.join(sref_cols)}).",
+                        hint="Add the matching FOREIGN KEY constraint to CREATE TABLE.",
+                    )
+                )
+
+    for tbl_name in summary.tables:
+        if tbl_name not in spec_tables:
+            schema = summary.schemas.get(tbl_name)
+            issues.append(
+                Issue(
+                    severity="WARNING",
+                    code="ORC-R01",
+                    file=schema.file if schema else anchor_file,
+                    line=schema.line if schema else 1,
+                    message=f"Table `{tbl_name}` exists in SQL DDL but is not listed in `{relations_path.name}`.",
+                    hint="Confirm whether this table belongs in relations.json.",
+                )
+            )
+
+    return issues, len(rel_list)
+
+
 def _has_sibling_encoding_note(files: list[Path]) -> bool:
-    """Check sibling Windows runner .bat/.cmd scripts or README files for NLS_LANG / encoding notes."""
+    """Check sibling Windows runner .bat/.cmd scripts for explicit NLS_LANG= settings."""
     checked_dirs: set[Path] = set()
     for f in files:
         parent = f.resolve().parent
@@ -1172,7 +2147,7 @@ def _has_sibling_encoding_note(files: list[Path]) -> bool:
             if not entry.is_file():
                 continue
             low = entry.name.lower()
-            if not (low.endswith((".bat", ".cmd")) or low.startswith("readme")):
+            if not low.endswith((".bat", ".cmd")):
                 continue
             try:
                 content, _enc, _issues = read_sql_file(entry)
@@ -1264,6 +2239,7 @@ def validate_paths(
     min_rows: int = DEFAULT_MIN_ROWS,
     max_rows: int = DEFAULT_MAX_ROWS,
     check_bundle: bool = True,
+    relations_path: str | Path | None = None,
 ) -> dict[str, object]:
     primary_files, mirror_files = _collect_sql_files_split(targets)
     if not primary_files and not mirror_files:
@@ -1273,6 +2249,19 @@ def validate_paths(
     issues: list[Issue] = []
     for f in primary_files:
         issues.extend(validate_file(f, summary))
+
+    # Cross-statement / cross-file Oracle 19c semantic checks (always run)
+    issues.extend(_check_ddl_dml_semantics(summary))
+
+    # Optional relations.json cross-check
+    relations_checked = False
+    relations_count = 0
+    if relations_path is not None:
+        rel_issues, relations_count = _check_relations_alignment(
+            summary, Path(relations_path).expanduser()
+        )
+        issues.extend(rel_issues)
+        relations_checked = True
 
     # Still verify packager gbk/ mirror files decode cleanly without U+FFFD garble,
     # without double-counting rows/objects or triggering mixed-encoding noise.
@@ -1303,6 +2292,8 @@ def validate_paths(
             "max_rows": max_rows,
             "encodings": all_encodings,
             "mirror_files": [str(mf) for mf in mirror_files],
+            "relations_checked": relations_checked,
+            "relations_count": relations_count,
             "objects": {
                 "tables": summary.tables,
                 "constraints": summary.constraints,
@@ -1389,6 +2380,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip cross-file completeness and row-count range checks.",
     )
+    parser.add_argument(
+        "--relations",
+        default=None,
+        help="Optional path to specs/relations.json to cross-check DDL tables, columns, PKs, and FKs.",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1397,6 +2393,7 @@ def main(argv: list[str] | None = None) -> int:
             min_rows=args.min_rows,
             max_rows=args.max_rows,
             check_bundle=not args.no_bundle_checks,
+            relations_path=args.relations,
         )
     except Exception as exc:
         if args.json:

@@ -5,9 +5,9 @@
 ## 1. CLI 命令
 
 ```bash
-# 校验 .sql 文件或目录（默认检查 10–20 行/表与六类对象）
+# 校验 .sql 文件或目录（默认检查 10–20 行/表与六类对象，可选交叉核对 relations.json）
 python3 scripts/oracle/validate_oracle_sql.py sql_dir/
-python3 scripts/oracle/validate_oracle_sql.py 01_schema.sql 02_data.sql --json --strict
+python3 scripts/oracle/validate_oracle_sql.py sql_dir/ --relations specs/relations.json --strict --json
 
 # 初始化标准 4 步骨架包
 python3 scripts/oracle/package_sql.py --init --out-dir out/oracle_bundle
@@ -23,7 +23,7 @@ python3 scripts/oracle/test_oracle_tools.py
 **退出码**：`0` 通过；`1` 存在 `ERROR` 或路径异常；`2` `--strict` 下存在 `WARNING`。
 
 **常用参数**：
-- `validate_oracle_sql.py`：`--json`、`--strict`、`--min-rows N`（默认 `10`）、`--max-rows N`（默认 `20`）、`--no-bundle-checks`。
+- `validate_oracle_sql.py`：`--json`、`--strict`、`--min-rows N`（默认 `10`）、`--max-rows N`（默认 `20`）、`--relations PATH`、`--no-bundle-checks`。
 - `package_sql.py`：`--init` / `--from-dir DIR`、`--out-dir DIR`、`--encoding utf8|utf8-bom|gbk|both`（默认 `utf8`）、`--service orcl`、`--dmp-file practicum_backup.dmp`、`--strict`、`--force`、`--skip-validate`、`--json`。
 
 ## 2. 静态校验规则
@@ -43,6 +43,14 @@ python3 scripts/oracle/test_oracle_tools.py
 | `ORC-D11` | ERROR | `INT(11)` / `TINYINT` / `MEDIUMINT` / `BIGINT` | `NUMBER(p)` |
 | `ORC-D12` | WARNING | 裸 `INT` | `NUMBER` / `NUMBER(p)` |
 | `ORC-D13` | WARNING | `VARCHAR(n)` | `VARCHAR2(n)` |
+| `ORC-D14` | ERROR | 向 `DATE`/`TIMESTAMP` 列插入裸日期字符串 `'YYYY-MM-DD'` | 使用 `TO_DATE(...)`/`TO_TIMESTAMP(...)`/`DATE '...'`（防 `ORA-01861`） |
+| `ORC-D15` | ERROR | 字符串 UTF-8 字节/字符长度超出 `VARCHAR2`/`CHAR` 列宽 | 缩短内容或扩大列宽 / 改用 `n CHAR`（防 `ORA-12899`） |
+| `ORC-I01` | ERROR | 外键引用不存在的父表/列或列数不匹配 | 核对父表 `CREATE TABLE` 定义（防 `ORA-00942`/`ORA-02270`） |
+| `ORC-I02` | ERROR | `INSERT` 中字面量主键值重复 | 保证主键值唯一（防 `ORA-00001`） |
+| `ORC-I03` | ERROR | 子表 `INSERT` 引用缺失父键或插在父表之前 | 先插父表再插子表（防 `ORA-02291`） |
+| `ORC-I04` | ERROR | 显式 `CREATE [UNIQUE] INDEX` 与 PK/UNIQUE 列重复 | 删除冗余索引（防 `ORA-01408`） |
+| `ORC-R01` | ERROR/WARNING | `--relations` 核对：DDL 缺表/缺列（ERROR）或多表/多列（WARNING） | 与 `relations.json` 保持一致 |
+| `ORC-R02` | WARNING | `--relations` 核对：PK 或 FK 与规格不一致 | 同步 `CREATE TABLE` 约束 |
 | `ORC-H01` | ERROR | `PROCEDURE`/`FUNCTION`/`TRIGGER`/`PACKAGE [BODY]` 缺独立 `/` | `END;` 后换行独占 `/` |
 | `ORC-H02` | ERROR | 匿名 `DECLARE`/`BEGIN...END;` 块缺独立 `/` | `END;` 后换行独占 `/` |
 | `ORC-H03` | ERROR | 含顶层 `INSERT` 缺显式 `COMMIT;` | 文件末尾补 `COMMIT;` |
@@ -55,10 +63,10 @@ python3 scripts/oracle/test_oracle_tools.py
 | `ORC-C02` | WARNING | 缺六类必需对象之一（表/约束/索引/视图/过程/触发器） | 补齐缺失对象 |
 | `ORC-C03` | WARNING | `CREATE TABLE` 未检测到主键约束 | 添加 `CONSTRAINT pk_xxx PRIMARY KEY (...)` |
 | `ORC-Q01` | WARNING | `INSERT` 含 `张三`/`李四`/`user1`/`test` | 替换为真实业务数据 |
-| `ORC-E01` | ERROR | 非法字节序列或 `\ufffd`（U+FFFD） | 恢复干净源并按匹配 `NLS_LANG` 重打包 |
+| `ORC-E01` | ERROR | 非法字节序列（跳过回退 `U+FFFD` 风暴）或持久化的 `\ufffd`（单文件最多采样 3 行） | 恢复干净源并按匹配 `NLS_LANG` 重打包 |
 | `ORC-E02` | WARNING | 非 UTF-8 编码（GBK） | Windows 运行前设 `chcp 936` 与 `ZHS16GBK` |
 | `ORC-E03` | WARNING | 同目录混用多种编码 | 统一主目录编码（推荐 `both`） |
-| `ORC-E04` | WARNING | 含中文但缺 `NLS_LANG` 说明或 `.bat` 脚本 | 使用 `package_sql.py --encoding both` |
+| `ORC-E04` | WARNING | 含中文但无 `NLS_LANG=` 设置且同目录无含 `NLS_LANG=` 的 `.bat`/`.cmd` | 使用 `package_sql.py --encoding both` 生成带 `NLS_LANG=` 的启动脚本 |
 
 自动跳过注释与字符串（含 `q'[...]'`），仅统计顶层 `INSERT`。
 
@@ -72,7 +80,7 @@ python3 scripts/oracle/test_oracle_tools.py
 | `04_verify.sql` | 行数核对、`USER_OBJECTS`/`USER_ERRORS` 查错、视图与过程测试 |
 | `run_all.sql` | 主控脚本（`SET DEFINE OFF`、`SET SERVEROUTPUT ON`、`SPOOL run_all.log`、`@01`~`@04`、`SHOW ERRORS`） |
 | `run_windows_sqlplus.bat` | ASCII/CRLF 的 Windows `sqlplus` 启动脚本（设 `chcp` 与 `NLS_LANG`） |
-| `exp_backup.bat` / `imp_restore.bat` | `exp`/`imp` 模板（占位符 `<user>/<pass>@orcl`，勿填真实密码入库） |
+| `exp_backup.bat` / `imp_restore.bat` | `exp`/`imp` 模板（相对路径 `%~dp0backup` + 占位符 `<user>/<pass>@orcl`，勿填真实密码入库） |
 
 | `--encoding` | 输出 | Windows 设置 | 场景 |
 |---|---|---|---|
