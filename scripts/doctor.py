@@ -46,6 +46,7 @@ CORE_REPO_FILES = (
     "scripts/oracle/package_sql.py",
     "scripts/ppt/build_pptx.py",
     "scripts/ppt/audit_pptx_quality.py",
+    "scripts/ppt/render_pptx_preview.py",
     "scripts/kb/search_kb.py",
     "scripts/practicum.py",
     "scripts/doctor.py",
@@ -65,6 +66,7 @@ CORE_REPO_FILES = (
     "references/oracle/README.md",
     "references/ppt/README.md",
     "references/typst/guide.md",
+    "references/paper/README.md",
     "references/qu-ai-wei/README.md",
 )
 

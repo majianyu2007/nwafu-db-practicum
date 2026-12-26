@@ -42,6 +42,7 @@ description: 西北农林科技大学《数据库综合实践》（Oracle 19c + 
 | 超星 CLI（任务引擎/作业草稿/AI 实践） | [`scripts/chaoxing/README.md`](scripts/chaoxing/README.md)、[`references/chaoxing-api/README.md`](references/chaoxing-api/README.md) | `python3 scripts/chaoxing/cli.py tasks\|ai-practice-info\|dowork-inspect\|...` |
 | 托管浏览器 / AI 副驾（含无浏览器降级） | [`references/browser/managed-browser.md`](references/browser/managed-browser.md) | Tier 1：`launch_managed_browser.py --nwafu` + `chaoxing_copilot.py`；Tier 2：`import-cookies` / 文本接力；Tier 3：全离线 |
 | Typst 排版 / 教师模板重建 | [`references/typst/guide.md`](references/typst/guide.md)、[`templates/typst/README.md`](templates/typst/README.md) | `typst compile templates/typst/starter.typ /tmp/out.pdf` |
+| 课程论文写作（结构 / 论证 / 图表 / 自检） | [`references/paper/README.md`](references/paper/README.md) | 配合 [`db-practicum-adaptation.md`](references/qu-ai-wei/db-practicum-adaptation.md) 与 [`typst/guide.md`](references/typst/guide.md) |
 | 中文报告去 AI 味 | [`references/qu-ai-wei/README.md`](references/qu-ai-wei/README.md)、[`references/qu-ai-wei/db-practicum-adaptation.md`](references/qu-ai-wei/db-practicum-adaptation.md) | 先读 [`upstream-rules.md`](references/qu-ai-wei/upstream-rules.md) |
 | 5 分钟答辩 PPT / 讲稿 / Typst 16:9 | [`references/ppt/README.md`](references/ppt/README.md) | `python3 scripts/ppt/build_pptx.py --spec <deck.json> --out <deck.pptx>`、`typst compile scripts/ppt/typst_slides_starter.typ /tmp/slides.pdf` |
 | 安装、迁移与环境体检 | [`references/install.md`](references/install.md) | `python3 scripts/doctor.py`、`./scripts/install.sh` / `scripts/install.ps1` |
