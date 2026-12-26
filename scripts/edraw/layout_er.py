@@ -67,10 +67,15 @@ def _normalize_angle(a: float) -> float:
     return a
 
 
-def _largest_free_arc(occupied: list[float], prefer_angle: float) -> tuple[float, float]:
+def _largest_free_arc(
+    occupied: list[float],
+    prefer_angle: float,
+    *,
+    oval_clearance_rad: float = 0.0,
+) -> tuple[float, float]:
     """Return (start_angle, span) of a clean angular fan well clear of incident edges."""
     if not occupied:
-        return (prefer_angle - math.radians(75), math.radians(150))
+        return (prefer_angle - math.radians(80), math.radians(160))
     angles = sorted(_normalize_angle(a) for a in occupied)
     gaps: list[tuple[float, float, float]] = []
     for i in range(len(angles)):
@@ -85,15 +90,33 @@ def _largest_free_arc(occupied: list[float], prefer_angle: float) -> tuple[float
         gaps.append((score, a0, span))
     gaps.sort(reverse=True)
     _, start, span = gaps[0]
-    # Keep at least 38 degrees clear of every incident relationship edge, and cap total fan to 160 deg
-    min_clear = min(math.radians(42), span * 0.24)
-    usable = max(math.radians(24), span - 2.0 * min_clear)
-    max_fan = math.radians(160)
+    # Keep attribute ovals cleanly clear of every incident relationship edge & cardinality label
+    base_clear = max(math.radians(34), oval_clearance_rad)
+    min_clear = min(base_clear, span * 0.30)
+    usable = max(math.radians(22), span - 2.0 * min_clear)
+    max_fan = math.radians(175)
     if usable > max_fan:
-        # Center the 160-deg fan around the midpoint of the free gap (facing outward)
         mid = start + span * 0.5
         return (mid - max_fan * 0.5, max_fan)
     return (start + min_clear, usable)
+
+
+def _point_to_segment_closest(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> tuple[float, float, float]:
+    """Return (closest_x, closest_y, distance) from point (px, py) to segment AB."""
+    vx, vy = bx - ax, by - ay
+    denom = vx * vx + vy * vy
+    if denom < 1e-6:
+        return (ax, ay, math.hypot(px - ax, py - ay))
+    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / denom))
+    cx, cy = ax + t * vx, ay + t * vy
+    return (cx, cy, math.hypot(px - cx, py - cy))
 
 
 def _place_skeleton_grid(
@@ -101,9 +124,11 @@ def _place_skeleton_grid(
     rel_ids: list[str],
     rel_ends: dict[str, list[str]],
     has_attrs: bool,
+    *,
+    step_x_override: float | None = None,
+    step_y_override: float | None = None,
 ) -> dict[str, tuple[float, float]]:
-    """Place Entities and Relationships on a clean, low-crossing 2D grid."""
-    # Build bipartite adjacency between entities and relationships
+    """Place Entities and Relationships on a compact, low-crossing 2D grid with island packing."""
     adj: dict[str, list[str]] = defaultdict(list)
     for rid in rel_ids:
         for eid in rel_ends[rid]:
@@ -112,79 +137,183 @@ def _place_skeleton_grid(
             if rid not in adj[eid]:
                 adj[eid].append(rid)
 
+    ent_set = set(ent_ids)
     all_ids = ent_ids + rel_ids
-    occupied: dict[tuple[int, int], str] = {}
-    grid_pos: dict[str, tuple[int, int]] = {}
-
-    def _put(uid: str, gx: int, gy: int) -> None:
-        grid_pos[uid] = (gx, gy)
-        occupied[(gx, gy)] = uid
-
-    def _find_free_near(tx: int, ty: int, pref_dirs: list[tuple[int, int]]) -> tuple[int, int]:
-        for dx, dy in pref_dirs:
-            if (tx + dx, ty + dy) not in occupied:
-                return (tx + dx, ty + dy)
-        # Expanding Manhattan ring search
-        for r in range(1, 14):
-            for dx in range(-r, r + 1):
-                for dy in (-r + abs(dx), r - abs(dx)):
-                    if (tx + dx, ty + dy) not in occupied:
-                        return (tx + dx, ty + dy)
-        return (tx, ty + 10)
-
-    # Sort entities by degree descending so central hub entities anchor cleanly
     ordered_ents = sorted(ent_ids, key=lambda e: (-len(adj[e]), ent_ids.index(e)))
-    comp_offset_y = 0
 
-    for root in ordered_ents:
-        if root in grid_pos:
-            continue
-        _put(root, 0, comp_offset_y)
+    # 1. Lay out each connected component on its own local integer grid
+    visited: set[str] = set()
+    components: list[dict[str, tuple[int, int]]] = []
+
+    def _layout_component(root: str) -> dict[str, tuple[int, int]]:
+        occ: dict[tuple[int, int], str] = {}
+        pos: dict[str, tuple[int, int]] = {}
+
+        def _put(uid: str, gx: int, gy: int) -> None:
+            pos[uid] = (gx, gy)
+            occ[(gx, gy)] = uid
+            visited.add(uid)
+
+        def _find_free_near(tx: int, ty: int, pref_dirs: list[tuple[int, int]]) -> tuple[int, int]:
+            for dx, dy in pref_dirs:
+                if (tx + dx, ty + dy) not in occ:
+                    return (tx + dx, ty + dy)
+            for r in range(1, 14):
+                for dx in range(-r, r + 1):
+                    for dy in (-r + abs(dx), r - abs(dx)):
+                        if (tx + dx, ty + dy) not in occ:
+                            return (tx + dx, ty + dy)
+            return (tx, ty + 10)
+
+        _put(root, 0, 0)
         q = deque([root])
         while q:
             u = q.popleft()
-            ux, uy = grid_pos[u]
-            is_ent = u in set(ent_ids)
-            neighbors = [v for v in adj[u] if v not in grid_pos]
-            if is_ent:
-                # Entity -> place its unplaced relationships to right, down, left, up
+            ux, uy = pos[u]
+            neighbors = [v for v in adj[u] if v not in pos]
+            if u in ent_set:
                 dirs = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)]
-                for nb in neighbors:
-                    px, py = _find_free_near(ux, uy, dirs)
-                    _put(nb, px, py)
-                    q.append(nb)
             else:
-                # Relationship -> continue outward from the already-placed parent entity!
-                placed_parents = [p for p in adj[u] if p in grid_pos]
+                placed_parents = [p for p in adj[u] if p in pos]
                 if placed_parents:
-                    px0, py0 = grid_pos[placed_parents[0]]
-                    step_x = max(-1, min(1, ux - px0))
-                    step_y = max(-1, min(1, uy - py0))
-                    if step_x != 0 and step_y == 0:
-                        dirs = [(step_x, 0), (0, 1), (0, -1), (step_x, 1), (step_x, -1)]
-                    elif step_y != 0 and step_x == 0:
-                        dirs = [(0, step_y), (1, 0), (-1, 0), (1, step_y), (-1, step_y)]
+                    px0, py0 = pos[placed_parents[0]]
+                    sx = max(-1, min(1, ux - px0))
+                    sy = max(-1, min(1, uy - py0))
+                    if sx != 0 and sy == 0:
+                        dirs = [(sx, 0), (0, 1), (0, -1), (sx, 1), (sx, -1)]
+                    elif sy != 0 and sx == 0:
+                        dirs = [(0, sy), (1, 0), (-1, 0), (1, sy), (-1, sy)]
                     else:
                         dirs = [(1, 0), (0, 1), (-1, 0), (0, -1)]
                 else:
                     dirs = [(1, 0), (0, 1), (-1, 0), (0, -1)]
-                for nb in neighbors:
-                    px, py = _find_free_near(ux, uy, dirs)
-                    _put(nb, px, py)
-                    q.append(nb)
+            for nb in neighbors:
+                px, py = _find_free_near(ux, uy, dirs)
+                _put(nb, px, py)
+                q.append(nb)
 
-        # Advance offset for any disconnected component
-        comp_offset_y = max(y for _, y in grid_pos.values()) + 2
+        # Tighten triangle/cycle edges by moving nodes to shorter nearby empty cells
+        if len(pos) >= 3:
+            def _edge_cost(uid: str, gx: int, gy: int) -> float:
+                c = 0.0
+                for v in adj[uid]:
+                    vx, vy = pos[v]
+                    d2 = (gx - vx) ** 2 + (gy - vy) ** 2
+                    c += d2
+                return c
 
-    # Place any isolated relationships (unlikely, but defensive)
+            for _ in range(3):
+                changed = False
+                for uid in list(pos.keys()):
+                    ox, oy = pos[uid]
+                    best_c = _edge_cost(uid, ox, oy)
+                    best_xy = (ox, oy)
+                    for dx in range(-2, 3):
+                        for dy in range(-2, 3):
+                            if dx == 0 and dy == 0:
+                                continue
+                            nx, ny = ox + dx, oy + dy
+                            if (nx, ny) in occ:
+                                continue
+                            # Avoid making a long jump or pulling an edge straight through another node
+                            if any(
+                                (min(nx, pos[v][0]) < tx < max(nx, pos[v][0]) and ny == pos[v][1] == ty)
+                                or (min(ny, pos[v][1]) < ty < max(ny, pos[v][1]) and nx == pos[v][0] == tx)
+                                for v in adj[uid]
+                                for (tx, ty), other in occ.items()
+                                if other not in (uid, v)
+                            ):
+                                continue
+                            cand_c = _edge_cost(uid, nx, ny)
+                            if cand_c + 0.01 < best_c:
+                                best_c = cand_c
+                                best_xy = (nx, ny)
+                    if best_xy != (ox, oy):
+                        del occ[(ox, oy)]
+                        pos[uid] = best_xy
+                        occ[best_xy] = uid
+                        changed = True
+                if not changed:
+                    break
+
+        min_gx = min(x for x, _ in pos.values())
+        min_gy = min(y for _, y in pos.values())
+        return {u: (x - min_gx, y - min_gy) for u, (x, y) in pos.items()}
+
+    for root in ordered_ents:
+        if root not in visited:
+            components.append(_layout_component(root))
     for rid in rel_ids:
-        if rid not in grid_pos:
-            px, py = _find_free_near(0, comp_offset_y, [(0, 0), (1, 0)])
-            _put(rid, px, py)
+        if rid not in visited:
+            components.append(_layout_component(rid))
+
+    # 2. Sort islands by bounding-box area descending and 2D-pack into landscape holes
+    def _comp_dims(comp: dict[str, tuple[int, int]]) -> tuple[int, int]:
+        cw = max(x for x, _ in comp.values()) + 1
+        ch = max(y for _, y in comp.values()) + 1
+        return (cw, ch)
+
+    components.sort(key=lambda c: (-_comp_dims(c)[0] * _comp_dims(c)[1], -len(c)))
+
+    grid_pos: dict[str, tuple[int, int]] = {}
+    occupied: set[tuple[int, int]] = set()
+    gap = 1  # Keep at least 1 empty grid cell between separate islands
+
+    def _can_place(comp: dict[str, tuple[int, int]], ox: int, oy: int) -> bool:
+        for gx, gy in comp.values():
+            tx, ty = gx + ox, gy + oy
+            for ddx in range(-gap, gap + 1):
+                for ddy in range(-gap, gap + 1):
+                    if (tx + ddx, ty + ddy) in occupied:
+                        return False
+        return True
+
+    for c_idx, comp in enumerate(components):
+        if c_idx == 0:
+            for u, (gx, gy) in comp.items():
+                grid_pos[u] = (gx, gy)
+                occupied.add((gx, gy))
+            continue
+
+        cw, ch = _comp_dims(comp)
+        min_x = min(x for x, _ in occupied)
+        max_x = max(x for x, _ in occupied)
+        min_y = min(y for _, y in occupied)
+        max_y = max(y for _, y in occupied)
+
+        best_score: tuple[float, float, float] | None = None
+        best_off = (max_x + gap + 1, min_y)
+        for oy in range(min_y, max_y + gap + 2):
+            for ox in range(min_x, max_x + gap + 2):
+                if not _can_place(comp, ox, oy):
+                    continue
+                n_min_x = min(min_x, ox)
+                n_max_x = max(max_x, ox + cw - 1)
+                n_min_y = min(min_y, oy)
+                n_max_y = max(max_y, oy + ch - 1)
+                nw = n_max_x - n_min_x + 1
+                nh = n_max_y - n_min_y + 1
+                area = float(nw * nh)
+                ratio = nw / max(1.0, float(nh))
+                # Favor compact landscape layouts (~1.45 - 1.95:1)
+                aspect_pen = 0.0
+                if ratio < 1.25:
+                    aspect_pen = (1.25 - ratio) * 14.0
+                elif ratio > 2.35:
+                    aspect_pen = (ratio - 2.35) * 12.0
+                score = (area + aspect_pen, float(oy), float(ox))
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_off = (ox, oy)
+
+        ox, oy = best_off
+        for u, (gx, gy) in comp.items():
+            grid_pos[u] = (gx + ox, gy + oy)
+            occupied.add((gx + ox, gy + oy))
 
     # Convert grid coords to Edraw units
-    step_x = 270.0 if has_attrs else 210.0
-    step_y = 240.0 if has_attrs else 165.0
+    step_x = step_x_override if step_x_override is not None else (330.0 if has_attrs else 205.0)
+    step_y = step_y_override if step_y_override is not None else (305.0 if has_attrs else 155.0)
     coords: dict[str, tuple[float, float]] = {}
     for uid in all_ids:
         gx, gy = grid_pos[uid]
@@ -196,10 +325,12 @@ def _relax_attribute_overlaps(
     attr_nodes: list[NodeShape],
     fixed_nodes: list[NodeShape],
     parent_by_attr: dict[str, NodeShape],
-    iterations: int = 36,
+    edge_segments: list[tuple[tuple[float, float], tuple[float, float], str, str]] | None = None,
+    iterations: int = 56,
 ) -> None:
-    """Push overlapping attribute ovals apart while keeping them close to their parent."""
-    pad_x, pad_y = 14.0, 12.0
+    """Push overlapping attribute ovals apart and clear of nodes & connector lines."""
+    pad_x, pad_y = 18.0, 14.0
+    segs = edge_segments or []
     for _ in range(iterations):
         moved = False
         # Attribute vs Attribute
@@ -225,8 +356,8 @@ def _relax_attribute_overlaps(
         # Attribute vs Fixed (Entity / Relationship)
         for a in attr_nodes:
             for fx in fixed_nodes:
-                ox = (a.width + fx.width) * 0.5 + 18.0 - abs(a.x - fx.x)
-                oy = (a.height + fx.height) * 0.5 + 16.0 - abs(a.y - fx.y)
+                ox = (a.width + fx.width) * 0.5 + 20.0 - abs(a.x - fx.x)
+                oy = (a.height + fx.height) * 0.5 + 18.0 - abs(a.y - fx.y)
                 if ox > 0 and oy > 0:
                     moved = True
                     parent = parent_by_attr[a.uid]
@@ -238,6 +369,28 @@ def _relax_attribute_overlaps(
                         a.x += (ox + 2.0) * (1.0 if dx >= 0 else -1.0)
                     else:
                         a.y += (oy + 2.0) * (1.0 if dy >= 0 else -1.0)
+
+        # Attribute vs Entity-Relationship connector segments (never sit on a line!)
+        for a in attr_nodes:
+            clear_r = max(a.height * 0.5 + 12.0, min(a.width * 0.5 + 8.0, 44.0))
+            for (ax, ay), (bx, by), _u, _v in segs:
+                cx, cy, dist = _point_to_segment_closest(a.x, a.y, ax, ay, bx, by)
+                # Account for horizontal oval width when segment is mostly vertical
+                seg_dx, seg_dy = bx - ax, by - ay
+                seg_len = math.hypot(seg_dx, seg_dy) or 1.0
+                nx, ny = -seg_dy / seg_len, seg_dx / seg_len
+                eff_r = math.hypot(nx * (a.width * 0.5 + 10.0), ny * (a.height * 0.5 + 10.0))
+                if dist < eff_r:
+                    moved = True
+                    push = min(24.0, (eff_r - dist) * 0.75 + 2.0)
+                    if dist > 1e-3:
+                        ux, uy = (a.x - cx) / dist, (a.y - cy) / dist
+                    else:
+                        ux, uy = nx, ny
+                    a.x += ux * push
+                    a.y += uy * push
+                elif dist < clear_r and (a.x - cx) * (a.x - cx) + (a.y - cy) * (a.y - cy) < clear_r * clear_r:
+                    pass
         if not moved:
             break
 
@@ -293,8 +446,27 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         or any(bool(r.get("attributes")) for r in relationships)
     )
 
-    # 1. Place entity & relationship skeleton
-    skeleton = _place_skeleton_grid(ent_ids, rel_ids, rel_ends_ids, has_any_attrs)
+    # Estimate max attribute-fan radius so neighboring entities never collide
+    max_attr_cnt = 0
+    if has_any_attrs:
+        for e in entities:
+            max_attr_cnt = max(max_attr_cnt, len(e.get("attributes", [])))
+        for r in relationships:
+            max_attr_cnt = max(max_attr_cnt, len(r.get("attributes", [])))
+    if has_any_attrs:
+        est_rx = 122.0 + max(0, max_attr_cnt - 3) * 16.0
+        est_ry = 104.0 + max(0, max_attr_cnt - 3) * 14.0
+        step_x_ov = max(320.0, min(430.0, est_rx * 1.9 + 96.0))
+        step_y_ov = max(300.0, min(410.0, est_ry * 1.95 + 100.0))
+    else:
+        step_x_ov = None
+        step_y_ov = None
+
+    # 1. Place entity & relationship skeleton (with 2D island packing + cycle tightening)
+    skeleton = _place_skeleton_grid(
+        ent_ids, rel_ids, rel_ends_ids, has_any_attrs,
+        step_x_override=step_x_ov, step_y_override=step_y_ov,
+    )
 
     next_id = id_start
     nodes_by_uid: dict[str, NodeShape] = {}
@@ -370,11 +542,15 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
             if math.hypot(parent.x - cx_all, parent.y - cy_all) > 10.0
             else -math.pi * 0.5
         )
-        start_a, span = _largest_free_arc(incident_angles[parent_uid], out_ang)
         n_a = len(attrs)
         # Scale radius gracefully when an entity has many attributes
-        rx_dist = max(parent.width * 0.5 + 88.0, 118.0 + max(0, n_a - 3) * 14.0)
-        ry_dist = max(parent.height * 0.5 + 78.0, 96.0 + max(0, n_a - 3) * 12.0)
+        rx_dist = max(parent.width * 0.5 + 92.0, 122.0 + max(0, n_a - 3) * 15.0)
+        ry_dist = max(parent.height * 0.5 + 84.0, 102.0 + max(0, n_a - 3) * 13.0)
+        oval_clear_rad = math.atan2(32.0, max(90.0, ry_dist))
+        start_a, span = _largest_free_arc(
+            incident_angles[parent_uid], out_ang, oval_clearance_rad=oval_clear_rad
+        )
+        stagger = (n_a >= 5 and span < math.radians(145))
 
         for i, a in enumerate(attrs):
             aname = str(a.get("name", "")).strip()
@@ -388,8 +564,9 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
                 ang = start_a + span * 0.5
             else:
                 ang = start_a + span * (i / (n_a - 1))
-            ax = float(a["x"]) if a.get("x") is not None else parent.x + math.cos(ang) * rx_dist
-            ay = float(a["y"]) if a.get("y") is not None else parent.y + math.sin(ang) * ry_dist
+            r_bump = 46.0 if (stagger and i % 2 == 1) else 0.0
+            ax = float(a["x"]) if a.get("x") is not None else parent.x + math.cos(ang) * (rx_dist + r_bump)
+            ay = float(a["y"]) if a.get("y") is not None else parent.y + math.sin(ang) * (ry_dist + r_bump)
             auid = f"{parent_uid}__attr_{i}"
             anode = NodeShape(
                 uid=auid, edraw_id=next_id, kind="er_attribute",
@@ -412,9 +589,16 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         rid = str(r.get("id", f"R{idx}")).strip()
         _add_attributes(rid, list(r.get("attributes", [])))
 
-    # 3. Relax any attribute overlaps cleanly
+    # 3. Relax any attribute overlaps cleanly (against sibling ovals, boxes, AND connector lines)
     if attr_nodes:
-        _relax_attribute_overlaps(attr_nodes, fixed_nodes, parent_by_attr)
+        rel_segs: list[tuple[tuple[float, float], tuple[float, float], str, str]] = []
+        for idx, r in enumerate(relationships, start=1):
+            rid = str(r.get("id", f"R{idx}")).strip()
+            rnode = nodes_by_uid[rid]
+            for eid in rel_ends_ids[rid]:
+                enode = nodes_by_uid[eid]
+                rel_segs.append(((enode.x, enode.y), (rnode.x, rnode.y), eid, rid))
+        _relax_attribute_overlaps(attr_nodes, fixed_nodes, parent_by_attr, edge_segments=rel_segs)
 
     # 4. Normalize coordinates into positive canvas with top title space
     all_nodes = fixed_nodes + attr_nodes

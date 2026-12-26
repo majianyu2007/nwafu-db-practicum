@@ -21,6 +21,22 @@ def _fmt(val: float) -> str:
     return "0" if s == "-0" else s
 
 
+def _svg_text_width_px(text: str, font_px: float) -> float:
+    """Tight pixel-width estimate for SVG background pills."""
+    w = 0.0
+    for ch in text:
+        o = ord(ch)
+        if o >= 0x2E80:
+            w += font_px * 1.04
+        elif ch in "WM@#%&":
+            w += font_px * 0.84
+        elif ch in "ilI1.,:;|! ":
+            w += font_px * 0.34
+        else:
+            w += font_px * 0.56
+    return w
+
+
 def _svg_text_lines(
     x: float,
     y: float,
@@ -38,20 +54,36 @@ def _svg_text_lines(
     start_y = y - (len(lines) - 1) * line_h * 0.5
     weight = "700" if bold else "400"
     deco = ' text-decoration="underline"' if underline else ""
-    halo_attr = ' stroke="#FFFFFF" stroke-width="4.2" paint-order="stroke fill" stroke-linejoin="round"' if halo else ""
 
     out: list[str] = []
     for i, line in enumerate(lines):
         ly = start_y + i * line_h
+        if halo and line:
+            pad_x = 3.0
+            pad_y = 1.5
+            tw = _svg_text_width_px(line, font_px)
+            rw = tw + pad_x * 2.0
+            rh = font_px * 1.18 + pad_y * 2.0
+            if anchor == "start":
+                rx = x - pad_x
+            elif anchor == "end":
+                rx = x - tw - pad_x
+            else:
+                rx = x - rw * 0.5
+            ry = ly - rh * 0.5
+            out.append(
+                f'<rect x="{_fmt(rx)}" y="{_fmt(ry)}" width="{_fmt(rw)}" height="{_fmt(rh)}" '
+                f'rx="2" ry="2" fill="#FFFFFF" fill-opacity="0.95"/>'
+            )
         out.append(
             f'<text x="{_fmt(x)}" y="{_fmt(ly)}" text-anchor="{anchor}" '
             f'dominant-baseline="central" font-family="{_CJK_FONT_STACK}" '
             f'font-size="{_fmt(font_px)}" font-weight="{weight}" '
-            f'fill="{color}"{deco}{halo_attr}>{xml_escape(line)}</text>'
+            f'fill="{color}"{deco}>{xml_escape(line)}</text>'
         )
         if underline and line:
             # Draw explicit crisp underline for viewers (e.g. Typst/resvg) with subtle underline metrics
-            tw = estimate_text_width(line, font_px * 0.78)
+            tw = _svg_text_width_px(line, font_px)
             ux0 = x - tw * 0.5 if anchor == "middle" else x
             ux1 = x + tw * 0.5 if anchor == "middle" else x + tw
             uy = ly + font_px * 0.56
@@ -215,7 +247,7 @@ def _render_node(node: NodeShape) -> str:
         )
 
     elif node.kind == "tfd_lane":
-        hw = node.header_width if node.header_width > 0 else min(102.0, w * 0.14)
+        hw = node.header_width if node.header_width > 0 else min(120.0, w * 0.16)
         parts.append(
             f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
             f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'

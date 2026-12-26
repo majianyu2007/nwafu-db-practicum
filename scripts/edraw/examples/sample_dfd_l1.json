@@ -4,7 +4,7 @@
   "process_style": "rounded",
   "boundary": {
     "id": "P0",
-    "label": "P0 玩具进销存管理系统"
+    "label": "P0 处理玩具进销存业务"
   },
   "externals": [
     {"id": "E1", "name": "供应商", "side": "left"},

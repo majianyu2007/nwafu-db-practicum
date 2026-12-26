@@ -7,7 +7,7 @@
     {"id": "E2", "name": "顾客", "side": "right"}
   ],
   "processes": [
-    {"id": "P0", "name": "玩具进销存管理系统"}
+    {"id": "P0", "name": "处理玩具进销存业务"}
   ],
   "stores": [],
   "flows": [

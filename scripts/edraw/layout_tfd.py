@@ -276,7 +276,7 @@ def _choose_tfd_ports_and_route(
         slot = (-1, 0, 1)[pair_idx % 3]
 
     other_boxes = [
-        (n.left - 8.0, n.top - 8.0, n.right + 8.0, n.bottom + 8.0)
+        (n.left - 14.0, n.top - 14.0, n.right + 14.0, n.bottom + 14.0)
         for n in obstacles
         if n.uid not in (src.uid, dst.uid) and n.kind not in ("tfd_lane", "dfd_boundary", "label")
     ]
@@ -604,9 +604,17 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
 
     col_gap = 64.0
     row_gap = 28.0
-    lane_pad_y = 26.0
+    lane_pad_y = 28.0
     lane_pad_x = 34.0
-    header_w = 102.0 if use_lanes else 0.0
+    if use_lanes:
+        max_role_tw = max(
+            (estimate_text_width(role_names[rid], 10.5) for rid in role_ids),
+            default=60.0,
+        )
+        # Keep up to 6 CJK chars (e.g., "设备维修人员") cleanly on one line
+        header_w = max(120.0, min(160.0, max_role_tw + 30.0))
+    else:
+        header_w = 0.0
 
     # Column widths based on widest node in each column (plus small reserve for doc copy offsets)
     col_widths: list[float] = []
@@ -627,6 +635,26 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
     left_margin = 48.0
 
     if use_lanes:
+        role_index = {rid: idx for idx, rid in enumerate(role_ids)}
+        # Pre-compute average neighbor lane index to order stacked nodes cleanly
+        # (e.g. a document heading UP to lane 0 sits above an action heading DOWN to lane 2)
+        nbr_lane_avg: dict[str, float] = {}
+        for uid in node_ids:
+            my_idx = role_index.get(node_role[uid], 0)
+            other_lanes: list[int] = []
+            for f in valid_flows:
+                fu = str(f.get("from", "")).strip()
+                fv = str(f.get("to", "")).strip()
+                if fu == uid and fv in node_role:
+                    li = role_index.get(node_role[fv], my_idx)
+                    if li != my_idx:
+                        other_lanes.append(li)
+                elif fv == uid and fu in node_role:
+                    li = role_index.get(node_role[fu], my_idx)
+                    if li != my_idx:
+                        other_lanes.append(li)
+            nbr_lane_avg[uid] = (sum(other_lanes) / len(other_lanes)) if other_lanes else float(my_idx)
+
         cursor_y = top_start
         for l_idx, rid in enumerate(role_ids):
             cell_buckets: dict[int, list[NodeShape]] = defaultdict(list)
@@ -637,8 +665,15 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
             # Compute lane height from tallest column stack inside this lane
             max_stack_h = 68.0
             for ns in cell_buckets.values():
-                # Keep actions/decisions before attached docs/ledgers/cards for crisp vertical order
-                ns.sort(key=lambda n: 0 if n.kind in ("tfd_actor", "tfd_action", "tfd_decision") else 1)
+                # Prefer placing nodes bound for upper lanes near the top and lower lanes near the bottom;
+                # break ties by keeping actions/decisions before attached docs/ledgers/cards.
+                ns.sort(
+                    key=lambda n: (
+                        0 if nbr_lane_avg.get(n.uid, float(l_idx)) < l_idx - 0.1
+                        else (2 if nbr_lane_avg.get(n.uid, float(l_idx)) > l_idx + 0.1 else 1),
+                        0 if n.kind in ("tfd_actor", "tfd_action", "tfd_decision") else 1,
+                    )
+                )
                 stack_h = sum(n.height + (n.copies - 1) * 4.0 for n in ns) + max(0, len(ns) - 1) * row_gap
                 max_stack_h = max(max_stack_h, stack_h)
 
@@ -647,7 +682,7 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
             lane_cx = left_margin + lane_w * 0.5
             lane_cy = cursor_y + lane_h * 0.5
 
-            lane_label = _wrap_cjk_label(role_names[rid], max_chars_per_line=5)
+            lane_label = _wrap_cjk_label(role_names[rid], max_chars_per_line=6)
             lane_nodes.append(
                 NodeShape(
                     uid=f"__lane_{rid}__",
