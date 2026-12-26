@@ -32,9 +32,11 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import struct
 import sys
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -654,6 +656,8 @@ class DeckBuilder:
         spec_dir: Path,
         workspace: Path | None = None,
         spec_path: Path | None = None,
+        submission_mode: str | None = None,
+        anonymous: bool = False,
     ) -> None:
         self.spec = spec
         self.spec_dir = Path(spec_dir).expanduser().resolve()
@@ -667,6 +671,11 @@ class DeckBuilder:
             if workspace is not None
             else None
         )
+        if submission_mode is not None and submission_mode not in ("sample", "identified", "anonymous"):
+            raise ValueError(
+                f"Unsupported submission_mode {submission_mode!r}; expected 'sample', 'identified', or 'anonymous'."
+            )
+        self.submission_mode = "anonymous" if anonymous else (submission_mode or "identified")
         self.theme = dict(DEFAULT_THEME)
         raw_theme = spec.get("theme") or {}
         if isinstance(raw_theme, dict):
@@ -2008,6 +2017,7 @@ class DeckBuilder:
 
     def _core_props_xml(self) -> str:
         now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        creator = "" if self.submission_mode == "anonymous" else self.author
         return (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
@@ -2016,7 +2026,7 @@ class DeckBuilder:
             'xmlns:dcmitype="http://purl.org/dc/dcmitype/" '
             'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
             f"<dc:title>{xesc(self.deck_title)}</dc:title>"
-            f"<dc:creator>{xesc(self.author)}</dc:creator>"
+            f"<dc:creator>{xesc(creator)}</dc:creator>"
             f'<dcterms:created xsi:type="dcterms:W3CDTF">{now}</dcterms:created>'
             f'<dcterms:modified xsi:type="dcterms:W3CDTF">{now}</dcterms:modified>'
             "</cp:coreProperties>"
@@ -2174,6 +2184,13 @@ class DeckBuilder:
         }
 
 
+def _candidate_pptx_path(out_path: Path) -> Path:
+    return (
+        out_path.parent
+        / f".{out_path.name}.candidate.{os.getpid()}.{uuid.uuid4().hex[:8]}.pptx"
+    )
+
+
 def build_pptx(
     spec: dict[str, Any] | str | Path,
     out_path: str | Path,
@@ -2181,8 +2198,10 @@ def build_pptx(
     spec_dir: Path | None = None,
     spec_path: Path | None = None,
     workspace: Path | None = None,
+    submission_mode: str | None = None,
+    anonymous: bool = False,
 ) -> dict[str, Any]:
-    """Build an editable .pptx deck programmatically with optional workspace asset resolution."""
+    """Build an editable .pptx deck atomically via a same-directory candidate file."""
     if isinstance(spec, (str, Path)):
         sp = Path(spec).expanduser().resolve()
         loaded_spec = json.loads(sp.read_text(encoding="utf-8"))
@@ -2201,22 +2220,53 @@ def build_pptx(
             else (resolved_spec_dir / "deck.json")
         )
     resolved_ws = Path(workspace).expanduser().resolve() if workspace is not None else None
+    target = Path(out_path)
     builder = DeckBuilder(
         loaded_spec,
         spec_dir=resolved_spec_dir,
         workspace=resolved_ws,
         spec_path=resolved_spec_path,
+        submission_mode=submission_mode,
+        anonymous=anonymous,
     )
-    return builder.build(Path(out_path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    candidate_path = _candidate_pptx_path(target)
+    try:
+        summary = builder.build(candidate_path)
+        os.replace(candidate_path, target)
+        summary["output"] = str(target)
+        summary["published"] = True
+        return summary
+    finally:
+        if candidate_path.exists():
+            try:
+                candidate_path.unlink()
+            except OSError:
+                pass
 
 
-def run_quality_audit(pptx_path: Path, expected_minutes: float) -> dict[str, Any]:
+def run_quality_audit(
+    pptx_path: Path,
+    expected_minutes: float,
+    *,
+    profile: str = "draft",
+    anonymous: bool = False,
+    submission_mode: str | None = None,
+    submission_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     script_dir = Path(__file__).resolve().parent
     if str(script_dir) not in sys.path:
         sys.path.insert(0, str(script_dir))
     import audit_pptx_quality  # type: ignore
 
-    return audit_pptx_quality.audit_pptx(pptx_path, expected_minutes=expected_minutes)
+    return audit_pptx_quality.audit_pptx(
+        pptx_path,
+        expected_minutes=expected_minutes,
+        profile=profile,
+        anonymous=anonymous,
+        submission_mode=submission_mode,
+        submission_info=submission_info,
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -2230,6 +2280,17 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="Optional workspace root for resolving relative image paths without falling back to CWD.",
+    )
+    parser.add_argument(
+        "--submission-mode",
+        choices=["sample", "identified", "anonymous"],
+        default=None,
+        help="Submission identity mode passed to builder metadata and built-in audit.",
+    )
+    parser.add_argument(
+        "--anonymous",
+        action="store_true",
+        help="Build in anonymous mode (omits personal author metadata and passes anonymous mode to audit).",
     )
     parser.add_argument(
         "--no-audit",
@@ -2256,6 +2317,8 @@ def main() -> int:
         print(f"ERROR: spec file not found: {args.spec}", file=sys.stderr)
         return 1
 
+    effective_mode = "anonymous" if args.anonymous else (args.submission_mode or "identified")
+
     try:
         spec_path = args.spec.expanduser().resolve()
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
@@ -2264,28 +2327,55 @@ def main() -> int:
             spec_dir=spec_path.parent,
             workspace=args.workspace,
             spec_path=spec_path,
+            submission_mode=effective_mode,
+            anonymous=args.anonymous,
         )
-        summary = builder.build(args.out)
     except Exception as exc:
         print(f"ERROR: failed to build PPTX: {exc}", file=sys.stderr)
         return 1
 
+    out_path = args.out
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    candidate_path = _candidate_pptx_path(out_path)
     audit_result: dict[str, Any] | None = None
     exit_code = 0
-    if not args.no_audit:
-        audit_result = run_quality_audit(args.out, expected_minutes=builder.expected_minutes)
-        summary["audit"] = {
-            "finding_counts": audit_result["finding_counts"],
-            "findings": audit_result["findings"],
-        }
-        if audit_result["finding_counts"]["high"] > 0:
-            exit_code = 1
+    published = False
+    try:
+        summary = builder.build(candidate_path)
+        if not args.no_audit:
+            audit_result = run_quality_audit(
+                candidate_path,
+                expected_minutes=builder.expected_minutes,
+                anonymous=(effective_mode == "anonymous"),
+                submission_mode=effective_mode,
+            )
+            summary["audit"] = {
+                "finding_counts": audit_result["finding_counts"],
+                "findings": audit_result["findings"],
+            }
+            if audit_result["finding_counts"]["high"] > 0:
+                exit_code = 1
+        if exit_code == 0:
+            os.replace(candidate_path, out_path)
+            published = True
+        summary["output"] = str(out_path)
+        summary["published"] = published
+    except Exception as exc:
+        print(f"ERROR: failed to build PPTX: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if candidate_path.exists():
+            try:
+                candidate_path.unlink()
+            except OSError:
+                pass
 
     if args.json:
         print(json.dumps(summary, indent=2, ensure_ascii=False))
     else:
+        status_label = "Built" if published else "Aborted (existing output preserved)"
         print(
-            f"Built: {summary['output']} | "
+            f"{status_label}: {summary['output']} | "
             f"slides={summary['slide_count']}, notes={summary['notes_count']}, "
             f"media={summary['media_count']}, planned={summary['planned_seconds']:.0f}s, "
             f"est_talk={summary['estimated_speaking_minutes']:.2f}m"

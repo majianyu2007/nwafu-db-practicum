@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import posixpath
@@ -475,6 +476,155 @@ def test_workspace_asset_resolution_beats_cwd(tmp: Path) -> None:
     assert not out_missing.exists(), "Output PPTX should not be created when asset is missing in workspace!"
 
 
+def test_atomic_candidate_commit_preserves_previous_output(tmp: Path) -> None:
+    """T85/T86: failed built-in audit removes candidate and leaves prior defense.pptx byte-identical."""
+    out_pptx = tmp / "defense.pptx"
+    spec_path = tmp / "atomic_deck.json"
+
+    good_spec = {
+        "title": "原子提交测试",
+        "author": "张三",
+        "expected_minutes": 1,
+        "slides": [
+            {
+                "type": "bullets",
+                "kicker": "01 · 正常版",
+                "title": "有效版本应原子发布到正式路径",
+                "bullets": [
+                    "先写入同目录临时候选文件",
+                    "审计通过后再执行原子替换",
+                ],
+                "seconds": 30,
+                "notes": "这是第一版有效的汇报演示文稿，用于验证后续构建失败时不会覆盖旧版成品。" * 2,
+            },
+            {
+                "type": "closing",
+                "title": "请各位老师批评指正！",
+                "seconds": 15,
+                "notes": "感谢各位老师，汇报结束。" * 2,
+            },
+        ],
+    }
+    spec_path.write_text(json.dumps(good_spec, ensure_ascii=False), encoding="utf-8")
+    proc_ok = subprocess.run(
+        [sys.executable, str(BUILD_SCRIPT), "--spec", str(spec_path), "--out", str(out_pptx), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc_ok.returncode == 0, f"initial build failed:\n{proc_ok.stdout}\n{proc_ok.stderr}"
+    ok_summary = json.loads(proc_ok.stdout)
+    assert ok_summary["published"] is True, ok_summary
+    orig_bytes = out_pptx.read_bytes()
+    orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+    # Now introduce an internal script leak to trigger audit high > 0
+    bad_spec = json.loads(json.dumps(good_spec, ensure_ascii=False))
+    bad_spec["slides"][0]["bullets"].append("运行 check_artifacts.py 校验输出")
+    spec_path.write_text(json.dumps(bad_spec, ensure_ascii=False), encoding="utf-8")
+
+    proc_fail = subprocess.run(
+        [sys.executable, str(BUILD_SCRIPT), "--spec", str(spec_path), "--out", str(out_pptx), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc_fail.returncode != 0, f"expected non-zero exit when audit has high>0:\n{proc_fail.stdout}"
+    fail_summary = json.loads(proc_fail.stdout)
+    assert fail_summary["published"] is False, fail_summary
+    assert fail_summary["audit"]["finding_counts"]["high"] > 0, fail_summary["audit"]["findings"]
+
+    # Previous defense.pptx must be 100% byte-identical and no candidate file may remain
+    after_bytes = out_pptx.read_bytes()
+    assert hashlib.sha256(after_bytes).hexdigest() == orig_sha
+    assert after_bytes == orig_bytes
+    leftovers = list(tmp.glob("*.candidate.*.pptx")) + list(tmp.glob(".*.candidate.*.pptx"))
+    assert not leftovers, f"leftover candidate files found: {leftovers}"
+
+    # Fixing deck.json and retrying succeeds cleanly and publishes the new artifact
+    fixed_spec = json.loads(json.dumps(good_spec, ensure_ascii=False))
+    fixed_spec["slides"][0]["bullets"].append("修复后重试构建并原子替换")
+    spec_path.write_text(json.dumps(fixed_spec, ensure_ascii=False), encoding="utf-8")
+    proc_retry = subprocess.run(
+        [sys.executable, str(BUILD_SCRIPT), "--spec", str(spec_path), "--out", str(out_pptx), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc_retry.returncode == 0, f"retry build failed:\n{proc_retry.stdout}\n{proc_retry.stderr}"
+    retry_summary = json.loads(proc_retry.stdout)
+    assert retry_summary["published"] is True, retry_summary
+    assert hashlib.sha256(out_pptx.read_bytes()).hexdigest() != orig_sha
+    assert not list(tmp.glob(".*.candidate.*.pptx"))
+
+
+def test_anonymous_build_strips_core_creator_metadata(tmp: Path) -> None:
+    spec = {
+        "title": "匿名元数据测试",
+        "author": "张三",
+        "expected_minutes": 1,
+        "slides": [
+            {
+                "type": "closing",
+                "title": "请各位老师批评指正！",
+                "meta": [{"label": "汇报人", "value": "匿名汇报人"}],
+                "seconds": 30,
+                "notes": "感谢各位老师评阅本次课程设计汇报。" * 3,
+            }
+        ],
+    }
+    spec_path = tmp / "anon_meta.json"
+    spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+
+    core_ns = {
+        "cp": "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
+        "dc": "http://purl.org/dc/elements/1.1/",
+    }
+
+    for label, extra_args in (
+        ("flag", ["--anonymous"]),
+        ("mode", ["--submission-mode", "anonymous"]),
+    ):
+        out_anon = tmp / f"anon_{label}.pptx"
+        proc = subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--spec", str(spec_path), "--out", str(out_anon), *extra_args, "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        assert proc.returncode == 0, f"anon build ({label}) failed:\n{proc.stdout}\n{proc.stderr}"
+        with zipfile.ZipFile(out_anon, "r") as zf:
+            core_raw = zf.read("docProps/core.xml").decode("utf-8")
+        assert "张三" not in core_raw, f"real author leaked into core.xml ({label}): {core_raw}"
+        core_root = ET.fromstring(core_raw)
+        creator_el = core_root.find(".//dc:creator", core_ns)
+        lmb_el = core_root.find(".//cp:lastModifiedBy", core_ns)
+        assert not (creator_el is not None and (creator_el.text or "").strip()), core_raw
+        assert not (lmb_el is not None and (lmb_el.text or "").strip()), core_raw
+
+    out_id = tmp / "identified.pptx"
+    proc_id = subprocess.run(
+        [sys.executable, str(BUILD_SCRIPT), "--spec", str(spec_path), "--out", str(out_id), "--submission-mode", "identified", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc_id.returncode == 0, f"identified build failed:\n{proc_id.stdout}\n{proc_id.stderr}"
+    with zipfile.ZipFile(out_id, "r") as zf:
+        id_core_raw = zf.read("docProps/core.xml").decode("utf-8")
+    assert "张三" in id_core_raw, id_core_raw
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nwafu-build-pptx-") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -483,7 +633,9 @@ def main() -> int:
         test_embedded_png_and_jpeg_parser(tmp)
         test_image_object_contract_and_hidden_dir(tmp)
         test_workspace_asset_resolution_beats_cwd(tmp)
-    print("OK: sample 9-slide deck, closing banner, legacy compatibility, embedded PNG/JPEG, image object contract, workspace asset resolution, XML escaping, and auto-audit tests passed.")
+        test_atomic_candidate_commit_preserves_previous_output(tmp)
+        test_anonymous_build_strips_core_creator_metadata(tmp)
+    print("OK: sample 9-slide deck, closing banner, legacy compatibility, embedded PNG/JPEG, image object contract, workspace asset resolution, atomic candidate commit, anonymous metadata stripping, XML escaping, and auto-audit tests passed.")
     return 0
 
 

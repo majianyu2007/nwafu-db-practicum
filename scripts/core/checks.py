@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,22 @@ SAMPLE_IDENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("示例署名 陈立峰", re.compile(r"陈立峰")),
     ("示例学号 2025010001", re.compile(r"(?<!\d)2025010001(?!\d)")),
 )
+
+IDENTITY_INFO_KEYS: tuple[str, ...] = ("student_name", "student_id", "class_name", "instructor")
+REQUIRED_IDENTIFIED_KEYS: tuple[str, ...] = ("student_name", "student_id", "instructor")
+SAMPLE_PLACEHOLDER_IDS: frozenset[str] = frozenset({"2025000000", "2025010001"})
+ANON_STUDENT_ID_LABEL_RE = re.compile(r"学号\s*[:：]?\s*(\d{6,})")
+ANON_PRESENTER_ID_RE = re.compile(r"(?:汇报人|答辩人|姓名|作者)\s*[:：]?\s*[^\n]{0,40}?(?<!\d)(\d{8,12})(?!\d)")
+TYPST_LET_IDENTITY_RE = re.compile(
+    r'^\s*#let\s+(author|student_name|student_id|class_name|instructor|advisor|teacher)\s*=\s*"([^"]*)"'
+)
+TYPST_BLANK_LABEL_RE = re.compile(
+    r"^\s*(?:[-*+]\s*)?(?:[*_]+\s*)?(汇报人|答辩人|指导教师|姓名|学号|作者|班级)\s*[:：]\s*(.*?)\s*$"
+)
+INLINE_BLANK_IDENTITY_RE = re.compile(
+    r"(汇报人|答辩人|指导教师|姓名|学号|作者)\s*[:：]\s*(?=(?:汇报人|答辩人|指导教师|姓名|学号|作者)\s*[:：]|$)"
+)
+IDENTITY_PUNCT_ONLY_RE = re.compile(r"[\s·•/／|｜\-—–_,，;；:：()（）\[\]【】\"'*_\\]+")
 
 
 def resolve_submission_mode(
@@ -151,17 +168,7 @@ def _pick_report_entry_typ(ws_root: Path, paths: dict[str, str]) -> Path | None:
     return sorted(all_top)[0] if all_top else None
 
 
-def scan_typst_unfilled_templates_scoped(
-    ws_root: Path,
-    paths: dict[str, str],
-    *,
-    include_sample_identity: bool = False,
-) -> tuple[list[str], list[str]]:
-    """Scan main paper ``.typ`` and its transitive ``extract_typst_deps`` closure (P2-07 / T79).
-
-    Returns ``(blocking_hits, unrelated_info_hits)``. Unreferenced draft files (e.g.
-    ``report/_unrelated.typ``) never block release.
-    """
+def _collect_scoped_typ_files(ws_root: Path, paths: dict[str, str]) -> tuple[list[Path], set[Path]]:
     root = ws_root.resolve()
     tables_dir = root / paths["tables_dir"]
     diagrams_dir = root / paths["diagrams_dir"]
@@ -171,7 +178,7 @@ def scan_typst_unfilled_templates_scoped(
         exclude_dirs=(tables_dir, diagrams_dir, deliv_dir),
     )
     if not all_typs:
-        return [], []
+        return [], set()
 
     main_typ = _pick_report_entry_typ(root, paths)
     blocking_set: set[Path] = set()
@@ -184,6 +191,134 @@ def scan_typst_unfilled_templates_scoped(
                 blocking_set.add(dep_fp)
     else:
         blocking_set.update(p.resolve() for p in all_typs)
+    return all_typs, blocking_set
+
+
+def scan_typst_identity_leaks_scoped(
+    ws_root: Path,
+    paths: dict[str, str],
+    submission_info: Mapping[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Detect identity leaks in scoped Typst paper files for ``anonymous + release`` (T94)."""
+    root = ws_root.resolve()
+    all_typs, blocking_set = _collect_scoped_typ_files(root, paths)
+    if not all_typs:
+        return [], []
+
+    configured_vals: list[tuple[str, str]] = []
+    if isinstance(submission_info, Mapping):
+        for key in IDENTITY_INFO_KEYS:
+            val = submission_info.get(key)
+            if isinstance(val, str) and val.strip():
+                configured_vals.append((key, val.strip()))
+
+    blocking_hits: list[str] = []
+    unrelated_info_hits: list[str] = []
+    for typ_fp in all_typs:
+        try:
+            text = read_text_utf8(typ_fp, errors="replace")
+        except OSError:
+            continue
+        rel = typ_fp.resolve().relative_to(root).as_posix()
+        hits: list[str] = []
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                continue
+            for key, val in configured_vals:
+                if val in line:
+                    hits.append(f"{rel}:{lineno}: ANONYMOUS_IDENTITY_LEAK ({key}={val!r})")
+            for m in ANON_STUDENT_ID_LABEL_RE.finditer(line):
+                sid = m.group(1)
+                if sid not in SAMPLE_PLACEHOLDER_IDS:
+                    hits.append(f"{rel}:{lineno}: ANONYMOUS_IDENTITY_LEAK (student_id={sid!r})")
+            for m in ANON_PRESENTER_ID_RE.finditer(line):
+                sid = m.group(1)
+                if sid not in SAMPLE_PLACEHOLDER_IDS:
+                    hits.append(f"{rel}:{lineno}: ANONYMOUS_IDENTITY_LEAK (presenter_id={sid!r})")
+        if not hits:
+            continue
+        if typ_fp.resolve() in blocking_set:
+            blocking_hits.extend(hits)
+        else:
+            unrelated_info_hits.extend(hits)
+    return blocking_hits, unrelated_info_hits
+
+
+def scan_typst_blank_identity_scoped(
+    ws_root: Path,
+    paths: dict[str, str],
+    submission_info: Mapping[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Detect blank identity fields in scoped Typst files and ``submission`` for ``identified + release`` (T95)."""
+    root = ws_root.resolve()
+    all_typs, blocking_set = _collect_scoped_typ_files(root, paths)
+    blocking_hits: list[str] = []
+    unrelated_info_hits: list[str] = []
+
+    if isinstance(submission_info, Mapping):
+        for key in REQUIRED_IDENTIFIED_KEYS:
+            val = submission_info.get(key)
+            if isinstance(val, str) and not val.strip():
+                blocking_hits.append(f"{MANIFEST_NAME}: BLANK_IDENTITY_FIELD (submission.{key} is empty)")
+
+    for typ_fp in all_typs:
+        try:
+            text = read_text_utf8(typ_fp, errors="replace")
+        except OSError:
+            continue
+        rel = typ_fp.resolve().relative_to(root).as_posix()
+        hits: list[str] = []
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                continue
+            m_let = TYPST_LET_IDENTITY_RE.match(line)
+            if m_let:
+                var_name, var_val = m_let.group(1), m_let.group(2)
+                if not IDENTITY_PUNCT_ONLY_RE.sub("", var_val):
+                    hits.append(f"{rel}:{lineno}: BLANK_IDENTITY_FIELD (#let {var_name} = {var_val!r})")
+                continue
+            m_lbl = TYPST_BLANK_LABEL_RE.match(line)
+            if m_lbl:
+                label_name, rest = m_lbl.group(1), m_lbl.group(2)
+                cleaned_rest = re.sub(r"\\s*$", "", rest.strip())
+                if not IDENTITY_PUNCT_ONLY_RE.sub("", cleaned_rest):
+                    hits.append(f"{rel}:{lineno}: BLANK_IDENTITY_FIELD ({label_name} is blank)")
+                    continue
+            for m_in in INLINE_BLANK_IDENTITY_RE.finditer(line):
+                lbl = m_in.group(1)
+                if lbl == "学号" and "：" not in m_in.group(0) and ":" not in m_in.group(0):
+                    continue
+                # Avoid double-reporting lines already matched by TYPST_BLANK_LABEL_RE
+                # Only trigger inline blank when preceded by text or followed by another label
+                end_pos = m_in.end()
+                if end_pos < len(line) or re.search(r"\S", line[: m_in.start()]):
+                    hits.append(f"{rel}:{lineno}: BLANK_IDENTITY_FIELD ({lbl} is blank)")
+        if not hits:
+            continue
+        if typ_fp.resolve() in blocking_set:
+            blocking_hits.extend(hits)
+        else:
+            unrelated_info_hits.extend(hits)
+    return blocking_hits, unrelated_info_hits
+
+
+def scan_typst_unfilled_templates_scoped(
+    ws_root: Path,
+    paths: dict[str, str],
+    *,
+    include_sample_identity: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Scan main paper ``.typ`` and its transitive ``extract_typst_deps`` closure (P2-07 / T79).
+
+    Returns ``(blocking_hits, unrelated_info_hits)``. Unreferenced draft files (e.g.
+    ``report/_unrelated.typ``) never block release.
+    """
+    root = ws_root.resolve()
+    all_typs, blocking_set = _collect_scoped_typ_files(root, paths)
+    if not all_typs:
+        return [], []
 
     blocking_hits: list[str] = []
     unrelated_info_hits: list[str] = []
@@ -756,6 +891,7 @@ def check_ppt(
     profile: str,
     anonymous: bool = False,
     submission_mode: str | None = None,
+    submission_info: Mapping[str, Any] | None = None,
     config: CourseConfig | None = None,
 ) -> dict[str, Any]:
     if not PPT_AUDIT_SCRIPT.is_file():
@@ -786,6 +922,8 @@ def check_ppt(
         eff_mode,
         "--json",
     ]
+    if isinstance(submission_info, Mapping):
+        cmd.extend(["--submission-json", json.dumps(dict(submission_info), ensure_ascii=False)])
     proc = run_cmd(cmd)
     parsed = None
     try:
@@ -839,15 +977,23 @@ def check_release_completeness(
     *,
     anonymous: bool = False,
     submission_mode: str | None = None,
+    submission_info: Mapping[str, Any] | None = None,
     config: CourseConfig | None = None,
 ) -> dict[str, Any]:
     """Verify full deliverable completeness, global E-R delivery, unfilled templates, and required tools."""
     ws_root = ws_dir.resolve()
     cfg = config if config is not None else load_course_config()
     eff_mode = resolve_submission_mode(cli_mode=submission_mode, anonymous_flag=anonymous)
+    eff_sub_info: Mapping[str, Any] | None = submission_info
+    if eff_sub_info is None and isinstance(getattr(manifest_res, "data", None), Mapping):
+        raw_sub = manifest_res.data.get("submission")
+        if isinstance(raw_sub, Mapping):
+            eff_sub_info = raw_sub
     req_dfd = cfg.dfd_levels
     missing: list[str] = []
     unfilled_fields: list[str] = []
+    identity_leaks: list[str] = []
+    blank_identity_fields: list[str] = []
     unrelated_info: list[str] = []
 
     diag_specs = discover_diagram_specs(ws_root, paths)
@@ -887,28 +1033,68 @@ def check_release_completeness(
     if not global_er_deliv.is_file():
         missing.append(f"{paths['deliverables_dir']}/02-概念设计/全局E-R图.edx")
 
-    # P2-07 / T79 + P2-08 / T80: scan ONLY real entry Typst file and transitive deps.
-    if eff_mode != "anonymous":
+    # P2-07 / T79 + P2-08 / T80 + T94/T95: symmetric Typst identity checks across all 3 modes.
+    if eff_mode == "anonymous":
+        identity_leaks, unrelated_info = scan_typst_identity_leaks_scoped(
+            ws_root, paths, submission_info=eff_sub_info
+        )
+    elif eff_mode == "identified":
         unfilled_fields, unrelated_info = scan_typst_unfilled_templates_scoped(
-            ws_root,
-            paths,
-            include_sample_identity=(eff_mode == "identified"),
+            ws_root, paths, include_sample_identity=True
+        )
+        blank_identity_fields, blank_info = scan_typst_blank_identity_scoped(
+            ws_root, paths, submission_info=eff_sub_info
+        )
+        unrelated_info = unrelated_info + blank_info
+    else:
+        unfilled_fields, unrelated_info = scan_typst_unfilled_templates_scoped(
+            ws_root, paths, include_sample_identity=False
         )
 
     info_details = {"unrelated_template_info": unrelated_info} if unrelated_info else {}
-    if unfilled_fields:
-        out_lines = [f"- {m}" for m in missing] + [f"- UNFILLED_TEMPLATE: {u}" for u in unfilled_fields]
+    if identity_leaks:
+        out_lines = [f"- {m}" for m in missing] + [f"- ANONYMOUS_IDENTITY_LEAK: {h}" for h in identity_leaks]
         if unrelated_info:
             out_lines.extend(f"- INFO (unreferenced): {u}" for u in unrelated_info)
         return stage_result(
             "release",
             Status.FAIL,
-            f"Release blocked: {len(unfilled_fields)} unfilled template field(s) in report/"
-            + (f" and {len(missing)} missing item(s)" if missing else ""),
+            f"Release blocked (ANONYMOUS_IDENTITY_LEAK): {len(identity_leaks)} identity leak(s) in report/",
             details={
+                "reason": "ANONYMOUS_IDENTITY_LEAK",
+                "missing": missing,
+                "unfilled_fields": [],
+                "identity_leaks": identity_leaks,
+                "anonymous": True,
+                "submission_mode": eff_mode,
+                **info_details,
+            },
+            output=trim_output("\n".join(out_lines), max_lines=20),
+        )
+    if blank_identity_fields or unfilled_fields:
+        out_lines = [f"- {m}" for m in missing]
+        out_lines.extend(f"- BLANK_IDENTITY_FIELD: {b}" for b in blank_identity_fields)
+        out_lines.extend(f"- UNFILLED_TEMPLATE: {u}" for u in unfilled_fields)
+        if unrelated_info:
+            out_lines.extend(f"- INFO (unreferenced): {u}" for u in unrelated_info)
+        reason_tag = "BLANK_IDENTITY_FIELD" if blank_identity_fields else "UNFILLED_TEMPLATE"
+        parts_msg: list[str] = []
+        if blank_identity_fields:
+            parts_msg.append(f"{len(blank_identity_fields)} blank identity field(s)")
+        if unfilled_fields:
+            parts_msg.append(f"{len(unfilled_fields)} unfilled template field(s)")
+        if missing:
+            parts_msg.append(f"{len(missing)} missing item(s)")
+        return stage_result(
+            "release",
+            Status.FAIL,
+            f"Release blocked ({reason_tag}): {', '.join(parts_msg)} in report/",
+            details={
+                "reason": reason_tag,
                 "missing": missing,
                 "unfilled_fields": unfilled_fields,
-                "anonymous": eff_mode == "anonymous",
+                "blank_identity_fields": blank_identity_fields,
+                "anonymous": False,
                 "submission_mode": eff_mode,
                 **info_details,
             },

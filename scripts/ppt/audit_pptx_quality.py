@@ -27,7 +27,7 @@ import math
 import re
 import sys
 import zipfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable
 from xml.etree import ElementTree as ET
@@ -53,6 +53,10 @@ MIN_CODE_FONT_PT = 11.0
 NS = {
     "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+}
+CORE_NS = {
+    "cp": "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
+    "dc": "http://purl.org/dc/elements/1.1/",
 }
 
 # Hard HIGH-severity blockers: internal skill/script/artifact & build-log leaks
@@ -184,6 +188,20 @@ SAMPLE_IDENTITY_PATTERNS = [
 VALID_PROFILES = ("draft", "release")
 VALID_SUBMISSION_MODES = ("sample", "identified", "anonymous")
 
+IDENTITY_INFO_KEYS = ("student_name", "student_id", "class_name", "instructor")
+REQUIRED_IDENTIFIED_KEYS = ("student_name", "student_id", "instructor")
+SAMPLE_PLACEHOLDER_IDS = frozenset({"2025000000", "2025010001"})
+
+ANON_STUDENT_ID_LABEL_RE = re.compile(r"学号\s*[:：]?\s*(\d{6,})")
+ANON_PRESENTER_ID_RE = re.compile(r"(?:汇报人|答辩人|姓名)\s*[:：]?\s*[^\n]{0,40}?(?<!\d)(\d{8,12})(?!\d)")
+ANON_BARE_ID_RE = re.compile(r"(?<!\d)(\d{8,12})(?!\d)")
+
+IDENTITY_LABEL_RE = re.compile(r"^(汇报人|答辩人|指导教师|姓名|学号)\s*[:：]\s*(.*)$")
+INLINE_BLANK_IDENTITY_RE = re.compile(
+    r"(汇报人|答辩人|指导教师|姓名|学号)\s*[:：]\s*(?=(?:汇报人|答辩人|指导教师|姓名|学号)\s*[:：]|$)"
+)
+IDENTITY_PUNCT_ONLY_RE = re.compile(r"[\s·•/／|｜\-—–_,，;；:：()（）\[\]【】]+")
+
 
 def _resolve_submission_mode(submission_mode: str | None, anonymous: bool) -> str:
     if submission_mode is not None and submission_mode not in VALID_SUBMISSION_MODES:
@@ -261,6 +279,7 @@ class ShapeInfo:
     is_code: bool = False
     cropped: bool = False
     crop_values: dict[str, int] | None = None
+    paragraphs: list[str] = field(default_factory=list)
 
     @property
     def right(self) -> int:
@@ -305,6 +324,36 @@ def get_slide_size(zf: zipfile.ZipFile) -> tuple[int, int]:
 
 def text_from_node(node: ET.Element) -> str:
     return "".join(t.text or "" for t in node.findall(".//a:t", NS)).strip()
+
+
+def paragraph_texts_from_node(node: ET.Element) -> list[str]:
+    paras = node.findall(".//a:p", NS)
+    if not paras:
+        txt = text_from_node(node)
+        return [txt] if txt else []
+    result: list[str] = []
+    for p in paras:
+        txt = "".join(t.text or "" for t in p.findall(".//a:t", NS)).strip()
+        if txt:
+            result.append(txt)
+    return result
+
+
+def extract_core_metadata(zf: zipfile.ZipFile) -> dict[str, str]:
+    if "docProps/core.xml" not in zf.namelist():
+        return {}
+    root = parse_xml(zf.read("docProps/core.xml"), "docProps/core.xml")
+    meta: dict[str, str] = {}
+    for field_name, xpath in (
+        ("dc:creator", ".//dc:creator"),
+        ("cp:lastModifiedBy", ".//cp:lastModifiedBy"),
+    ):
+        el = root.find(xpath, CORE_NS)
+        if el is not None and el.text:
+            val = el.text.strip()
+            if val:
+                meta[field_name] = val
+    return meta
 
 
 def shape_name_from_node(node: ET.Element) -> str:
@@ -456,6 +505,7 @@ def extract_shapes(root: ET.Element) -> list[ShapeInfo]:
             kind = "image" if name == "pic" else "table" if name == "graphicFrame" else "text"
             sname = shape_name_from_node(node)
             txt = text_from_node(node)
+            paras = paragraph_texts_from_node(node)
             min_pt, is_code = extract_min_font_info(node, sname) if kind in {"text", "table"} else (None, False)
             shapes.append(
                 ShapeInfo(
@@ -470,6 +520,7 @@ def extract_shapes(root: ET.Element) -> list[ShapeInfo]:
                     is_code=is_code,
                     cropped=cropped,
                     crop_values=crops,
+                    paragraphs=paras,
                 )
             )
             return
@@ -611,6 +662,119 @@ def add_slide_note_consistency_findings(
             )
 
 
+def add_anonymous_identity_leak_findings(
+    findings: list[Finding],
+    slide_no: int | None,
+    text: str,
+    source: str,
+    submission_info: dict | None = None,
+    *,
+    is_core_meta: bool = False,
+) -> None:
+    if not text:
+        return
+    if submission_info:
+        for key in IDENTITY_INFO_KEYS:
+            raw_val = submission_info.get(key)
+            if raw_val is None or isinstance(raw_val, bool):
+                continue
+            val = str(raw_val).strip()
+            if not val:
+                continue
+            pat = (
+                re.compile(rf"(?<!\d){re.escape(val)}(?!\d)")
+                if val.isdigit()
+                else re.compile(re.escape(val), re.IGNORECASE)
+            )
+            if pat.search(text):
+                findings.append(
+                    Finding(
+                        "high",
+                        slide_no,
+                        "anonymous_identity_leak",
+                        f"Identity leak in {source}: matches submission.{key}",
+                    )
+                )
+    for m in ANON_STUDENT_ID_LABEL_RE.finditer(text):
+        digits = m.group(1)
+        if digits not in SAMPLE_PLACEHOLDER_IDS:
+            findings.append(
+                Finding(
+                    "high",
+                    slide_no,
+                    "anonymous_identity_leak",
+                    f"Identity leak in {source}: student ID pattern ({digits})",
+                )
+            )
+            break
+    if is_core_meta:
+        for m in ANON_BARE_ID_RE.finditer(text):
+            digits = m.group(1)
+            if digits not in SAMPLE_PLACEHOLDER_IDS:
+                findings.append(
+                    Finding(
+                        "high",
+                        slide_no,
+                        "anonymous_identity_leak",
+                        f"Identity leak in {source}: numeric ID in metadata ({digits})",
+                    )
+                )
+                break
+    else:
+        for m in ANON_PRESENTER_ID_RE.finditer(text):
+            digits = m.group(1)
+            if digits not in SAMPLE_PLACEHOLDER_IDS:
+                findings.append(
+                    Finding(
+                        "high",
+                        slide_no,
+                        "anonymous_identity_leak",
+                        f"Identity leak in {source}: presenter label with student ID ({digits})",
+                    )
+                )
+                break
+
+
+def add_blank_identity_findings(
+    findings: list[Finding],
+    slide_no: int | None,
+    paragraphs: Iterable[str],
+    source: str,
+) -> None:
+    for raw_para in paragraphs:
+        para = raw_para.strip()
+        if not para:
+            continue
+        emitted_labels: set[str] = set()
+        m = IDENTITY_LABEL_RE.match(para)
+        if m:
+            label = m.group(1)
+            val = m.group(2).strip()
+            cleaned = IDENTITY_PUNCT_ONLY_RE.sub("", val)
+            if not cleaned:
+                findings.append(
+                    Finding(
+                        "high",
+                        slide_no,
+                        "blank_identity_field",
+                        f"Blank identity field in {source}: {label}",
+                    )
+                )
+                emitted_labels.add(label)
+        for im in INLINE_BLANK_IDENTITY_RE.finditer(para):
+            label = im.group(1)
+            if label not in emitted_labels:
+                findings.append(
+                    Finding(
+                        "high",
+                        slide_no,
+                        "blank_identity_field",
+                        f"Blank identity field in {source}: {label}",
+                    )
+                )
+                emitted_labels.add(label)
+
+
 def add_text_and_font_findings(
     findings: list[Finding],
     slide_no: int,
@@ -620,7 +784,9 @@ def add_text_and_font_findings(
     profile: str = "draft",
     anonymous: bool = False,
     submission_mode: str | None = None,
+    submission_info: dict | None = None,
 ) -> None:
+    effective_mode = _resolve_submission_mode(submission_mode, anonymous)
     for shape in shapes:
         if not shape.text:
             continue
@@ -633,6 +799,18 @@ def add_text_and_font_findings(
             anonymous=anonymous,
             submission_mode=submission_mode,
         )
+        para_texts = shape.paragraphs if shape.paragraphs else [shape.text]
+        if effective_mode == "anonymous" and profile == "release":
+            for para_text in para_texts:
+                add_anonymous_identity_leak_findings(
+                    findings,
+                    slide_no,
+                    para_text,
+                    "slide",
+                    submission_info,
+                )
+        elif effective_mode == "identified" and profile == "release":
+            add_blank_identity_findings(findings, slide_no, para_texts, "slide")
         density = chars_per_square_inch(shape.text, shape.width, shape.height)
         if not shape.is_code and len(shape.text) >= 65 and density > 85:
             findings.append(
@@ -765,9 +943,12 @@ def audit_pptx(
     profile: str = "draft",
     anonymous: bool = False,
     submission_mode: str | None = None,
+    submission_info: dict | None = None,
 ) -> dict:
     if profile not in VALID_PROFILES:
         raise ValueError(f"Unsupported audit profile {profile!r}; expected one of {VALID_PROFILES}.")
+    if submission_info is not None and not isinstance(submission_info, dict):
+        raise ValueError(f"submission_info must be a dict or None, got {type(submission_info).__name__}.")
     effective_mode = _resolve_submission_mode(submission_mode, anonymous)
     effective_anonymous = effective_mode == "anonymous"
     if expected_minutes is None:
@@ -778,8 +959,33 @@ def audit_pptx(
     slide_summaries: list[dict] = []
     total_notes_units = 0
 
+    if effective_mode == "identified" and profile == "release" and submission_info:
+        for key in REQUIRED_IDENTIFIED_KEYS:
+            if key in submission_info:
+                raw_val = submission_info[key]
+                if isinstance(raw_val, str) and not raw_val.strip():
+                    findings.append(
+                        Finding(
+                            "high",
+                            None,
+                            "blank_identity_field",
+                            f"Blank identity field in submission metadata: {key}",
+                        )
+                    )
+
     with zipfile.ZipFile(path) as zf:
         slide_cx, slide_cy = get_slide_size(zf)
+        core_meta = extract_core_metadata(zf)
+        if effective_mode == "anonymous" and profile == "release":
+            for field_name, meta_val in core_meta.items():
+                add_anonymous_identity_leak_findings(
+                    findings,
+                    None,
+                    meta_val,
+                    f"docProps/core.xml ({field_name})",
+                    submission_info,
+                    is_core_meta=True,
+                )
         slide_paths = sorted(
             (name for name in zf.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", name)),
             key=slide_number_from_path,
@@ -807,6 +1013,15 @@ def audit_pptx(
                     anonymous=effective_anonymous,
                     submission_mode=effective_mode,
                 )
+                if effective_mode == "anonymous" and profile == "release":
+                    for note_line in note_text.splitlines():
+                        add_anonymous_identity_leak_findings(
+                            findings,
+                            note_no,
+                            note_line,
+                            "speaker_note",
+                            submission_info,
+                        )
 
         for slide_path in slide_paths:
             slide_no = slide_number_from_path(slide_path)
@@ -821,6 +1036,7 @@ def audit_pptx(
                 profile=profile,
                 anonymous=effective_anonymous,
                 submission_mode=effective_mode,
+                submission_info=submission_info,
             )
             add_image_findings(findings, slide_no, shapes, slide_cx, slide_cy)
             add_alignment_findings(findings, slide_no, shapes)
@@ -964,7 +1180,13 @@ def parse_args() -> argparse.Namespace:
         "--submission-mode",
         choices=list(VALID_SUBMISSION_MODES),
         default=None,
-        help="Submission identity mode: 'identified' (default, blocks placeholders and sample identities in release), 'sample' (allows explicit sample identity markers), or 'anonymous' (suppresses identity checks).",
+        help="Submission identity mode: 'identified' (default, blocks placeholders, blank fields, and sample identities in release), 'sample' (allows explicit sample identity markers), or 'anonymous' (blocks identity leaks in release).",
+    )
+    parser.add_argument(
+        "--submission-json",
+        default=None,
+        metavar="JSON",
+        help="Optional JSON object string from practicum.json['submission'] (student_name, student_id, class_name, instructor).",
     )
     parser.add_argument(
         "--anonymous",
@@ -980,6 +1202,15 @@ def main() -> int:
     args = parse_args()
     if not args.pptx.exists():
         raise SystemExit(f"PPTX not found: {args.pptx}")
+    submission_info: dict | None = None
+    if args.submission_json is not None:
+        try:
+            parsed_sub = json.loads(args.submission_json)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"Invalid --submission-json: {exc}") from exc
+        if not isinstance(parsed_sub, dict):
+            raise SystemExit("Invalid --submission-json: expected a JSON object.")
+        submission_info = parsed_sub
     result = audit_pptx(
         args.pptx,
         expected_minutes=args.expected_minutes,
@@ -987,6 +1218,7 @@ def main() -> int:
         profile=args.profile,
         anonymous=args.anonymous,
         submission_mode=args.submission_mode,
+        submission_info=submission_info,
     )
     report = markdown_report(result)
     json_text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"

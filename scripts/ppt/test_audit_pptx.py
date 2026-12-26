@@ -84,14 +84,33 @@ def make_notes_xml(text: str, slide_num: int) -> str:
 """
 
 
-def build_pptx(target: Path, slides: list[str], notes: list[str]) -> None:
+def build_pptx(
+    target: Path,
+    slides: list[str],
+    notes: list[str],
+    *,
+    core_xml: str | None = None,
+) -> None:
     with zipfile.ZipFile(target, "w") as zf:
         zf.writestr("ppt/presentation.xml", PRESENTATION_XML)
+        if core_xml is not None:
+            zf.writestr("docProps/core.xml", core_xml)
         for idx, xml in enumerate(slides, start=1):
             zf.writestr(f"ppt/slides/slide{idx}.xml", xml)
         for idx, xml in enumerate(notes, start=1):
             zf.writestr(f"ppt/notesSlides/notesSlide{idx}.xml", xml)
         zf.writestr("ppt/media/image1.png", b"PNG")
+
+
+def make_core_xml(creator: str = "", last_modified_by: str = "") -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        f"<dc:creator>{creator}</dc:creator>"
+        f"<cp:lastModifiedBy>{last_modified_by}</cp:lastModifiedBy>"
+        "</cp:coreProperties>"
+    )
 
 
 def run_audit(
@@ -102,6 +121,7 @@ def run_audit(
     profile: str | None = None,
     anonymous: bool = False,
     submission_mode: str | None = None,
+    submission_json: str | dict | None = None,
 ) -> tuple[int, dict]:
     cmd = [sys.executable, str(AUDIT_SCRIPT), str(pptx_path), "--json"]
     if json_out is not None:
@@ -113,6 +133,9 @@ def run_audit(
         cmd.extend(["--profile", profile])
     if submission_mode is not None:
         cmd.extend(["--submission-mode", submission_mode])
+    if submission_json is not None:
+        raw_json = submission_json if isinstance(submission_json, str) else json.dumps(submission_json, ensure_ascii=False)
+        cmd.extend(["--submission-json", raw_json])
     if anonymous:
         cmd.append("--anonymous")
     proc = subprocess.run(
@@ -462,6 +485,175 @@ def test_submission_modes_sample_identified_anonymous(tmp: Path) -> None:
     assert "anonymous_submission" in schema["properties"]
 
 
+def test_anonymous_release_identity_leaks(tmp: Path) -> None:
+    """T94: anonymous + release blocks real identity leaks in slides, notes, and docProps/core.xml."""
+    sub_info = {
+        "student_name": "张三",
+        "student_id": "2025999922",
+        "class_name": "软工2501",
+        "instructor": "李教授",
+    }
+    leaky_slide = make_slide_xml(
+        make_text_shape(500000, 400000, 10000000, 600000, "汇报人：软工2501 / 2025999922", sz_pt=18.0)
+        + make_pic_shape(500000, 1400000, 6800000, 3800000)
+        + make_text_shape(10200000, 6440000, 1400000, 290000, "1 / 1", name="FooterPageNum", sz_pt=12.0)
+    )
+    leaky_note = make_notes_xml("各位老师好，我是张三，指导老师是李教授。", 1)
+    leaky_pptx = tmp / "anon_leak.pptx"
+    build_pptx(
+        leaky_pptx,
+        [leaky_slide],
+        [leaky_note],
+        core_xml=make_core_xml(creator="张三", last_modified_by="2025999922"),
+    )
+
+    rc, data = run_audit(
+        leaky_pptx,
+        None,
+        fail_on="high",
+        profile="release",
+        submission_mode="anonymous",
+        submission_json=sub_info,
+    )
+    assert rc == 1, f"expected anonymous+release to block identity leaks: {data['findings']}"
+    leaks = [f for f in data["findings"] if f["code"] == "anonymous_identity_leak" and f["severity"] == "high"]
+    msgs = " | ".join(f["message"] for f in leaks)
+    assert "submission.student_id" in msgs, msgs
+    assert "submission.class_name" in msgs, msgs
+    assert "submission.student_name" in msgs, msgs
+    assert "submission.instructor" in msgs, msgs
+    assert "docProps/core.xml (dc:creator)" in msgs, msgs
+    assert "docProps/core.xml (cp:lastModifiedBy)" in msgs, msgs
+    assert "in speaker_note:" in msgs, msgs
+    assert "in slide:" in msgs, msgs
+
+    # Python API parity with --submission-json
+    sys.path.insert(0, str(SCRIPT_DIR))
+    import audit_pptx_quality  # type: ignore
+
+    api_res = audit_pptx_quality.audit_pptx(
+        leaky_pptx,
+        profile="release",
+        submission_mode="anonymous",
+        submission_info=sub_info,
+    )
+    assert api_res["finding_counts"]["high"] == data["finding_counts"]["high"]
+
+    # Pattern-only detection even without submission_info
+    pattern_slide = make_slide_xml(
+        make_text_shape(500000, 400000, 10000000, 600000, "学号：2025888811", sz_pt=18.0)
+        + make_text_shape(500000, 1100000, 10000000, 600000, "汇报人：匿名组 · 2025777733", sz_pt=18.0)
+        + make_pic_shape(500000, 1900000, 6800000, 3400000)
+        + make_text_shape(10200000, 6440000, 1400000, 290000, "1 / 1", name="FooterPageNum", sz_pt=12.0)
+    )
+    pattern_pptx = tmp / "anon_pattern_leak.pptx"
+    build_pptx(pattern_pptx, [pattern_slide], [make_notes_xml("匿名测试说明。", 1)])
+    rc_pat, data_pat = run_audit(pattern_pptx, None, fail_on="high", profile="release", submission_mode="anonymous")
+    assert rc_pat == 1, data_pat["findings"]
+    pat_leaks = [f for f in data_pat["findings"] if f["code"] == "anonymous_identity_leak"]
+    assert len(pat_leaks) >= 2, pat_leaks
+
+    # Clean anonymous deck passes cleanly
+    clean_anon_slide = make_slide_xml(
+        make_text_shape(500000, 400000, 10000000, 600000, "汇报人：匿名汇报人", sz_pt=18.0)
+        + make_text_shape(500000, 1100000, 10000000, 600000, "指导教师：匿名评审", sz_pt=18.0)
+        + make_pic_shape(500000, 1900000, 6800000, 3400000)
+        + make_text_shape(10200000, 6440000, 1400000, 290000, "1 / 1", name="FooterPageNum", sz_pt=12.0)
+    )
+    clean_anon_pptx = tmp / "anon_clean.pptx"
+    build_pptx(clean_anon_pptx, [clean_anon_slide], [make_notes_xml("各位老师好，这是匿名评审版本。", 1)], core_xml=make_core_xml())
+    rc_clean, data_clean = run_audit(
+        clean_anon_pptx,
+        None,
+        fail_on="high",
+        profile="release",
+        submission_mode="anonymous",
+        submission_json=sub_info,
+    )
+    assert rc_clean == 0, data_clean["findings"]
+    assert not [f for f in data_clean["findings"] if f["code"] == "anonymous_identity_leak"]
+
+    # Invalid --submission-json fails cleanly
+    bad_proc = subprocess.run(
+        [sys.executable, str(AUDIT_SCRIPT), str(clean_anon_pptx), "--submission-json", "not-json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert bad_proc.returncode != 0
+
+
+def test_identified_release_blank_identity_fields(tmp: Path) -> None:
+    """T95: identified + release blocks blank/punctuation-only cover/closing labels and blank submission_info."""
+    blank_meta_slide = make_slide_xml(
+        """
+        <p:sp>
+          <p:nvSpPr><p:cNvPr id="2" name="CoverMeta"/></p:nvSpPr>
+          <p:spPr>
+            <a:xfrm><a:off x="500000" y="400000"/><a:ext cx="10000000" cy="2000000"/></a:xfrm>
+          </p:spPr>
+          <p:txBody>
+            <a:p><a:r><a:rPr lang="zh-CN" sz="1800"/><a:t>汇报人：</a:t></a:r><a:r><a:rPr lang="zh-CN" sz="1800"/><a:t></a:t></a:r></a:p>
+            <a:p><a:r><a:rPr lang="zh-CN" sz="1800"/><a:t>指导教师： · / </a:t></a:r></a:p>
+            <a:p><a:r><a:rPr lang="zh-CN" sz="1800"/><a:t>姓名：  学号：</a:t></a:r></a:p>
+            <a:p><a:r><a:rPr lang="zh-CN" sz="1800"/><a:t>运行环境：Oracle 19c</a:t></a:r></a:p>
+          </p:txBody>
+        </p:sp>"""
+        + make_pic_shape(500000, 2600000, 6800000, 3400000)
+        + make_text_shape(10200000, 6440000, 1400000, 290000, "1 / 1", name="FooterPageNum", sz_pt=12.0)
+    )
+    blank_pptx = tmp / "blank_identity.pptx"
+    build_pptx(blank_pptx, [blank_meta_slide], [make_notes_xml("实名空白字段测试。", 1)])
+
+    rc_rel, data_rel = run_audit(blank_pptx, None, fail_on="high", profile="release", submission_mode="identified")
+    assert rc_rel == 1, f"identified+release must block blank identity fields: {data_rel['findings']}"
+    blank_hits = [f for f in data_rel["findings"] if f["code"] == "blank_identity_field" and f["severity"] == "high"]
+    joined = " | ".join(f["message"] for f in blank_hits)
+    for label in ("汇报人", "指导教师", "姓名", "学号"):
+        assert label in joined, f"missing blank label {label!r} in {joined}"
+    assert "运行环境" not in joined, joined
+
+    # draft profile does not block blank identity fields on fail-on=high
+    rc_draft, _ = run_audit(blank_pptx, None, fail_on="high", profile="draft", submission_mode="identified")
+    assert rc_draft == 0
+
+    # Valid slide text + blank explicit submission_info fields -> still blocked in identified+release
+    valid_slide = make_slide_xml(
+        make_text_shape(500000, 400000, 10000000, 600000, "汇报人：张三 · 软工2501 / 2025999922", sz_pt=18.0)
+        + make_text_shape(500000, 1100000, 10000000, 600000, "指导教师：李教授", sz_pt=18.0)
+        + make_pic_shape(500000, 1900000, 6800000, 3400000)
+        + make_text_shape(10200000, 6440000, 1400000, 290000, "1 / 1", name="FooterPageNum", sz_pt=12.0)
+    )
+    valid_pptx = tmp / "valid_identity.pptx"
+    build_pptx(valid_pptx, [valid_slide], [make_notes_xml("实名完整汇报。", 1)])
+
+    rc_sub_blank, data_sub_blank = run_audit(
+        valid_pptx,
+        None,
+        fail_on="high",
+        profile="release",
+        submission_mode="identified",
+        submission_json={"student_name": "", "student_id": "   ", "instructor": "李教授"},
+    )
+    assert rc_sub_blank == 1, data_sub_blank["findings"]
+    sub_hits = [f for f in data_sub_blank["findings"] if f["code"] == "blank_identity_field" and f["severity"] == "high"]
+    sub_msgs = " | ".join(f["message"] for f in sub_hits)
+    assert "student_name" in sub_msgs and "student_id" in sub_msgs and "instructor" not in sub_msgs, sub_msgs
+
+    rc_sub_ok, data_sub_ok = run_audit(
+        valid_pptx,
+        None,
+        fail_on="high",
+        profile="release",
+        submission_mode="identified",
+        submission_json={"student_name": "张三", "student_id": "2025999922", "instructor": "李教授"},
+    )
+    assert rc_sub_ok == 0, data_sub_ok["findings"]
+    assert not [f for f in data_sub_ok["findings"] if f["code"] == "blank_identity_field"]
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nwafu-ppt-audit-") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -473,7 +665,9 @@ def main() -> int:
         test_context_aware_dev_trace_vs_domain_topics(tmp)
         test_unfilled_template_field_profiles_and_anonymous(tmp)
         test_submission_modes_sample_identified_anonymous(tmp)
-    print("OK: clean, defective, anti-leak, meta-junk, meta-craft-brag, buzzword, font-size, Q/A, consistency, context-aware, profile/anonymous, and submission-mode audit self-tests passed.")
+        test_anonymous_release_identity_leaks(tmp)
+        test_identified_release_blank_identity_fields(tmp)
+    print("OK: clean, defective, anti-leak, meta-junk, meta-craft-brag, buzzword, font-size, Q/A, consistency, context-aware, profile/anonymous, submission-mode, anonymous-leak, and blank-identity audit self-tests passed.")
     return 0
 
 
