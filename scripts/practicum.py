@@ -46,6 +46,7 @@ ORACLE_VAL_SCRIPT = SKILL_ROOT / "scripts" / "oracle" / "validate_oracle_sql.py"
 QA_SCRIPT = SKILL_ROOT / "scripts" / "qa" / "check_artifacts.py"
 PPT_BUILD_SCRIPT = SKILL_ROOT / "scripts" / "ppt" / "build_pptx.py"
 PPT_AUDIT_SCRIPT = SKILL_ROOT / "scripts" / "ppt" / "audit_pptx_quality.py"
+PPT_PREVIEW_SCRIPT = SKILL_ROOT / "scripts" / "ppt" / "render_pptx_preview.py"
 
 # Starters & sample fixtures inside the skill repo
 TYPST_REPORT_STARTER = SKILL_ROOT / "templates" / "typst" / "starter.typ"
@@ -1191,11 +1192,15 @@ def _build_deliverables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
     if paper_pdf:
         plan["04-论文与汇报"].append((paper_pdf, "课程论文.pdf"))
     pptx_file = _pick_pptx_file(ppt_dir, ws_dir / paths["ppt_out_file"])
+    pptx_pdf_source: str | None = None
     if pptx_file:
+        # Strict 1:1 SSOT: never pair defense.pptx with an unrelated Typst slides PDF.
         plan["04-论文与汇报"].append((pptx_file, "答辩PPT.pptx"))
-    slides_pdf = _pick_slides_pdf(ppt_dir)
-    if slides_pdf:
-        plan["04-论文与汇报"].append((slides_pdf, "答辩PPT.pdf"))
+    else:
+        slides_pdf = _pick_slides_pdf(ppt_dir)
+        if slides_pdf:
+            plan["04-论文与汇报"].append((slides_pdf, "答辩PPT.pdf"))
+            pptx_pdf_source = "typst_slides"
 
     total_files = sum(len(items) for items in plan.values())
     if total_files == 0:
@@ -1225,12 +1230,32 @@ def _build_deliverables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             emitted.append(str(dst.relative_to(ws_dir)))
         counts[sub_name] = len(items)
 
+    # Export identical 答辩PPT.pdf directly from 答辩PPT.pptx via LibreOffice when available.
+    if pptx_file:
+        pptx_dst = deliv_root / "04-论文与汇报" / "答辩PPT.pptx"
+        pptx_pdf_dst = deliv_root / "04-论文与汇报" / "答辩PPT.pdf"
+        if PPT_PREVIEW_SCRIPT.is_file() and pptx_dst.is_file():
+            proc = _run_cmd(
+                [sys.executable, str(PPT_PREVIEW_SCRIPT), str(pptx_dst), "--pdf-out", str(pptx_pdf_dst)]
+            )
+            if proc.returncode == 0 and pptx_pdf_dst.is_file():
+                emitted.append(str(pptx_pdf_dst.relative_to(ws_dir)))
+                counts["04-论文与汇报"] = counts.get("04-论文与汇报", 0) + 1
+                pptx_pdf_source = "libreoffice_from_pptx"
+            else:
+                if pptx_pdf_dst.exists():
+                    pptx_pdf_dst.unlink()
+                pptx_pdf_source = "libreoffice_unavailable"
+
     summary_parts = [f"{k}={v}" for k, v in counts.items()]
+    details: dict[str, Any] = {"counts": counts, "emitted": emitted}
+    if pptx_pdf_source:
+        details["pptx_pdf_source"] = pptx_pdf_source
     return _stage_result(
         "deliverables",
         "PASS",
         f"Refreshed {paths['deliverables_dir']}/ ({', '.join(summary_parts)}) -> {len(emitted)} clean file(s)",
-        details={"counts": counts, "emitted": emitted},
+        details=details,
     )
 
 

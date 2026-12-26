@@ -26,6 +26,17 @@ SKILL_ROOT = Path(__file__).resolve().parent.parent
 PRACTICUM = SKILL_ROOT / "scripts" / "practicum.py"
 
 
+def _has_libreoffice() -> bool:
+    sys.path.insert(0, str(SKILL_ROOT / "scripts" / "ppt"))
+    try:
+        from render_pptx_preview import find_soffice  # type: ignore
+
+        return find_soffice() is not None
+    finally:
+        if sys.path and sys.path[0] == str(SKILL_ROOT / "scripts" / "ppt"):
+            sys.path.pop(0)
+
+
 def _run(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(PRACTICUM), *args],
@@ -147,7 +158,11 @@ class TestPracticumWorkspace(unittest.TestCase):
             self.assertTrue((deliv / "04-论文与汇报" / "答辩PPT.pptx").is_file())
             if shutil.which("typst"):
                 self.assertTrue((deliv / "04-论文与汇报" / "课程论文.pdf").is_file())
+            if _has_libreoffice():
                 self.assertTrue((deliv / "04-论文与汇报" / "答辩PPT.pdf").is_file())
+                self.assertTrue((deliv / "04-论文与汇报" / "答辩PPT.pdf").read_bytes().startswith(b"%PDF-"))
+            else:
+                self.assertFalse((deliv / "04-论文与汇报" / "答辩PPT.pdf").exists())
             for f in deliv.rglob("*"):
                 if f.is_file():
                     self.assertNotIn(f.suffix.lower(), {".json", ".typ", ".svg", ".tmp"}, f"Clutter in 交付成品/: {f}")
@@ -318,15 +333,35 @@ class TestPracticumWorkspace(unittest.TestCase):
             self.assertTrue((ws / "diagrams" / "dfd" / "dfd_all_tabs.edx").is_file())
             self.assertTrue((ws / "diagrams" / "dfd" / "dfd_l0.svg").is_file())
 
-            # Rebuilding deliverables removes stale files & picks custom PDFs over blank starters
+            # Rebuilding deliverables removes stale files, picks custom paper PDF over blank starter,
+            # and NEVER pairs 答辩PPT.pptx with a separate Typst slides PDF (SSOT).
             deliv_res = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
             self.assertEqual(deliv_res.returncode, 0, deliv_res.stderr or deliv_res.stdout)
+            deliv_stage = json.loads(deliv_res.stdout)["stages"][0]
             self.assertFalse((deliv / "01-需求分析" / "stale.tmp").exists())
             self.assertFalse((deliv / "04-论文与汇报" / "report.pdf").exists())
             self.assertFalse((deliv / "04-论文与汇报" / "slides.pdf").exists())
             self.assertTrue((deliv / "02-概念设计" / "分E-R图_member.edx").is_file())
             self.assertEqual((deliv / "04-论文与汇报" / "课程论文.pdf").read_bytes(), b"real-course-report-content")
-            self.assertEqual((deliv / "04-论文与汇报" / "答辩PPT.pdf").read_bytes(), b"real-defense-slides-content")
+            self.assertTrue((deliv / "04-论文与汇报" / "答辩PPT.pptx").is_file())
+            slides_pdf_out = deliv / "04-论文与汇报" / "答辩PPT.pdf"
+            if _has_libreoffice():
+                self.assertEqual(deliv_stage["details"].get("pptx_pdf_source"), "libreoffice_from_pptx")
+                self.assertTrue(slides_pdf_out.is_file())
+                self.assertTrue(slides_pdf_out.read_bytes().startswith(b"%PDF-"))
+                self.assertNotEqual(slides_pdf_out.read_bytes(), b"real-defense-slides-content")
+            else:
+                self.assertEqual(deliv_stage["details"].get("pptx_pdf_source"), "libreoffice_unavailable")
+                self.assertFalse(slides_pdf_out.exists())
+
+            # Only when NO .pptx deck exists should a custom Typst slides PDF be copied as 答辩PPT.pdf
+            (ws / "ppt" / "defense.pptx").unlink()
+            deliv_typ_res = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
+            self.assertEqual(deliv_typ_res.returncode, 0, deliv_typ_res.stderr or deliv_typ_res.stdout)
+            deliv_typ_stage = json.loads(deliv_typ_res.stdout)["stages"][0]
+            self.assertEqual(deliv_typ_stage["details"].get("pptx_pdf_source"), "typst_slides")
+            self.assertFalse((deliv / "04-论文与汇报" / "答辩PPT.pptx").exists())
+            self.assertEqual(slides_pdf_out.read_bytes(), b"real-defense-slides-content")
 
             # Removing sql/dist/gbk removes stale 交付成品/03-Oracle实施/GBK on refresh
             shutil.rmtree(ws / "sql" / "dist" / "gbk")
