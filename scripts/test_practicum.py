@@ -371,7 +371,9 @@ class TestPracticumWorkspace(unittest.TestCase):
 
             diag_res = _run("build", "--dir", str(ws), "--only", "diagrams", "--json")
             self.assertEqual(diag_res.returncode, 0, diag_res.stderr or diag_res.stdout)
-            self.assertFalse(stale_dfd.exists())
+            # P0-01: unregistered manual file in diagrams/dfd/ must be preserved on disk, not blindly deleted
+            self.assertTrue(stale_dfd.exists())
+            self.assertEqual(stale_dfd.read_text(encoding="utf-8"), "stale")
             self.assertTrue((ws / "diagrams" / "dfd" / "dfd_all_tabs.edx").is_file())
             self.assertTrue((ws / "diagrams" / "dfd" / "dfd_l0.svg").is_file())
 

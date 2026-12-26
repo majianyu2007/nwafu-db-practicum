@@ -31,11 +31,14 @@ from core import (
     build_artifact_entry,
     check_artifact_integrity,
     coerce_status,
+    compute_course_config_sha256,
+    discover_diagram_specs,
     ensure_utf8_stdio,
     ensure_within_workspace,
     find_unmanaged_entries,
     has_managed_marker,
     is_blocking,
+    is_inside_deliverables,
     is_passing,
     load_course_config,
     load_manifest_strict,
@@ -43,12 +46,19 @@ from core import (
     new_build_id,
     parse_course_yaml,
     read_text_utf8,
+    resolve_stage_delivery_decision,
     run_utf8_subprocess,
+    safe_remove_generated_for_stage,
     safe_rmtree,
     save_manifest_atomic,
     sha256_file,
     write_managed_marker,
     write_text_utf8,
+    can_safely_remove_generated,
+    DECISION_BLOCK_COMMIT,
+    DECISION_DELIVER_FRESH,
+    DECISION_DELIVER_IMPORTED,
+    DECISION_SKIP_NO_DELIVERY,
 )
 
 
@@ -489,6 +499,153 @@ class TestManifestAndIntegrity(unittest.TestCase):
             self.assertEqual(rep.status, Status.INCOMPLETE)
             missing_codes = [i.code for i in rep.issues]
             self.assertIn("DELIVERABLES-SUBDIR-MISSING", missing_codes)
+
+
+class TestLifecycle(unittest.TestCase):
+    def _make_manifest(self, ws: Path, entries: list[dict]) -> Path:
+        manifest = {
+            "schema_version": 1,
+            "build_id": new_build_id(),
+            "deliverables_dir": "交付成品",
+            "encoding_mode": "utf8",
+            "src_hashes": {},
+            "dist_files": entries,
+            "artifacts": entries,
+        }
+        mp = ws / "build_manifest.json"
+        save_manifest_atomic(mp, manifest, validate=True)
+        return mp
+
+    def test_can_safely_remove_generated_all_five_conditions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            src = ws / "ppt" / "deck.json"
+            out = ws / "ppt" / "defense.pptx"
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text('{"slides": []}\n', encoding="utf-8")
+            out.write_bytes(b"generated-pptx")
+            orig_sha = sha256_file(out)
+
+            # (1) Missing/corrupt manifest -> False
+            mp = ws / "build_manifest.json"
+            self.assertFalse(can_safely_remove_generated(ws, "ppt/defense.pptx", None))
+            self.assertFalse(can_safely_remove_generated(ws, "ppt/defense.pptx", mp))
+            mp.write_text("{corrupt", encoding="utf-8")
+            self.assertFalse(can_safely_remove_generated(ws, "ppt/defense.pptx", mp))
+
+            # (2) Unregistered file -> False
+            self._make_manifest(ws, [])
+            self.assertFalse(can_safely_remove_generated(ws, "ppt/defense.pptx", mp))
+
+            # (3) origin != "generated" -> False
+            self._make_manifest(
+                ws,
+                [{
+                    "path": "ppt/defense.pptx",
+                    "encoding": "utf-8",
+                    "sha256": orig_sha,
+                    "origin": "imported",
+                    "producer": "build_pptx.py",
+                    "inputs": ["ppt/deck.json"],
+                }],
+            )
+            src.unlink()
+            self.assertFalse(can_safely_remove_generated(ws, "ppt/defense.pptx", mp))
+
+            # (4) Hash mismatch (user edited) -> False
+            src.write_text('{"slides": []}\n', encoding="utf-8")
+            self._make_manifest(
+                ws,
+                [{
+                    "path": "ppt/defense.pptx",
+                    "encoding": "utf-8",
+                    "sha256": orig_sha,
+                    "origin": "generated",
+                    "producer": "build_pptx.py",
+                    "inputs": ["ppt/deck.json"],
+                }],
+            )
+            out.write_bytes(b"user-edited-pptx")
+            src.unlink()
+            self.assertFalse(can_safely_remove_generated(ws, "ppt/defense.pptx", mp))
+
+            # (5) Input still exists -> False
+            out.write_bytes(b"generated-pptx")
+            src.write_text('{"slides": []}\n', encoding="utf-8")
+            self.assertFalse(can_safely_remove_generated(ws, "ppt/defense.pptx", mp))
+
+            # All 5 conditions satisfied -> True
+            src.unlink()
+            self.assertTrue(can_safely_remove_generated(ws, "ppt/defense.pptx", mp))
+
+            # P0-02 boundary: never touch 交付成品/
+            deliv_file = ws / "交付成品" / "04-论文与汇报" / "答辩PPT.pptx"
+            deliv_file.parent.mkdir(parents=True, exist_ok=True)
+            deliv_file.write_bytes(b"delivered-pptx")
+            self._make_manifest(
+                ws,
+                [{
+                    "path": "交付成品/04-论文与汇报/答辩PPT.pptx",
+                    "encoding": "utf-8",
+                    "sha256": sha256_file(deliv_file),
+                    "origin": "generated",
+                    "producer": "deliverables",
+                    "inputs": ["ppt/deck.json"],
+                }],
+            )
+            self.assertTrue(is_inside_deliverables("交付成品/04-论文与汇报/答辩PPT.pptx", "交付成品"))
+            dec = safe_remove_generated_for_stage(
+                ws,
+                "交付成品/04-论文与汇报/答辩PPT.pptx",
+                mp,
+                deliverables_dir="交付成品",
+                allowed_roots=["ppt"],
+            )
+            self.assertFalse(dec.allowed)
+            self.assertEqual(dec.code, "DELIVERABLES_BOUNDARY")
+            self.assertTrue(deliv_file.is_file())
+
+    def test_delivery_decision_table(self) -> None:
+        self.assertEqual(
+            resolve_stage_delivery_decision("sql", {"status": "PASS"}),
+            DECISION_DELIVER_FRESH,
+        )
+        self.assertEqual(
+            resolve_stage_delivery_decision("sql", {"status": "SKIPPED"}, origin="generated"),
+            DECISION_SKIP_NO_DELIVERY,
+        )
+        self.assertEqual(
+            resolve_stage_delivery_decision("sql", {"status": "SKIPPED"}, origin="imported"),
+            DECISION_DELIVER_IMPORTED,
+        )
+        for bad in ("FAIL", "STALE", "CORRUPT", "MISSING", "MODIFIED"):
+            self.assertEqual(
+                resolve_stage_delivery_decision("sql", {"status": bad}),
+                DECISION_BLOCK_COMMIT,
+            )
+
+    def test_discover_diagram_specs_covers_external_bundles(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "specs" / "tfd").mkdir(parents=True)
+            (ws / "specs" / "dfd").mkdir(parents=True)
+            (ws / "specs" / "er").mkdir(parents=True)
+            for name in ("tfd_bundle.json", "dfd_bundle.json", "er_bundle.json"):
+                (ws / "specs" / name).write_text(json.dumps({"pages": [{}]}), encoding="utf-8")
+
+            specs = discover_diagram_specs(ws)
+            self.assertTrue(specs.tfd.uses_external_bundle)
+            self.assertTrue(specs.dfd.uses_external_bundle)
+            self.assertTrue(specs.er.uses_external_bundle)
+            self.assertEqual(
+                specs.all_rel_paths(ws),
+                ["specs/dfd_bundle.json", "specs/er_bundle.json", "specs/tfd_bundle.json"],
+            )
+
+    def test_compute_course_config_sha256(self) -> None:
+        digest = compute_course_config_sha256()
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(digest, sha256_file(load_course_config().source_path))
 
 
 if __name__ == "__main__":

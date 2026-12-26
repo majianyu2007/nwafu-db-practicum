@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import zipfile
 import zlib
 from collections.abc import Mapping
@@ -176,13 +177,78 @@ def _resolve_manifest_input(
     )
 
 
+def _check_sql_dist_unregistered(
+    root: Path,
+    sql_dist_dir: str | Path,
+) -> tuple[list[IntegrityIssue], list[Status]]:
+    """Verify no unregistered ``.sql`` files exist alongside ``sql_manifest.json`` (T37)."""
+    issues: list[IntegrityIssue] = []
+    statuses: list[Status] = []
+    try:
+        sql_dist_path = ensure_within_workspace(sql_dist_dir, root, allow_root=False)
+    except WorkspaceSecurityError:
+        return issues, statuses
+    sql_manifest_path = sql_dist_path / "sql_manifest.json"
+    if not sql_manifest_path.is_file():
+        return issues, statuses
+
+    try:
+        raw_text = sql_manifest_path.read_text(encoding="utf-8-sig")
+        sm_data = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        rel_sm = sql_manifest_path.resolve().relative_to(root).as_posix()
+        issue = IntegrityIssue(Status.CORRUPT, "SQL-MANIFEST-CORRUPT", rel_sm, f"Corrupt sql_manifest.json: {exc}")
+        return [issue], [issue.status]
+
+    if not isinstance(sm_data, dict):
+        rel_sm = sql_manifest_path.resolve().relative_to(root).as_posix()
+        issue = IntegrityIssue(Status.CORRUPT, "SQL-MANIFEST-CORRUPT", rel_sm, "sql_manifest.json root must be an object")
+        return [issue], [issue.status]
+
+    registered_sql: set[str] = set()
+    dist_files = sm_data.get("dist_files")
+    if isinstance(dist_files, dict):
+        for key in dist_files:
+            registered_sql.add(Path(str(key)).as_posix().lstrip("./"))
+    elif isinstance(dist_files, list):
+        for item in dist_files:
+            if isinstance(item, dict) and item.get("path"):
+                registered_sql.add(Path(str(item["path"])).as_posix().lstrip("./"))
+
+    sql_dist_rel = sql_dist_path.resolve().relative_to(root).as_posix().rstrip("/")
+    actual_sql: set[str] = set()
+    for fp in sorted(sql_dist_path.rglob("*.sql")):
+        if not fp.is_file() and not fp.is_symlink():
+            continue
+        if fp.name in _IGNORED_FILES:
+            continue
+        actual_sql.add(fp.relative_to(sql_dist_path).as_posix())
+
+    for extra in sorted(actual_sql - registered_sql):
+        rel_extra = f"{sql_dist_rel}/{extra}"
+        issue = IntegrityIssue(
+            Status.MODIFIED,
+            "SQL-DIST-UNREGISTERED",
+            rel_extra,
+            f"Unregistered SQL file in {sql_dist_rel}/ is not listed in sql_manifest.json",
+        )
+        issues.append(issue)
+        statuses.append(issue.status)
+
+    if not issues and actual_sql:
+        statuses.append(Status.PASS)
+    return issues, statuses
+
+
 def check_artifact_integrity(
     ws_root: str | Path,
     manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None,
     deliverables_dir: str | Path | None = None,
     profile: str = "draft",
+    *,
+    sql_dist_dir: str | Path | None = "sql/dist",
 ) -> IntegrityReport:
-    """Independently verify manifest validity, deliverable files, ZIP health, SHA-256, and provenance."""
+    """Independently verify manifest validity, deliverable files, M==D equality, ZIP health, SHA-256, and provenance."""
     prof = profile.strip().lower() if isinstance(profile, str) else "draft"
     root = Path(ws_root).expanduser().resolve()
 
@@ -305,6 +371,54 @@ def check_artifact_integrity(
                 continue
 
         statuses.append(Status.PASS)
+
+    # Exact set equality M == D on managed deliverables directory (T38)
+    if deliverables_dir is not None:
+        try:
+            deliv_exact_path = ensure_within_workspace(deliverables_dir, root, allow_root=False)
+        except WorkspaceSecurityError as exc:
+            issue = IntegrityIssue(Status.INCOMPLETE, "DELIVERABLES-PATH-INVALID", str(deliverables_dir), str(exc))
+            issues.append(issue)
+            statuses.append(issue.status)
+        else:
+            if deliv_exact_path.is_dir():
+                deliv_rel_prefix = deliv_exact_path.resolve().relative_to(root).as_posix().rstrip("/") + "/"
+                manifest_deliv_set = {
+                    str(e["path"])
+                    for e in entries
+                    if str(e["path"]).startswith(deliv_rel_prefix)
+                }
+                disk_deliv_set: set[str] = set()
+                for fp in sorted(deliv_exact_path.rglob("*")):
+                    if (fp.is_file() or fp.is_symlink()) and fp.name not in _IGNORED_FILES:
+                        disk_deliv_set.add(fp.relative_to(root).as_posix())
+
+                already_missing = {i.path for i in issues if i.code == "ARTIFACT-MISSING"}
+                for miss in sorted(manifest_deliv_set - disk_deliv_set):
+                    if miss not in already_missing:
+                        issue = IntegrityIssue(
+                            Status.MISSING,
+                            "ARTIFACT-MISSING",
+                            miss,
+                            "Recorded deliverable is missing from deliverables directory",
+                        )
+                        issues.append(issue)
+                        statuses.append(issue.status)
+                for extra in sorted(disk_deliv_set - manifest_deliv_set):
+                    issue = IntegrityIssue(
+                        Status.MODIFIED,
+                        "DELIVERABLE-UNREGISTERED",
+                        extra,
+                        "Unregistered file found in managed deliverables directory (not in build_manifest.json)",
+                    )
+                    issues.append(issue)
+                    statuses.append(issue.status)
+
+    # Check sql/dist/ against sql_manifest.json for unregistered .sql files (T37)
+    if sql_dist_dir is not None:
+        sql_issues, sql_statuses = _check_sql_dist_unregistered(root, sql_dist_dir)
+        issues.extend(sql_issues)
+        statuses.extend(sql_statuses)
 
     # Release profile: verify all required deliverable subdirectories exist and contain files.
     if prof == "release":

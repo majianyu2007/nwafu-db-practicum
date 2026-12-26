@@ -36,12 +36,18 @@ from .builders import (
 )
 from .course_config import CourseConfig, load_course_config
 from .integrity import check_artifact_integrity
+from .lifecycle import compute_course_config_sha256, discover_diagram_specs
 from .manifest import load_manifest_strict, sha256_file
 from .status import Status, aggregate_status, coerce_status
 
 
-def check_freshness(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
-    """Compare workspace source SHA-256 hashes against ``build_manifest.json`` and assets."""
+def check_freshness(
+    ws_dir: Path,
+    paths: dict[str, str],
+    *,
+    config: CourseConfig | None = None,
+) -> dict[str, Any]:
+    """Compare workspace source SHA-256 hashes and ``course.yaml`` hash against ``build_manifest.json``."""
     ws_root = ws_dir.resolve()
     bm_path = ws_root / BUILD_MANIFEST_NAME
     sql_dist = ws_root / paths["sql_dist_dir"]
@@ -118,6 +124,17 @@ def check_freshness(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
     added = sorted(k for k in cur_src_hashes if k not in rec_hashes)
     removed = sorted(k for k in rec_hashes if k not in cur_src_hashes)
 
+    # T43: detect course.yaml changes via recorded course_config_sha256
+    course_config_changed = False
+    rec_cfg_sha = bm_data.get("course_config_sha256")
+    if isinstance(rec_cfg_sha, str) and rec_cfg_sha.strip():
+        cur_cfg_sha = compute_course_config_sha256(config)
+        if rec_cfg_sha.strip().lower() != cur_cfg_sha.lower():
+            course_config_changed = True
+            stale_reasons.append(
+                f"course.yaml changed since build (recorded {rec_cfg_sha[:12]}..., current {cur_cfg_sha[:12]}...)"
+            )
+
     if changed:
         stale_reasons.append(f"Modified since build: {', '.join(changed[:8])}")
     if added:
@@ -168,7 +185,8 @@ def check_freshness(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             (
                 f"Build artifacts are STALE ({len(changed)} modified, {len(added)} added, "
                 f"{len(removed)} removed, {len(stale_assets)} stale asset SVG(s), "
-                f"{len(stale_ppt_assets)} stale PPT PNG(s))"
+                f"{len(stale_ppt_assets)} stale PPT PNG(s)"
+                f"{', course.yaml changed' if course_config_changed else ''})"
             ),
             details={
                 "modified": changed,
@@ -176,6 +194,7 @@ def check_freshness(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
                 "removed": removed,
                 "stale_assets": stale_assets,
                 "stale_ppt_assets": stale_ppt_assets,
+                "course_config_changed": course_config_changed,
             },
             output="\n".join(stale_reasons),
         )
@@ -241,6 +260,7 @@ def check_artifact_integrity_stage(
         bm_res,
         deliverables_dir=paths["deliverables_dir"],
         profile=profile,
+        sql_dist_dir=paths["sql_dist_dir"],
     )
     out_lines = [f"[{iss.status.value}] {iss.code} {iss.path}: {iss.message}" for iss in report.issues]
     return stage_result(
@@ -263,14 +283,19 @@ def check_qa(
         return stage_result("qa", Status.SKIPPED, f"Tool missing: {QA_SCRIPT.name}")
 
     ws_root = ws_dir.resolve()
+    diag_specs = discover_diagram_specs(ws_root, paths)
     dfd_dir = ws_root / paths["dfd_dir"]
-    dfd_bundle_ext = ws_root / "specs" / "dfd_bundle.json"
-    dfd_dir_files = list_json_files(dfd_dir)
-    has_dfd_dir = bool(dfd_dir_files)
-    has_dfd_ext_bundle = dfd_bundle_ext.is_file() and not has_dfd_dir
-
     tfd_dir = ws_root / paths["tfd_dir"]
-    has_tfd = bool(list_json_files(tfd_dir))
+    er_dir = ws_root / paths["er_dir"]
+
+    has_dfd_dir = bool(diag_specs.dfd.dir_singles or diag_specs.dfd.dir_bundles or diag_specs.dfd.invalid_dir_files)
+    has_dfd_ext_bundle = diag_specs.dfd.uses_external_bundle
+    dfd_bundle_ext = diag_specs.dfd.external_bundle
+
+    has_tfd_dir = bool(diag_specs.tfd.dir_singles or diag_specs.tfd.dir_bundles or diag_specs.tfd.invalid_dir_files)
+    has_tfd_ext_bundle = diag_specs.tfd.uses_external_bundle
+    tfd_bundle_ext = diag_specs.tfd.external_bundle
+    has_tfd = diag_specs.tfd.has_specs
 
     dd_path = ws_root / paths["dd_file"]
     dd_state, dd_res = inspect_dd_file(dd_path)
@@ -280,7 +305,9 @@ def check_qa(
     deck_state, deck_res = inspect_deck_file(deck_path)
     facts_path = ws_root / paths["facts_file"]
     facts_state, facts_res = inspect_facts_file(facts_path)
-    er_file = pick_er_file(ws_root / paths["er_dir"])
+    er_file = pick_er_file(er_dir)
+    if er_file is None and diag_specs.er.uses_external_bundle:
+        er_file = diag_specs.er.external_bundle
     practicum_path = ws_root / MANIFEST_NAME
 
     pre_errors: list[str] = []
@@ -292,15 +319,16 @@ def check_qa(
         pre_errors.append(deck_res.format_error())
     if facts_state in ("EMPTY", "INVALID"):
         pre_errors.append(facts_res.format_error())
-    for d in (dfd_dir, tfd_dir, ws_root / paths["er_dir"]):
+    for d in (dfd_dir, tfd_dir, er_dir):
         for jf in list_json_files(d):
             jres = load_json_strict_file(jf)
             if jres.status in ("EMPTY", "INVALID"):
                 pre_errors.append(jres.format_error())
-    if has_dfd_ext_bundle:
-        bres = load_json_strict_file(dfd_bundle_ext)
-        if bres.status in ("EMPTY", "INVALID"):
-            pre_errors.append(bres.format_error())
+    for ms in diag_specs.all_mode_specs():
+        if ms.uses_external_bundle and ms.external_bundle is not None:
+            bres = load_json_strict_file(ms.external_bundle)
+            if bres.status in ("EMPTY", "INVALID"):
+                pre_errors.append(bres.format_error())
 
     if pre_errors:
         return stage_result(
@@ -337,11 +365,14 @@ def check_qa(
     if has_dfd_dir:
         cmd.extend(["--dfd-dir", str(dfd_dir)])
         checked.append("DFD")
-    elif has_dfd_ext_bundle:
+    elif has_dfd_ext_bundle and dfd_bundle_ext is not None:
         cmd.extend(["--dfd", str(dfd_bundle_ext)])
         checked.append("DFD")
-    if has_tfd:
+    if has_tfd_dir:
         cmd.extend(["--tfd-dir", str(tfd_dir)])
+        checked.append("TFD")
+    elif has_tfd_ext_bundle and tfd_bundle_ext is not None:
+        cmd.extend(["--tfd", str(tfd_bundle_ext)])
         checked.append("TFD")
     if has_dd:
         cmd.extend(["--dd", str(dd_path)])
@@ -506,6 +537,18 @@ def check_oracle(ws_dir: Path, paths: dict[str, str], *, strict: bool, profile: 
             else:
                 any_fail = True
                 detail_lines.append(mres.format_error() or f"Invalid {SQL_MANIFEST_NAME}")
+    elif dist_sql:
+        # P1-03 / T36: sql/src/ is empty while historical generated sql/dist/ remains on disk.
+        sql_manifest_path = dist_dir / SQL_MANIFEST_NAME
+        if sql_manifest_path.is_file():
+            mres = load_json_strict_file(sql_manifest_path)
+            if mres.status == "READY" and isinstance(mres.data, dict):
+                rec_src = mres.data.get("src_hashes") or {}
+                if isinstance(rec_src, dict) and rec_src:
+                    is_stale = True
+                    detail_lines.append(
+                        "sql/src/ is empty but sql/dist/ contains orphaned SQL generated from deleted source files."
+                    )
 
     if any_fail:
         status = Status.FAIL
@@ -613,9 +656,10 @@ def check_release_completeness(
     req_dfd = cfg.dfd_levels
     missing: list[str] = []
 
+    diag_specs = discover_diagram_specs(ws_root, paths)
     if manifest_res.status != "READY":
         missing.append(MANIFEST_NAME)
-    if not list_json_files(ws_root / paths["tfd_dir"]):
+    if not diag_specs.tfd.has_specs:
         missing.append(f"{paths['tfd_dir']}/*.json (TFD)")
     dfd_levels = set((qa_stage.get("details") or {}).get("dfd_levels") or [])
     if not dfd_levels_complete(dfd_levels, required_levels=req_dfd):
@@ -623,7 +667,7 @@ def check_release_completeness(
     dd_state, _ = inspect_dd_file(ws_root / paths["dd_file"])
     if dd_state != "READY":
         missing.append(paths["dd_file"])
-    if not list_json_files(ws_root / paths["er_dir"]):
+    if not diag_specs.er.has_specs:
         missing.append(f"{paths['er_dir']}/*.json (E-R)")
     rel_state, _ = inspect_relations_file(ws_root / paths["relations_file"])
     if rel_state != "READY":

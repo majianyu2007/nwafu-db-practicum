@@ -324,7 +324,11 @@ def cmd_build(args: argparse.Namespace) -> int:
             elif name == "typst":
                 st = build_typst(ws_dir, paths, report_cfg=manifest["report"], ppt_cfg=manifest["ppt"])
             elif name == "deliverables":
-                failed_prev = [s["stage"] for s in stages if s["status"] == Status.FAIL.value]
+                failed_prev = [
+                    s["stage"]
+                    for s in stages
+                    if s["status"] not in (Status.PASS.value, Status.SKIPPED.value)
+                ]
                 if args.only == "all" and failed_prev:
                     st = stage_result(
                         "deliverables",
@@ -334,7 +338,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                     )
                 else:
                     if args.only == "deliverables":
-                        valid, preflight_err = validate_deliverables_preflight(ws_dir, paths)
+                        valid, preflight_err = validate_deliverables_preflight(ws_dir, paths, config=cfg)
                         if not valid and preflight_err is not None:
                             stages.append(preflight_err)
                             return _finish_build(
@@ -356,6 +360,9 @@ def cmd_build(args: argparse.Namespace) -> int:
                         prior_stages=stage_map if args.only == "all" else None,
                         encoding_mode=eff_sql_enc,
                         dfd_required_levels=cfg.dfd_levels,
+                        oracle_cfg=manifest["oracle"],
+                        report_cfg=manifest["report"],
+                        ppt_cfg=manifest["ppt"],
                     )
                     st = commit.stage
                     if st["status"] != Status.FAIL.value:
@@ -370,6 +377,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                                     build_id=build_id,
                                     encoding_mode=encoding_mode,
                                     stages=all_for_manifest,
+                                    config=cfg,
                                 ),
                                 ws_dir / BUILD_MANIFEST_NAME,
                             )
@@ -453,7 +461,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     qa_stage = check_qa(ws_dir, paths, strict=strict, profile=profile)
     oracle_stage = check_oracle(ws_dir, paths, strict=strict, profile=profile)
     ppt_stage = check_ppt(ws_dir, paths, manifest["ppt"], strict=strict, profile=profile, config=cfg)
-    freshness_stage = check_freshness(ws_dir, paths)
+    freshness_stage = check_freshness(ws_dir, paths, config=cfg)
     integrity_stage = check_artifact_integrity_stage(ws_dir, paths, profile=profile, strict=strict)
 
     stages = [qa_stage, oracle_stage, ppt_stage, freshness_stage, integrity_stage]

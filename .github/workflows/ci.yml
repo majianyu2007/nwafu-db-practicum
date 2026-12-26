@@ -73,6 +73,9 @@ jobs:
       - name: Regression tests - T21-T32
         run: python -B tests/test_regression_t21_t32.py
 
+      - name: Regression tests - T33-T44
+        run: python -B tests/test_regression_t33_t44.py
+
       - name: Non-UTF-8 regression check (T31 & Chinese KB search)
         env:
           PYTHONUTF8: "0"
@@ -130,3 +133,6 @@ jobs:
 
       - name: Full T21-T32 regression suite (with Typst)
         run: python -B tests/test_regression_t21_t32.py
+
+      - name: Full T33-T44 regression suite (with Typst)
+        run: python -B tests/test_regression_t33_t44.py

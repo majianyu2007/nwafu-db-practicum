@@ -18,6 +18,20 @@ from typing import Any
 from .course_config import CourseConfig, load_course_config
 from .integrity import check_artifact_integrity
 from .io_utils import read_text_utf8, run_utf8_subprocess, write_text_utf8
+from .lifecycle import (
+    DECISION_BLOCK_COMMIT,
+    DECISION_DELIVER_FRESH,
+    DECISION_DELIVER_IMPORTED,
+    DECISION_SKIP_NO_DELIVERY,
+    assess_generated_removal,
+    collect_manifest_entries,
+    compute_course_config_sha256,
+    discover_diagram_specs,
+    is_bundle_spec as _is_bundle_spec_core,
+    is_inside_deliverables,
+    resolve_stage_delivery_decision,
+    safe_remove_generated_for_stage,
+)
 from .manifest import (
     ManifestLoadResult,
     build_artifact_entry,
@@ -326,10 +340,14 @@ def load_practicum_manifest_strict(
     data["paths"] = paths
 
     oracle = data.get("oracle") if isinstance(data.get("oracle"), dict) else {}
+    oracle_origin = str(oracle.get("origin") or "generated").strip().lower()
+    if oracle_origin not in ("generated", "imported"):
+        raise ValueError(f"Invalid {MANIFEST_NAME}: 'oracle.origin' must be 'generated' or 'imported'")
     data["oracle"] = {
         "service": str(oracle.get("service") or def_service),
         "dmp_file": str(oracle.get("dmp_file") or "practicum_backup.dmp"),
         "encoding": str(oracle.get("encoding") or ""),
+        "origin": oracle_origin,
     }
 
     ppt = data.get("ppt") if isinstance(data.get("ppt"), dict) else {}
@@ -446,13 +464,7 @@ def natural_key(text: str) -> list[int | str]:
 
 
 def is_bundle_spec(path: Path, data: Any | None = None) -> bool:
-    stem = path.stem.lower()
-    if stem.endswith("_bundle") or stem == "bundle":
-        return True
-    if data is None:
-        res = load_json_strict_file(path)
-        data = res.data if res.status == "READY" else None
-    return isinstance(data, dict) and isinstance(data.get("pages"), list)
+    return _is_bundle_spec_core(path, data)
 
 
 def dfd_page_level(data: dict[str, Any]) -> int:
@@ -480,28 +492,18 @@ def dfd_page_level(data: dict[str, Any]) -> int:
 
 
 def detect_dfd_levels_from_specs(ws_dir: Path, paths: dict[str, str]) -> list[int]:
-    dfd_dir = ws_dir / paths["dfd_dir"]
+    dfd_specs = discover_diagram_specs(ws_dir, paths).dfd
     pages: list[dict[str, Any]] = []
-    if dfd_dir.is_dir():
-        singles: list[dict[str, Any]] = []
-        bundles: list[dict[str, Any]] = []
-        for f in list_json_files(dfd_dir):
-            res = load_json_strict_file(f)
-            if res.status != "READY" or not isinstance(res.data, dict):
-                continue
-            if is_bundle_spec(f, res.data):
-                for pg in res.data.get("pages") or []:
-                    if isinstance(pg, dict):
-                        bundles.append(pg)
-            else:
-                singles.append(res.data)
-        pages = singles if singles else bundles
-    if not pages:
-        ext_bundle = ws_dir / "specs" / "dfd_bundle.json"
-        if ext_bundle.is_file():
-            res = load_json_strict_file(ext_bundle)
-            if res.status == "READY" and isinstance(res.data, dict):
-                pages = [pg for pg in (res.data.get("pages") or []) if isinstance(pg, dict)]
+    for f in dfd_specs.active_files:
+        res = load_json_strict_file(f)
+        if res.status != "READY" or not isinstance(res.data, dict):
+            continue
+        if is_bundle_spec(f, res.data):
+            for pg in res.data.get("pages") or []:
+                if isinstance(pg, dict):
+                    pages.append(pg)
+        else:
+            pages.append(res.data)
     if not pages:
         return []
     return sorted({dfd_page_level(pg) for pg in pages})
@@ -625,18 +627,11 @@ def collect_src_hashes(ws_dir: Path, paths: dict[str, str]) -> dict[str, str]:
     pm = ws_root / MANIFEST_NAME
     if pm.is_file():
         files.add(pm)
-    for key in ("tfd_dir", "dfd_dir", "er_dir"):
-        d = ws_root / paths[key]
-        if d.is_dir():
-            files.update(list_json_files(d))
+    files.update(discover_diagram_specs(ws_root, paths).all_files())
     for key in ("dd_file", "relations_file", "facts_file", "ppt_deck_file"):
         f = ws_root / paths[key]
         if f.is_file():
             files.add(f)
-    for bundle_name in ("dfd_bundle.json", "tfd_bundle.json"):
-        ext_bundle = ws_root / "specs" / bundle_name
-        if ext_bundle.is_file():
-            files.add(ext_bundle)
     sql_src = ws_root / paths["sql_src_dir"]
     if sql_src.is_dir():
         for p in sorted(sql_src.rglob("*.sql")):
@@ -862,59 +857,103 @@ def load_build_state(ws_root: Path) -> dict[str, Any] | None:
         return {"ok": False, "error": f"Corrupt {BUILD_STATE_NAME}"}
 
 
-def _read_prev_manifest_entries(ws_root: Path) -> list[dict[str, Any]]:
-    """Read artifact/dist entries from an existing build_manifest.json if readable."""
-    bm_path = ws_root / BUILD_MANIFEST_NAME
-    if not bm_path.is_file():
-        return []
-    try:
-        data = json.loads(read_text_utf8(bm_path, errors="strict"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return []
-    if not isinstance(data, dict):
-        return []
-    merged: dict[str, dict[str, Any]] = {}
-    for bucket in ("dist_files", "artifacts"):
-        raw = data.get(bucket)
-        if not isinstance(raw, list):
+def _load_prev_manifest_strict(ws_root: Path) -> ManifestLoadResult:
+    """Strictly load previous ``build_manifest.json`` (MISSING/CORRUPT blocks auto-deletion)."""
+    return load_manifest_strict(ws_root / BUILD_MANIFEST_NAME)
+
+
+def _prune_empty_subdirs(directory: Path, *, stop_at: Path) -> None:
+    """Remove completely empty subdirectories inside ``directory`` without deleting ``directory`` itself."""
+    if not directory.is_dir():
+        return
+    resolved_stop = stop_at.resolve()
+    for sub in sorted((p for p in directory.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
+        if sub.resolve() == resolved_stop:
             continue
-        for item in raw:
-            if isinstance(item, dict) and item.get("path"):
-                rel = Path(str(item["path"])).as_posix().lstrip("./")
-                if rel in merged:
-                    merged[rel].update(item)
-                else:
-                    merged[rel] = dict(item)
-                merged[rel]["path"] = rel
-    return list(merged.values())
+        try:
+            if not any(sub.iterdir()):
+                sub.rmdir()
+        except OSError:
+            pass
 
 
-def _safe_unlink_generated(ws_root: Path, rel_path: str) -> bool:
-    try:
-        fp = ensure_within_workspace(rel_path, ws_root, allow_root=False)
-    except WorkspaceSecurityError:
-        return False
-    if fp.is_file() and not fp.is_symlink():
-        fp.unlink()
-        return True
-    return False
+def _cleanup_orphans_for_stage(
+    ws_root: Path,
+    paths: dict[str, str],
+    *,
+    stage_name: str,
+    allowed_roots: list[str],
+    candidate_filter: Any = None,
+    primary_inputs_fn: Any = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Safely remove orphaned generated artifacts for a stage via ``lifecycle.py`` (P0-01 + P0-02).
+
+    Returns ``(cleaned, conflicts, untracked)``.
+    """
+    prev_res = _load_prev_manifest_strict(ws_root)
+    if prev_res.status is not Status.PASS or prev_res.data is None:
+        return [], [], []
+    entries = collect_manifest_entries(prev_res.data)
+    cleaned: list[str] = []
+    conflicts: list[str] = []
+    untracked: list[str] = []
+    deliv_dir = paths["deliverables_dir"]
+
+    for rel, entry in sorted(entries.items()):
+        if is_inside_deliverables(rel, deliv_dir):
+            continue
+        if str(entry.get("stage") or "") != stage_name:
+            continue
+        if candidate_filter is not None and not candidate_filter(rel, entry):
+            continue
+        p_inputs = primary_inputs_fn(rel, entry) if primary_inputs_fn is not None else None
+        decision = safe_remove_generated_for_stage(
+            ws_root,
+            rel,
+            prev_res,
+            deliverables_dir=deliv_dir,
+            allowed_roots=allowed_roots,
+            primary_inputs=p_inputs,
+        )
+        if decision.allowed:
+            cleaned.append(rel)
+        elif decision.code == "USER_MODIFIED":
+            conflicts.append(decision.reason)
+        elif decision.code in ("UNREGISTERED", "MANIFEST_MISSING", "MANIFEST_INVALID"):
+            untracked.append(decision.reason)
+    return sorted(dict.fromkeys(cleaned)), conflicts, untracked
 
 
 # ---------------------------------------------------------------------------
 # Build stages
 # ---------------------------------------------------------------------------
-def _clean_mode_outputs(mode_out: Path, mode: str) -> None:
-    if not mode_out.is_dir():
-        return
-    if has_managed_marker(mode_out):
-        for p in list(mode_out.iterdir()):
-            if p.is_file() and p.suffix.lower() in (".edx", ".svg"):
-                p.unlink()
-    else:
-        for stale_name in (f"{mode}_all_tabs.edx", f"{mode}_bundle.edx", f"{mode}_all_tabs.svg"):
-            p = mode_out / stale_name
-            if p.is_file():
-                p.unlink()
+def _clean_mode_orphans(
+    ws_root: Path,
+    paths: dict[str, str],
+    mode: str,
+    mode_out: Path,
+) -> tuple[list[str], list[str]]:
+    """Remove only P0-01 verified orphaned generated diagram outputs inside ``diagrams/<mode>/``."""
+    _ = mode_out
+    mode_rel = Path(paths["diagrams_dir"]).as_posix().rstrip("/") + "/" + mode
+
+    def _deleted_diagram_inputs(_rel: str, entry: Mapping[str, Any]) -> list[str] | None:
+        raw_inputs = entry.get("inputs")
+        if not isinstance(raw_inputs, list) or not raw_inputs:
+            return None
+        norm = [Path(str(i)).as_posix().lstrip("./") for i in raw_inputs if str(i).strip()]
+        deleted = [inp for inp in norm if not (ws_root / inp).exists()]
+        return deleted if deleted else None
+
+    cleaned, conflicts, _ = _cleanup_orphans_for_stage(
+        ws_root,
+        paths,
+        stage_name="diagrams",
+        allowed_roots=[mode_rel],
+        candidate_filter=lambda rel, _e: rel.lower().endswith((".edx", ".svg")),
+        primary_inputs_fn=_deleted_diagram_inputs,
+    )
+    return cleaned, conflicts
 
 
 def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[str, Any]:
@@ -922,14 +961,12 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
         return stage_result("diagrams", Status.SKIPPED, f"Tool missing: {EDRAW_SCRIPT.name}")
 
     ws_root = ws_dir.resolve()
-    mode_dirs = (
-        ("tfd", ws_root / paths["tfd_dir"]),
-        ("dfd", ws_root / paths["dfd_dir"]),
-        ("er", ws_root / paths["er_dir"]),
-    )
+    diag_specs = discover_diagram_specs(ws_root, paths)
     out_root = ws_root / paths["diagrams_dir"]
     emitted: list[str] = []
     provenance: dict[str, dict[str, Any]] = {}
+    cleaned_all: list[str] = []
+    conflicts_all: list[str] = []
     errors: list[str] = []
     per_mode: dict[str, int] = {"tfd": 0, "dfd": 0, "er": 0}
     bundled_notes: list[str] = []
@@ -961,29 +998,25 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
             "origin": "generated",
         }
 
-    for mode, directory in mode_dirs:
-        all_files = list_json_files(directory)
-        single_specs: list[tuple[Path, dict[str, Any]]] = []
-        dir_bundles: list[Path] = []
-        dir_errors: list[str] = []
+    for mode in ("tfd", "dfd", "er"):
+        ms = diag_specs.by_mode(mode)
+        mode_out = out_root / mode
 
-        for spec_file in all_files:
-            res = load_json_strict_file(spec_file)
-            if res.status != "READY" or not isinstance(res.data, dict):
+        if ms.invalid_dir_files:
+            dir_errors: list[str] = []
+            for bad_file in ms.invalid_dir_files:
                 total_units += 1
-                msg = res.format_error() if res.status != "READY" else f"{spec_file.name}: non-object JSON spec"
+                res = load_json_strict_file(bad_file)
+                msg = res.format_error() if res.status != "READY" else f"{bad_file.name}: non-object JSON spec"
                 dir_errors.append(f"[{mode}] {msg}")
-                continue
-            if is_bundle_spec(spec_file, res.data):
-                dir_bundles.append(spec_file)
-            else:
-                single_specs.append((spec_file, res.data))
-
-        if dir_errors:
             errors.extend(dir_errors)
             continue
 
-        mode_out = out_root / mode
+        single_specs: list[tuple[Path, dict[str, Any]]] = []
+        for sf in ms.dir_singles:
+            res = load_json_strict_file(sf)
+            if res.status == "READY" and isinstance(res.data, dict):
+                single_specs.append((sf, res.data))
 
         if mode in ("dfd", "tfd"):
             if len(single_specs) >= 2:
@@ -995,7 +1028,9 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
                     ordered = sorted(single_specs, key=lambda item: natural_key(item[0].stem))
 
                 mode_out.mkdir(parents=True, exist_ok=True)
-                _clean_mode_outputs(mode_out, mode)
+                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+                cleaned_all.extend(cl)
+                conflicts_all.extend(cf)
                 write_managed_marker(mode_out, f"diagrams-{mode}")
                 out_edx = mode_out / f"{mode}_all_tabs.edx"
                 bundle_payload = {"pages": [data for _, data in ordered]}
@@ -1032,7 +1067,9 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
                 if mode == "dfd":
                     dfd_levels = [dfd_page_level(spec_data)]
                 mode_out.mkdir(parents=True, exist_ok=True)
-                _clean_mode_outputs(mode_out, mode)
+                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+                cleaned_all.extend(cl)
+                conflicts_all.extend(cf)
                 write_managed_marker(mode_out, f"diagrams-{mode}")
                 before = snapshot_files(mode_out)
                 out_edx = mode_out / f"{spec_file.stem}.edx"
@@ -1052,21 +1089,25 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
                     fresh_mode_edx[mode].extend(p for p in diffed if p.lower().endswith(".edx"))
                 continue
 
-            explicit_bundles = list(dir_bundles)
-            if not explicit_bundles:
-                ext_bundle = ws_root / "specs" / f"{mode}_bundle.json"
-                if ext_bundle.is_file():
-                    bres = load_json_strict_file(ext_bundle)
-                    if bres.status != "READY" or not isinstance(bres.data, dict):
-                        total_units += 1
-                        errors.append(f"[{mode}] {bres.format_error() or ext_bundle.name + ': invalid bundle'}")
-                        continue
-                    if is_bundle_spec(ext_bundle, bres.data):
-                        explicit_bundles.append(ext_bundle)
+            explicit_bundles = list(ms.dir_bundles)
+            if not explicit_bundles and ms.external_bundle is not None:
+                bres = load_json_strict_file(ms.external_bundle)
+                if bres.status != "READY" or not isinstance(bres.data, dict):
+                    total_units += 1
+                    errors.append(f"[{mode}] {bres.format_error() or ms.external_bundle.name + ': invalid bundle'}")
+                    continue
+                if is_bundle_spec(ms.external_bundle, bres.data):
+                    explicit_bundles.append(ms.external_bundle)
+                else:
+                    total_units += 1
+                    errors.append(f"[{mode}] {ms.external_bundle.name}: bundle JSON must contain a 'pages' list")
+                    continue
 
             if explicit_bundles:
                 mode_out.mkdir(parents=True, exist_ok=True)
-                _clean_mode_outputs(mode_out, mode)
+                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+                cleaned_all.extend(cl)
+                conflicts_all.extend(cf)
                 write_managed_marker(mode_out, f"diagrams-{mode}")
 
             for bundle_file in explicit_bundles:
@@ -1097,14 +1138,18 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
                     emitted.extend(diffed)
                     fresh_mode_edx[mode].extend(p for p in diffed if p.lower().endswith(".edx"))
             if not explicit_bundles and mode_out.is_dir():
-                _clean_mode_outputs(mode_out, mode)
+                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+                cleaned_all.extend(cl)
+                conflicts_all.extend(cf)
             continue
 
-        # ER mode
-        er_targets = [p for p, _ in single_specs] + dir_bundles
+        # ER mode (supports specs/er/*.json and external specs/er_bundle.json)
+        er_targets = list(ms.active_files)
         if er_targets:
             mode_out.mkdir(parents=True, exist_ok=True)
-            _clean_mode_outputs(mode_out, mode)
+            cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+            cleaned_all.extend(cl)
+            conflicts_all.extend(cf)
             write_managed_marker(mode_out, f"diagrams-{mode}")
         for spec_file in er_targets:
             total_units += 1
@@ -1124,9 +1169,27 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
                     _record_prov(rel_p, [spec_rel])
                 emitted.extend(diffed)
                 fresh_mode_edx[mode].extend(p for p in diffed if p.lower().endswith(".edx"))
+        if not er_targets and mode_out.is_dir():
+            cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+            cleaned_all.extend(cl)
+            conflicts_all.extend(cf)
 
     if total_units == 0:
-        return stage_result("diagrams", Status.SKIPPED, "No TFD/DFD/ER JSON specs authored yet")
+        skip_details: dict[str, Any] = {}
+        if cleaned_all:
+            skip_details["cleaned"] = sorted(dict.fromkeys(cleaned_all))
+        if conflicts_all:
+            skip_details["preserved_conflicts"] = conflicts_all
+        msg = "No TFD/DFD/ER JSON specs authored yet"
+        if cleaned_all:
+            msg += f"; cleaned {len(cleaned_all)} obsolete generated diagram(s)"
+        return stage_result(
+            "diagrams",
+            Status.SKIPPED,
+            msg,
+            details=skip_details or None,
+            output="\n".join(conflicts_all),
+        )
 
     emitted = sorted(dict.fromkeys(emitted))
     counts_desc = ", ".join(f"{m.upper()}={c}" for m, c in per_mode.items() if c > 0)
@@ -1138,19 +1201,24 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
         "fresh_edx": fresh_mode_edx,
         "dfd_levels": dfd_levels,
     }
+    if cleaned_all:
+        details["cleaned"] = sorted(dict.fromkeys(cleaned_all))
+    if conflicts_all:
+        details["preserved_conflicts"] = conflicts_all
     if errors:
         return stage_result(
             "diagrams",
             Status.FAIL,
             f"{len(errors)}/{total_units} target(s) failed ({counts_desc or 'none ok'})",
             details=details,
-            output="\n".join(errors),
+            output="\n".join(errors + conflicts_all),
         )
     return stage_result(
         "diagrams",
         Status.PASS,
         f"Built {sum(per_mode.values())} page(s) ({counts_desc}){bundle_suffix} -> {len(emitted)} file(s)",
         details=details,
+        output="\n".join(conflicts_all),
     )
 
 
@@ -1174,8 +1242,29 @@ def build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
 
     has_dd = dd_state == "READY"
     has_rel = rel_state == "READY"
+    cleaned, conflicts, _ = _cleanup_orphans_for_stage(
+        ws_root,
+        paths,
+        stage_name="tables",
+        allowed_roots=[paths["tables_dir"]],
+    )
+
     if not has_dd and not has_rel:
-        return stage_result("tables", Status.SKIPPED, "dd.json and relations.json are empty or missing")
+        details_skip: dict[str, Any] = {}
+        if cleaned:
+            details_skip["cleaned"] = cleaned
+        if conflicts:
+            details_skip["preserved_conflicts"] = conflicts
+        msg = "dd.json and relations.json are empty or missing"
+        if cleaned:
+            msg += f"; cleaned {len(cleaned)} obsolete generated table(s)"
+        return stage_result(
+            "tables",
+            Status.SKIPPED,
+            msg,
+            details=details_skip or None,
+            output="\n".join(conflicts),
+        )
 
     out_dir = ws_root / paths["tables_dir"]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1183,17 +1272,17 @@ def build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
 
     fmt = "all" if has_dd else "both"
     cmd = [sys.executable, str(RENDER_SCRIPT), "--format", fmt, "--out-dir", str(out_dir)]
-    input_rels: list[str] = []
+    dd_rel = dd_path.resolve().relative_to(ws_root).as_posix()
+    rel_rel = rel_path.resolve().relative_to(ws_root).as_posix()
+    er_rel: str | None = None
     if has_dd:
         cmd.extend(["--dd", str(dd_path)])
-        input_rels.append(dd_path.resolve().relative_to(ws_root).as_posix())
     if has_rel:
         cmd.extend(["--relations", str(rel_path)])
-        input_rels.append(rel_path.resolve().relative_to(ws_root).as_posix())
         er_file = pick_er_file(ws_root / paths["er_dir"])
         if er_file is not None:
             cmd.extend(["--er", str(er_file)])
-            input_rels.append(er_file.resolve().relative_to(ws_root).as_posix())
+            er_rel = er_file.resolve().relative_to(ws_root).as_posix()
 
     proc = run_cmd(cmd)
     if proc.returncode != 0:
@@ -1205,17 +1294,59 @@ def build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
         )
     after = snapshot_files(out_dir)
     emitted = diff_emitted(ws_root, before, after)
-    provenance = {
-        rel_p: {"producer": "render_tables.py", "inputs": list(input_rels), "origin": "generated"}
-        for rel_p in emitted
-    }
+    provenance: dict[str, dict[str, Any]] = {}
+    for rel_p in emitted:
+        fname = Path(rel_p).name.lower()
+        if fname.startswith("dd_tables."):
+            p_inputs = [dd_rel] if has_dd else []
+        elif fname.startswith("schema_tables."):
+            p_inputs = [rel_rel] if has_rel else []
+            if er_rel:
+                p_inputs.append(er_rel)
+        else:
+            p_inputs = ([dd_rel] if has_dd else []) + ([rel_rel] if has_rel else [])
+        provenance[rel_p] = {"producer": "render_tables.py", "inputs": p_inputs, "origin": "generated"}
     sources = [name for ok, name in ((has_dd, "dd.json"), (has_rel, "relations.json")) if ok]
+    details: dict[str, Any] = {
+        "format": fmt,
+        "emitted": emitted,
+        "provenance": provenance,
+        "has_dd": has_dd,
+        "has_rel": has_rel,
+    }
+    if cleaned:
+        details["cleaned"] = cleaned
+    if conflicts:
+        details["preserved_conflicts"] = conflicts
     return stage_result(
         "tables",
         Status.PASS,
         f"Rendered {' + '.join(sources)} (format={fmt}) -> {len(emitted)} fresh file(s) in {paths['tables_dir']}/",
-        details={"format": fmt, "emitted": emitted, "provenance": provenance, "has_dd": has_dd, "has_rel": has_rel},
+        details=details,
+        output="\n".join(conflicts),
     )
+
+
+def _read_sql_manifest_paths(sql_dist_dir: Path) -> set[str] | None:
+    """Return exact relative paths listed in ``sql_manifest.json``'s ``dist_files``, or None if missing/invalid."""
+    sm_path = sql_dist_dir / SQL_MANIFEST_NAME
+    if not sm_path.is_file():
+        return None
+    mres = load_json_strict_file(sm_path)
+    if mres.status != "READY" or not isinstance(mres.data, dict):
+        return None
+    dist_files = mres.data.get("dist_files")
+    out: set[str] = set()
+    if isinstance(dist_files, dict):
+        for key in dist_files:
+            out.add(Path(str(key)).as_posix().lstrip("./"))
+    elif isinstance(dist_files, list):
+        for item in dist_files:
+            if isinstance(item, dict) and item.get("path"):
+                out.add(Path(str(item["path"])).as_posix().lstrip("./"))
+    else:
+        return None
+    return out
 
 
 def build_sql(
@@ -1232,11 +1363,44 @@ def build_sql(
 
     ws_root = ws_dir.resolve()
     sql_src = ws_root / paths["sql_src_dir"]
+    sql_dist = ws_root / paths["sql_dist_dir"]
+    oracle_origin = str(oracle_cfg.get("origin") or "generated").strip().lower()
     sql_files = sorted(p for p in sql_src.rglob("*.sql") if p.is_file()) if sql_src.is_dir() else []
     if not sql_files:
-        return stage_result("sql", Status.SKIPPED, f"No .sql files in {paths['sql_src_dir']}/")
+        if oracle_origin == "imported":
+            return stage_result(
+                "sql",
+                Status.SKIPPED,
+                f"No .sql files in {paths['sql_src_dir']}/ (oracle.origin=imported; preserving {paths['sql_dist_dir']}/)",
+                details={"origin": "imported"},
+            )
+        cleaned, conflicts, untracked = _cleanup_orphans_for_stage(
+            ws_root,
+            paths,
+            stage_name="sql",
+            allowed_roots=[paths["sql_dist_dir"]],
+        )
+        _prune_empty_subdirs(sql_dist, stop_at=sql_dist)
+        details_skip: dict[str, Any] = {}
+        if cleaned:
+            details_skip["cleaned"] = cleaned
+        if conflicts:
+            details_skip["preserved_conflicts"] = conflicts
+        if untracked:
+            details_skip["preserved_untracked"] = untracked
+        msg = f"No .sql files in {paths['sql_src_dir']}/"
+        if cleaned:
+            msg += f"; cleaned {len(cleaned)} obsolete generated SQL dist file(s)"
+        if conflicts:
+            msg += f"; preserved {len(conflicts)} user-modified file(s)"
+        return stage_result(
+            "sql",
+            Status.SKIPPED,
+            msg,
+            details=details_skip or None,
+            output="\n".join(conflicts + untracked),
+        )
 
-    sql_dist = ws_root / paths["sql_dist_dir"]
     before = snapshot_files(sql_dist, recursive=True)
     cmd = [
         sys.executable,
@@ -1266,7 +1430,22 @@ def build_sql(
             output=trim_output(proc.stderr or proc.stdout),
         )
     after = snapshot_files(sql_dist, recursive=True)
-    emitted = diff_emitted(ws_root, before, after)
+    raw_emitted = diff_emitted(ws_root, before, after)
+    # P1-04: restrict emitted SQL files strictly to sql_manifest.json dist_files (+ sql_manifest.json itself)
+    manifest_rel_paths = _read_sql_manifest_paths(sql_dist)
+    sql_dist_prefix = Path(paths["sql_dist_dir"]).as_posix().rstrip("/") + "/"
+    if manifest_rel_paths is not None:
+        allowed_emitted = {f"{sql_dist_prefix}{p}" for p in manifest_rel_paths}
+        allowed_emitted.add(f"{sql_dist_prefix}{SQL_MANIFEST_NAME}")
+        emitted = sorted(p for p in raw_emitted if p in allowed_emitted)
+        # Ensure unchanged files declared in sql_manifest.json are also listed in emitted for fresh delivery
+        for p in sorted(allowed_emitted):
+            if (ws_root / p).is_file() and p not in emitted:
+                emitted.append(p)
+        emitted = sorted(dict.fromkeys(emitted))
+    else:
+        emitted = raw_emitted
+
     src_rels = [p.resolve().relative_to(ws_root).as_posix() for p in sql_files]
     provenance = {
         rel_p: {"producer": "package_sql.py", "inputs": list(src_rels), "origin": "generated"}
@@ -1284,41 +1463,77 @@ def _cleanup_stale_ppt_outputs(
     ws_root: Path,
     paths: dict[str, str],
     ppt_cfg: Mapping[str, Any],
-) -> list[str]:
-    """Remove previously tool-generated PPTX/PDF artifacts when ppt/deck.json is deleted."""
+) -> tuple[list[str], list[str], list[str]]:
+    """Safely remove previously tool-generated PPTX/PDF artifacts inside ``ppt/`` ONLY.
+
+    Enforces BOTH:
+    - P0-02 write-boundary: NEVER touches ``交付成品/`` (only ``paths["ppt_dir"]``).
+    - P0-01 all 5 strict conditions via ``lifecycle.py`` (no ``or not prev_entries`` fallback!).
+
+    Returns ``(cleaned, conflicts, untracked)``.
+    """
     if str(ppt_cfg.get("origin") or "generated").strip().lower() == "imported":
-        return []
-    cleaned: list[str] = []
+        return [], [], []
+
+    ppt_dir_rel = Path(paths["ppt_dir"]).as_posix().rstrip("/")
     ppt_out_rel = Path(paths["ppt_out_file"]).as_posix().lstrip("./")
     deck_rel = Path(paths["ppt_deck_file"]).as_posix().lstrip("./")
+    deliv_dir = paths["deliverables_dir"]
+    prev_res = _load_prev_manifest_strict(ws_root)
 
-    for entry in _read_prev_manifest_entries(ws_root):
-        if str(entry.get("origin") or "generated").strip().lower() == "imported":
-            continue
-        rel = str(entry.get("path") or "")
-        producer = str(entry.get("producer") or "")
-        stage = str(entry.get("stage") or "")
-        inputs = [Path(str(i)).as_posix().lstrip("./") for i in (entry.get("inputs") or []) if str(i).strip()]
-        is_ppt_generated = (
-            producer in ("build_pptx.py", "libreoffice_from_pptx")
-            or (stage == "ppt" and rel.lower().endswith((".pptx", ".pdf")))
-            or rel == ppt_out_rel
-            or deck_rel in inputs
-            or ppt_out_rel in inputs
-        )
-        if is_ppt_generated and rel.lower().endswith((".pptx", ".pdf")):
-            if _safe_unlink_generated(ws_root, rel):
+    cleaned: list[str] = []
+    conflicts: list[str] = []
+    untracked: list[str] = []
+    checked_paths: set[str] = set()
+
+    if prev_res.status is Status.PASS and prev_res.data is not None:
+        entries = collect_manifest_entries(prev_res.data)
+        for rel, entry in sorted(entries.items()):
+            if is_inside_deliverables(rel, deliv_dir):
+                continue
+            if not (rel == ppt_out_rel or rel.startswith(ppt_dir_rel + "/")):
+                continue
+            if not rel.lower().endswith((".pptx", ".pdf")):
+                continue
+            producer = str(entry.get("producer") or "")
+            stage = str(entry.get("stage") or "")
+            inputs = [Path(str(i)).as_posix().lstrip("./") for i in (entry.get("inputs") or []) if str(i).strip()]
+            is_ppt_generated = (
+                producer in ("build_pptx.py", "libreoffice_from_pptx")
+                or stage == "ppt"
+                or rel == ppt_out_rel
+                or deck_rel in inputs
+            )
+            if not is_ppt_generated:
+                continue
+            checked_paths.add(rel)
+            p_inputs = [deck_rel] if deck_rel in inputs else None
+            decision = safe_remove_generated_for_stage(
+                ws_root,
+                rel,
+                prev_res,
+                deliverables_dir=deliv_dir,
+                allowed_roots=[ppt_dir_rel],
+                primary_inputs=p_inputs,
+            )
+            if decision.allowed:
                 cleaned.append(rel)
+            elif decision.code == "USER_MODIFIED":
+                conflicts.append(decision.reason)
+            elif decision.code in ("UNREGISTERED", "NOT_GENERATED", "MISSING_INPUT_PROVENANCE"):
+                untracked.append(decision.reason)
 
-    # Also handle legacy manifests that recorded ppt_out_file without producer/inputs.
+    # T33/T44: If ppt/defense.pptx exists on disk and wasn't safely removed, report preserved notice
+    # (NEVER delete it without passing all 5 P0-01 conditions!).
     ppt_out_fp = ws_root / ppt_out_rel
-    if ppt_out_fp.is_file() and ppt_out_rel not in cleaned:
-        prev_entries = _read_prev_manifest_entries(ws_root)
-        prev_paths = {str(e.get("path") or "") for e in prev_entries}
-        if ppt_out_rel in prev_paths or not prev_entries:
-            if _safe_unlink_generated(ws_root, ppt_out_rel):
-                cleaned.append(ppt_out_rel)
-    return sorted(dict.fromkeys(cleaned))
+    if ppt_out_fp.exists() and ppt_out_rel not in cleaned and ppt_out_rel not in checked_paths:
+        decision = assess_generated_removal(ws_root, ppt_out_rel, prev_res, primary_inputs=[deck_rel])
+        if decision.code == "USER_MODIFIED":
+            conflicts.append(decision.reason)
+        else:
+            untracked.append(decision.reason)
+
+    return sorted(dict.fromkeys(cleaned)), conflicts, untracked
 
 
 def build_ppt(
@@ -1358,7 +1573,11 @@ def build_ppt(
             output=deck_res.format_error(),
         )
     if deck_state != "READY":
-        cleaned = _cleanup_stale_ppt_outputs(ws_root, paths, cfg) if deck_state == "MISSING" else []
+        cleaned, conflicts, untracked = (
+            _cleanup_stale_ppt_outputs(ws_root, paths, cfg)
+            if deck_state == "MISSING"
+            else ([], [], [])
+        )
         details: dict[str, Any] = {}
         if mapped_pngs:
             details["emitted"] = mapped_pngs
@@ -1366,15 +1585,26 @@ def build_ppt(
             details["provenance"] = provenance
         if cleaned:
             details["cleaned"] = cleaned
+        if conflicts:
+            details["preserved_conflicts"] = conflicts
+        if untracked:
+            details["preserved_untracked"] = untracked
+        notices = conflicts + untracked
         if updated_pngs:
             msg = f"Synced {len(updated_pngs)} PNG asset(s) to ppt/assets/ (no authored slide deck)"
             if cleaned:
                 msg += f"; cleaned {len(cleaned)} stale generated PPT file(s)"
-            return stage_result("ppt", Status.PASS, msg, details=details or None)
+            if notices:
+                msg += f"; preserved {len(notices)} user/untracked file(s)"
+            return stage_result("ppt", Status.PASS, msg, details=details or None, output="\n".join(notices))
         msg = f"No authored slide deck at {paths['ppt_deck_file']}"
         if cleaned:
             msg += f"; cleaned {len(cleaned)} stale generated PPT file(s): {', '.join(cleaned)}"
-        return stage_result("ppt", Status.SKIPPED, msg, details=details or None)
+        if conflicts:
+            msg += f"; preserved {len(conflicts)} user-modified PPT file(s)"
+        elif untracked:
+            msg += f"; preserved {len(untracked)} untracked PPT file(s)"
+        return stage_result("ppt", Status.SKIPPED, msg, details=details or None, output="\n".join(notices))
 
     if not PPT_BUILD_SCRIPT.is_file():
         return stage_result(
@@ -1435,18 +1665,32 @@ def _cleanup_stale_typst_outputs(
     *,
     report_cfg: Mapping[str, Any],
     ppt_cfg: Mapping[str, Any],
-) -> list[str]:
-    """Remove previously Typst-generated PDFs whose source .typ file was deleted."""
+) -> tuple[list[str], list[str], list[str]]:
+    """Safely remove previously Typst-generated PDFs inside ``report/`` or ``ppt/`` ONLY.
+
+    Enforces P0-01 (all 5 strict conditions) and P0-02 (never touches ``交付成品/``).
+    Returns ``(cleaned, conflicts, untracked)``.
+    """
     report_imported = str(report_cfg.get("origin") or "generated").strip().lower() == "imported"
     ppt_imported = str(ppt_cfg.get("origin") or "generated").strip().lower() == "imported"
-    report_prefix = Path(paths["report_dir"]).as_posix().rstrip("/") + "/"
-    ppt_prefix = Path(paths["ppt_dir"]).as_posix().rstrip("/") + "/"
+    report_dir_rel = Path(paths["report_dir"]).as_posix().rstrip("/")
+    ppt_dir_rel = Path(paths["ppt_dir"]).as_posix().rstrip("/")
+    report_prefix = report_dir_rel + "/"
+    ppt_prefix = ppt_dir_rel + "/"
+    deliv_dir = paths["deliverables_dir"]
 
+    prev_res = _load_prev_manifest_strict(ws_root)
+    if prev_res.status is not Status.PASS or prev_res.data is None:
+        return [], [], []
+
+    entries = collect_manifest_entries(prev_res.data)
     cleaned: list[str] = []
-    for entry in _read_prev_manifest_entries(ws_root):
-        if str(entry.get("origin") or "generated").strip().lower() == "imported":
+    conflicts: list[str] = []
+    untracked: list[str] = []
+
+    for rel, entry in sorted(entries.items()):
+        if is_inside_deliverables(rel, deliv_dir):
             continue
-        rel = str(entry.get("path") or "")
         if not rel.lower().endswith(".pdf"):
             continue
         producer = str(entry.get("producer") or "")
@@ -1460,17 +1704,26 @@ def _cleanup_stale_typst_outputs(
 
         inputs = [Path(str(i)).as_posix().lstrip("./") for i in (entry.get("inputs") or []) if str(i).strip()]
         typ_inputs = [i for i in inputs if i.lower().endswith(".typ")]
-        if typ_inputs:
-            if any(not (ws_root / inp).is_file() for inp in typ_inputs):
-                if _safe_unlink_generated(ws_root, rel):
-                    cleaned.append(rel)
-        else:
-            # Legacy fallback: matching sibling .typ file next to the .pdf
-            sibling_typ = (ws_root / rel).with_suffix(".typ")
-            if not sibling_typ.is_file():
-                if _safe_unlink_generated(ws_root, rel):
-                    cleaned.append(rel)
-    return sorted(dict.fromkeys(cleaned))
+        if not typ_inputs:
+            # Strict P0-01: no recorded .typ provenance -> preserve file safely.
+            untracked.append(f"Preserved '{rel}': missing .typ input provenance")
+            continue
+
+        decision = safe_remove_generated_for_stage(
+            ws_root,
+            rel,
+            prev_res,
+            deliverables_dir=deliv_dir,
+            allowed_roots=[report_dir_rel, ppt_dir_rel],
+            primary_inputs=typ_inputs,
+        )
+        if decision.allowed:
+            cleaned.append(rel)
+        elif decision.code == "USER_MODIFIED":
+            conflicts.append(decision.reason)
+        elif decision.code in ("UNREGISTERED", "NOT_GENERATED", "MISSING_INPUT_PROVENANCE"):
+            untracked.append(decision.reason)
+    return sorted(dict.fromkeys(cleaned)), conflicts, untracked
 
 
 def build_typst(
@@ -1483,7 +1736,13 @@ def build_typst(
     ws_root = ws_dir.resolve()
     r_cfg = dict(report_cfg or {"origin": "generated"})
     p_cfg = dict(ppt_cfg or {"origin": "generated"})
-    cleaned = _cleanup_stale_typst_outputs(ws_root, paths, report_cfg=r_cfg, ppt_cfg=p_cfg)
+    cleaned, conflicts, untracked = _cleanup_stale_typst_outputs(
+        ws_root,
+        paths,
+        report_cfg=r_cfg,
+        ppt_cfg=p_cfg,
+    )
+    notices = conflicts + untracked
 
     mapped_assets, updated_assets, svg_src_map = sync_report_assets(ws_root, paths)
     provenance: dict[str, dict[str, Any]] = {
@@ -1505,22 +1764,38 @@ def build_typst(
             details["provenance"] = provenance
         if cleaned:
             details["cleaned"] = cleaned
+        if conflicts:
+            details["preserved_conflicts"] = conflicts
+        if untracked:
+            details["preserved_untracked"] = untracked
         if updated_assets:
             msg = f"Synced {len(updated_assets)} SVG asset(s) to report/assets/ (no top-level .typ documents)"
             if cleaned:
                 msg += f"; cleaned {len(cleaned)} stale generated PDF(s)"
-            return stage_result("typst", Status.PASS, msg, details=details or None)
+            return stage_result("typst", Status.PASS, msg, details=details or None, output="\n".join(notices))
         msg = f"No top-level .typ documents in {paths['report_dir']}/ or {paths['ppt_dir']}/"
         if cleaned:
             msg += f"; cleaned {len(cleaned)} stale generated PDF(s): {', '.join(cleaned)}"
-        return stage_result("typst", Status.SKIPPED, msg, details=details or None)
+        if conflicts:
+            msg += f"; preserved {len(conflicts)} user-modified PDF(s)"
+        return stage_result("typst", Status.SKIPPED, msg, details=details or None, output="\n".join(notices))
 
     typst_bin = find_typst_bin()
     if not typst_bin:
         details = {"emitted": mapped_assets, "synced_assets": updated_assets, "provenance": provenance} if mapped_assets else {}
         if cleaned:
             details["cleaned"] = cleaned
-        return stage_result("typst", Status.SKIPPED, "typst CLI not found on PATH", details=details or None)
+        if conflicts:
+            details["preserved_conflicts"] = conflicts
+        if untracked:
+            details["preserved_untracked"] = untracked
+        return stage_result(
+            "typst",
+            Status.SKIPPED,
+            "typst CLI not found on PATH",
+            details=details or None,
+            output="\n".join(notices),
+        )
 
     report_prefix = Path(paths["report_dir"]).as_posix().rstrip("/") + "/"
     emitted: list[str] = list(mapped_assets)
@@ -1555,69 +1830,96 @@ def build_typst(
     details = {"emitted": emitted, "synced_assets": updated_assets, "provenance": provenance}
     if cleaned:
         details["cleaned"] = cleaned
+    if conflicts:
+        details["preserved_conflicts"] = conflicts
+    if untracked:
+        details["preserved_untracked"] = untracked
     if errors:
         return stage_result(
             "typst",
             Status.FAIL,
             f"{len(errors)}/{len(typ_files)} Typst doc(s) failed ({compiled} ok{sync_note})",
             details=details,
-            output="\n".join(errors),
+            output="\n".join(errors + notices),
         )
     return stage_result(
         "typst",
         Status.PASS,
         f"Compiled {compiled} Typst doc(s) (--root .{sync_note}) -> {len(emitted)} file(s)",
         details=details,
+        output="\n".join(notices),
     )
 
 
 def _collect_sql_deliverable_items(
     sql_dist_dir: Path,
     encoding_mode: str | None,
+    *,
+    allowed_emitted: set[str] | None = None,
+    ws_root: Path | None = None,
 ) -> list[tuple[Path, str]]:
+    """Collect SQL deliverable items STRICTLY from ``sql_manifest.json`` (P1-04 / T37).
+
+    Never scans/globs ``sql/dist/`` subdirectories so stray manually placed files
+    such as ``obsolete.sql`` can never enter ``交付成品/03-Oracle实施/``.
+    """
     items: list[tuple[Path, str]] = []
     if not sql_dist_dir.is_dir():
         return items
 
-    active_mode = encoding_mode
     sql_manifest_path = sql_dist_dir / SQL_MANIFEST_NAME
-    if active_mode is None and sql_manifest_path.is_file():
-        mres = load_json_strict_file(sql_manifest_path)
-        if mres.status == "READY" and isinstance(mres.data, dict):
-            mode_val = mres.data.get("encoding_mode")
-            if isinstance(mode_val, str) and mode_val:
-                active_mode = mode_val
+    if not sql_manifest_path.is_file():
+        return items
+
+    mres = load_json_strict_file(sql_manifest_path)
+    if mres.status != "READY" or not isinstance(mres.data, dict):
+        return items
+
+    active_mode = encoding_mode
+    if active_mode is None:
+        mode_val = mres.data.get("encoding_mode")
+        if isinstance(mode_val, str) and mode_val:
+            active_mode = mode_val
 
     want_utf8 = active_mode in (None, "utf8", "utf8-bom", "both")
     want_gbk = active_mode in (None, "gbk", "both")
 
-    utf8_sub = sql_dist_dir / "UTF8"
-    gbk_sub = sql_dist_dir / "GBK"
-    found_modern = False
-    if utf8_sub.is_dir():
-        found_modern = True
-        if want_utf8:
-            for p in sorted(utf8_sub.iterdir()):
-                if p.is_file() and p.suffix.lower() in (".sql", ".bat"):
-                    items.append((p, f"UTF8/{p.name}"))
-    if gbk_sub.is_dir():
-        if not utf8_sub.is_dir() or gbk_sub.resolve() != utf8_sub.resolve():
-            found_modern = True
-            if want_gbk:
-                for p in sorted(gbk_sub.iterdir()):
-                    if p.is_file() and p.suffix.lower() in (".sql", ".bat"):
-                        items.append((p, f"GBK/{p.name}"))
+    dist_files = mres.data.get("dist_files")
+    raw_rel_keys: list[str] = []
+    if isinstance(dist_files, dict):
+        raw_rel_keys = sorted(Path(str(k)).as_posix().lstrip("./") for k in dist_files)
+    elif isinstance(dist_files, list):
+        raw_rel_keys = sorted(
+            Path(str(item["path"])).as_posix().lstrip("./")
+            for item in dist_files
+            if isinstance(item, dict) and item.get("path")
+        )
+    else:
+        return items
 
-    if not found_modern:
-        if want_utf8:
-            for p in sorted(sql_dist_dir.iterdir()):
-                if p.is_file() and p.suffix.lower() in (".sql", ".bat"):
-                    items.append((p, f"UTF8/{p.name}"))
-        legacy_gbk = sql_dist_dir / "gbk"
-        if want_gbk and legacy_gbk.is_dir():
-            for p in sorted(legacy_gbk.iterdir()):
-                if p.is_file() and p.suffix.lower() in (".sql", ".bat"):
-                    items.append((p, f"GBK/{p.name}"))
+    dist_root_resolved = sql_dist_dir.resolve()
+    ws_resolved = ws_root.resolve() if ws_root is not None else None
+
+    for rel_key in raw_rel_keys:
+        if rel_key.lower() == SQL_MANIFEST_NAME.lower():
+            continue
+        top = rel_key.split("/", 1)[0].upper() if "/" in rel_key else "UTF8"
+        if top == "UTF8" and not want_utf8:
+            continue
+        if top == "GBK" and not want_gbk:
+            continue
+        try:
+            src_fp = ensure_within_workspace(rel_key, dist_root_resolved, allow_root=False)
+        except WorkspaceSecurityError:
+            continue
+        if not src_fp.is_file():
+            continue
+        if allowed_emitted is not None and ws_resolved is not None:
+            ws_rel = src_fp.relative_to(ws_resolved).as_posix()
+            if ws_rel not in allowed_emitted:
+                continue
+        dst_rel = rel_key if "/" in rel_key else f"UTF8/{rel_key}"
+        items.append((src_fp, dst_rel))
     return items
 
 
@@ -1627,8 +1929,10 @@ def _collect_sql_deliverable_items(
 def validate_deliverables_preflight(
     ws_dir: Path,
     paths: dict[str, str],
+    *,
+    config: CourseConfig | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Verify manifest validity, source freshness, last build health, and core artifacts.
+    """Verify manifest validity, course config freshness, source freshness, last build health, and core artifacts.
 
     Returns ``(True, None)`` when safe to refresh ``交付成品/``, or
     ``(False, stage_result_dict)`` describing why refresh was rejected.
@@ -1662,6 +1966,28 @@ def validate_deliverables_preflight(
         )
 
     bm_data = bm_res.data
+    rec_cfg_sha = bm_data.get("course_config_sha256")
+    if isinstance(rec_cfg_sha, str) and rec_cfg_sha.strip():
+        cur_cfg_sha = compute_course_config_sha256(config)
+        if rec_cfg_sha.strip().lower() != cur_cfg_sha.lower():
+            return (
+                False,
+                stage_result(
+                    "deliverables",
+                    Status.STALE,
+                    f"Refusing to refresh {paths['deliverables_dir']}/: course.yaml changed since last build",
+                    details={
+                        "reason": "COURSE_CONFIG_CHANGED",
+                        "recorded_course_config_sha256": rec_cfg_sha,
+                        "current_course_config_sha256": cur_cfg_sha,
+                    },
+                    output=(
+                        f"course.yaml changed since build "
+                        f"(recorded {rec_cfg_sha[:12]}..., current {cur_cfg_sha[:12]}...)"
+                    ),
+                ),
+            )
+
     rec_hashes = bm_data.get("src_hashes") if isinstance(bm_data.get("src_hashes"), dict) else {}
     cur_hashes = collect_src_hashes(ws_root, paths)
     changed = sorted(k for k, v in cur_hashes.items() if k in rec_hashes and rec_hashes[k] != v)
@@ -1719,7 +2045,13 @@ def validate_deliverables_preflight(
     core_manifest = dict(bm_data)
     core_manifest["dist_files"] = core_dist
     core_manifest["artifacts"] = core_artifacts
-    report = check_artifact_integrity(ws_root, core_manifest, deliverables_dir=None, profile="draft")
+    report = check_artifact_integrity(
+        ws_root,
+        core_manifest,
+        deliverables_dir=None,
+        profile="draft",
+        sql_dist_dir=None,
+    )
     if report.status not in (Status.PASS, Status.SKIPPED):
         return (
             False,
@@ -1787,16 +2119,30 @@ def stage_deliverables(
     prior_stages: dict[str, dict[str, Any]] | None = None,
     encoding_mode: str | None = None,
     dfd_required_levels: int | None = None,
+    oracle_cfg: Mapping[str, Any] | None = None,
+    report_cfg: Mapping[str, Any] | None = None,
+    ppt_cfg: Mapping[str, Any] | None = None,
 ) -> DeliverablesCommit:
-    """Stage ``交付成品/`` inside a random marker-protected ``.staging_<build_id>`` dir."""
+    """Stage ``交付成品/`` inside a random marker-protected ``.staging_<build_id>`` dir.
+
+    Enforces:
+    - P0-02: ONLY this commit module writes to or deletes from ``交付成品/``.
+    - P1-03: Unified stage delivery decision table (never reuses skipped-stage generated outputs).
+    - P1-04: SQL files are copied strictly by ``sql_manifest.json`` (never directory glob).
+    """
     ws_root = ws_dir.resolve()
     deliv_rel = paths["deliverables_dir"]
     deliv_root = ensure_within_workspace(deliv_rel, ws_root, allow_root=False)
     diagrams_dir = ws_root / paths["diagrams_dir"]
     tables_dir = ws_root / paths["tables_dir"]
     sql_dist_dir = ws_root / paths["sql_dist_dir"]
+    sql_src_dir = ws_root / paths["sql_src_dir"]
     report_dir = ws_root / paths["report_dir"]
     ppt_dir = ws_root / paths["ppt_dir"]
+
+    oracle_origin = str((oracle_cfg or {}).get("origin") or "generated").strip().lower()
+    report_origin = str((report_cfg or {}).get("origin") or "generated").strip().lower()
+    ppt_origin = str((ppt_cfg or {}).get("origin") or "generated").strip().lower()
 
     if deliv_root.is_dir() and any(deliv_root.iterdir()) and not has_managed_marker(deliv_root):
         res = stage_result(
@@ -1806,6 +2152,27 @@ def stage_deliverables(
         )
         return DeliverablesCommit(ws_root=ws_root, deliv_root=deliv_root, deliv_rel=deliv_rel, stage=res)
 
+    # P1-03: If any prior stage in this build run is blocking (FAIL/STALE/etc.), never commit 交付成品/.
+    if prior_stages is not None:
+        blocking = [
+            name
+            for name, sres in prior_stages.items()
+            if resolve_stage_delivery_decision(name, sres) == DECISION_BLOCK_COMMIT
+        ]
+        if blocking:
+            res = stage_result(
+                "deliverables",
+                Status.FAIL,
+                f"Preserved previous {deliv_rel}/ because build stage(s) blocked commit: {', '.join(blocking)}",
+                details={"preserved_previous": True, "blocking_stages": blocking},
+            )
+            return DeliverablesCommit(ws_root=ws_root, deliv_root=deliv_root, deliv_rel=deliv_rel, stage=res)
+
+    def _decision(name: str, origin: str = "generated") -> str:
+        if prior_stages is None:
+            return DECISION_DELIVER_FRESH
+        return resolve_stage_delivery_decision(name, prior_stages.get(name), origin=origin)
+
     plan: dict[str, list[tuple[Path, str]]] = {
         "01-需求分析": [],
         "02-概念设计": [],
@@ -1813,20 +2180,29 @@ def stage_deliverables(
         "04-论文与汇报": [],
     }
 
+    diag_decision = _decision("diagrams")
+    tbl_decision = _decision("tables")
+    sql_decision = _decision("sql", origin=oracle_origin)
+    ppt_decision = _decision("ppt", origin=ppt_origin)
+    typst_report_decision = _decision("typst", origin=report_origin)
+    typst_ppt_decision = _decision("typst", origin=ppt_origin)
+
     # 01-需求分析
     dfd_edx: Path | None = None
     dfd_levels: list[int] = []
-    if prior_stages and "diagrams" in prior_stages:
-        diag_details = prior_stages["diagrams"].get("details") or {}
-        fresh_dfd = (diag_details.get("fresh_edx") or {}).get("dfd") or []
-        if fresh_dfd:
-            cand = ws_root / fresh_dfd[0]
-            if cand.is_file():
-                dfd_edx = cand
-        dfd_levels = list(diag_details.get("dfd_levels") or [])
+    if prior_stages is not None:
+        if diag_decision == DECISION_DELIVER_FRESH:
+            diag_details = prior_stages["diagrams"].get("details") or {}
+            fresh_dfd = (diag_details.get("fresh_edx") or {}).get("dfd") or []
+            if fresh_dfd:
+                cand = ws_root / fresh_dfd[0]
+                if cand.is_file():
+                    dfd_edx = cand
+            dfd_levels = list(diag_details.get("dfd_levels") or [])
     else:
-        dfd_edx = pick_first_edx(diagrams_dir / "dfd", ("dfd_all_tabs.edx", "dfd_bundle.edx"))
-        dfd_levels = detect_dfd_levels_from_specs(ws_root, paths)
+        if discover_diagram_specs(ws_root, paths).dfd.has_specs:
+            dfd_edx = pick_first_edx(diagrams_dir / "dfd", ("dfd_all_tabs.edx", "dfd_bundle.edx"))
+            dfd_levels = detect_dfd_levels_from_specs(ws_root, paths)
 
     if dfd_edx:
         dfd_out_name = (
@@ -1838,49 +2214,156 @@ def stage_deliverables(
 
     dd_xlsx = tables_dir / "dd_tables.xlsx"
     if dd_xlsx.is_file():
-        if prior_stages and "tables" in prior_stages:
-            tbl_emitted = (prior_stages["tables"].get("details") or {}).get("emitted") or []
-            if any(Path(p).name == "dd_tables.xlsx" for p in tbl_emitted):
-                plan["01-需求分析"].append((dd_xlsx, "数据字典.xlsx"))
+        if prior_stages is not None:
+            if tbl_decision == DECISION_DELIVER_FRESH:
+                tbl_emitted = (prior_stages["tables"].get("details") or {}).get("emitted") or []
+                if any(Path(p).name == "dd_tables.xlsx" for p in tbl_emitted):
+                    plan["01-需求分析"].append((dd_xlsx, "数据字典.xlsx"))
         else:
-            plan["01-需求分析"].append((dd_xlsx, "数据字典.xlsx"))
+            dd_state, _ = inspect_dd_file(ws_root / paths["dd_file"])
+            if dd_state == "READY":
+                plan["01-需求分析"].append((dd_xlsx, "数据字典.xlsx"))
 
     # 02-概念设计
     er_dir = diagrams_dir / "er"
     if er_dir.is_dir():
-        er_global = er_dir / "er_global.edx"
-        if not er_global.is_file():
-            global_cands = sorted(
-                p for p in er_dir.iterdir()
-                if p.is_file() and p.suffix.lower() == ".edx" and "global" in p.stem.lower()
-            )
-            er_global = global_cands[0] if global_cands else er_global
-        if er_global.is_file():
-            plan["02-概念设计"].append((er_global, "全局E-R图.edx"))
-        for local_edx in sorted(er_dir.glob("er_local_*.edx")):
-            suffix = local_edx.stem[len("er_local_") :] or local_edx.stem
-            plan["02-概念设计"].append((local_edx, f"分E-R图_{suffix}.edx"))
+        if prior_stages is not None:
+            if diag_decision == DECISION_DELIVER_FRESH:
+                diag_details = prior_stages["diagrams"].get("details") or {}
+                fresh_er = [ws_root / p for p in ((diag_details.get("fresh_edx") or {}).get("er") or []) if (ws_root / p).is_file()]
+                er_global_cand = next((p for p in fresh_er if p.name == "er_global.edx"), None)
+                if er_global_cand is None:
+                    er_global_cand = next((p for p in fresh_er if "global" in p.stem.lower()), None)
+                if er_global_cand is None:
+                    er_global_cand = next((p for p in fresh_er if p.name == "er_bundle.edx"), None)
+                if er_global_cand is not None:
+                    plan["02-概念设计"].append((er_global_cand, "全局E-R图.edx"))
+                for local_edx in sorted(p for p in fresh_er if p.stem.startswith("er_local_")):
+                    suffix = local_edx.stem[len("er_local_") :] or local_edx.stem
+                    plan["02-概念设计"].append((local_edx, f"分E-R图_{suffix}.edx"))
+        else:
+            if discover_diagram_specs(ws_root, paths).er.has_specs:
+                er_global = er_dir / "er_global.edx"
+                if not er_global.is_file():
+                    global_cands = sorted(
+                        p for p in er_dir.iterdir()
+                        if p.is_file() and p.suffix.lower() == ".edx" and "global" in p.stem.lower()
+                    )
+                    if global_cands:
+                        er_global = global_cands[0]
+                    elif (er_dir / "er_bundle.edx").is_file():
+                        er_global = er_dir / "er_bundle.edx"
+                if er_global.is_file():
+                    plan["02-概念设计"].append((er_global, "全局E-R图.edx"))
+                for local_edx in sorted(er_dir.glob("er_local_*.edx")):
+                    suffix = local_edx.stem[len("er_local_") :] or local_edx.stem
+                    plan["02-概念设计"].append((local_edx, f"分E-R图_{suffix}.edx"))
 
-    # 03-Oracle实施
-    plan["03-Oracle实施"] = _collect_sql_deliverable_items(sql_dist_dir, encoding_mode)
+    # 03-Oracle实施 (P1-03 + P1-04: never reuse deleted sql/src/ dist, copy strictly by sql_manifest.json)
+    has_sql_src = sql_src_dir.is_dir() and any(p.is_file() for p in sql_src_dir.rglob("*.sql"))
+    if prior_stages is not None:
+        if sql_decision == DECISION_DELIVER_FRESH:
+            sql_emitted_raw = (prior_stages["sql"].get("details") or {}).get("emitted") or []
+            allowed_sql = {Path(str(p)).as_posix().lstrip("./") for p in sql_emitted_raw}
+            plan["03-Oracle实施"] = _collect_sql_deliverable_items(
+                sql_dist_dir,
+                encoding_mode,
+                allowed_emitted=allowed_sql,
+                ws_root=ws_root,
+            )
+        elif sql_decision == DECISION_DELIVER_IMPORTED:
+            plan["03-Oracle实施"] = _collect_sql_deliverable_items(
+                sql_dist_dir,
+                encoding_mode,
+                ws_root=ws_root,
+            )
+        else:
+            plan["03-Oracle实施"] = []
+    else:
+        if has_sql_src or oracle_origin == "imported":
+            plan["03-Oracle实施"] = _collect_sql_deliverable_items(
+                sql_dist_dir,
+                encoding_mode,
+                ws_root=ws_root,
+            )
+        else:
+            plan["03-Oracle实施"] = []
 
     # 04-论文与汇报
-    paper_pdf = pick_paper_pdf(report_dir)
+    paper_pdf: Path | None = None
+    if prior_stages is not None:
+        if typst_report_decision == DECISION_DELIVER_FRESH:
+            typ_emitted = (prior_stages["typst"].get("details") or {}).get("emitted") or []
+            report_prefix = Path(paths["report_dir"]).as_posix().rstrip("/") + "/"
+            cand_pdfs = [
+                ws_root / p
+                for p in typ_emitted
+                if p.lower().endswith(".pdf") and p.startswith(report_prefix) and (ws_root / p).is_file()
+            ]
+            if cand_pdfs:
+                custom = [p for p in cand_pdfs if p.name.lower() != "report.pdf"]
+                pool = custom if custom else cand_pdfs
+                pref = [p for p in pool if p.stem.lower().endswith("_report")]
+                paper_pdf = max(pref if pref else pool, key=lambda p: (p.stat().st_size, p.stat().st_mtime_ns))
+        elif typst_report_decision == DECISION_DELIVER_IMPORTED:
+            paper_pdf = pick_paper_pdf(report_dir)
+    else:
+        has_report_typ = bool(list_top_typ_files(report_dir))
+        if has_report_typ or report_origin == "imported":
+            paper_pdf = pick_paper_pdf(report_dir)
+
     if paper_pdf:
         plan["04-论文与汇报"].append((paper_pdf, "课程论文.pdf"))
-    pptx_file = pick_pptx_file(ppt_dir, ws_root / paths["ppt_out_file"])
+
+    pptx_file: Path | None = None
     pptx_pdf_source: str | None = None
+    if prior_stages is not None:
+        if ppt_decision == DECISION_DELIVER_FRESH:
+            ppt_emitted = (prior_stages["ppt"].get("details") or {}).get("emitted") or []
+            fresh_pptx = [
+                ws_root / p
+                for p in ppt_emitted
+                if p.lower().endswith(".pptx") and (ws_root / p).is_file()
+            ]
+            pptx_file = fresh_pptx[0] if fresh_pptx else None
+        elif ppt_decision == DECISION_DELIVER_IMPORTED:
+            pptx_file = pick_pptx_file(ppt_dir, ws_root / paths["ppt_out_file"])
+    else:
+        deck_state, _ = inspect_deck_file(ws_root / paths["ppt_deck_file"])
+        if deck_state == "READY" or ppt_origin == "imported":
+            pptx_file = pick_pptx_file(ppt_dir, ws_root / paths["ppt_out_file"])
+
     if pptx_file:
         plan["04-论文与汇报"].append((pptx_file, "答辩PPT.pptx"))
     else:
-        slides_pdf = pick_slides_pdf(ppt_dir)
+        slides_pdf: Path | None = None
+        if prior_stages is not None:
+            if typst_ppt_decision == DECISION_DELIVER_FRESH:
+                typ_emitted = (prior_stages["typst"].get("details") or {}).get("emitted") or []
+                ppt_prefix = Path(paths["ppt_dir"]).as_posix().rstrip("/") + "/"
+                cand_slides = [
+                    ws_root / p
+                    for p in typ_emitted
+                    if p.lower().endswith(".pdf") and p.startswith(ppt_prefix) and "slide" in Path(p).stem.lower() and (ws_root / p).is_file()
+                ]
+                if cand_slides:
+                    custom = [p for p in cand_slides if p.name.lower() != "slides.pdf"]
+                    slides_pdf = max(custom if custom else cand_slides, key=lambda p: (p.stat().st_size, p.stat().st_mtime_ns))
+            elif typst_ppt_decision == DECISION_DELIVER_IMPORTED:
+                slides_pdf = pick_slides_pdf(ppt_dir)
+        else:
+            # In --only deliverables mode, allow explicit typst slides PDFs when no PPTX is active
+            slides_pdf = pick_slides_pdf(ppt_dir)
+
         if slides_pdf:
             plan["04-论文与汇报"].append((slides_pdf, "答辩PPT.pdf"))
             pptx_pdf_source = "typst_slides"
 
     total_files = sum(len(items) for items in plan.values())
     if total_files == 0:
-        if deliv_root.is_dir() and has_managed_marker(deliv_root):
+        prev_res = _load_prev_manifest_strict(ws_root)
+        # T44 safety: do not delete existing 交付成品/ when historical manifest is missing/corrupt.
+        if prev_res.status is Status.PASS and deliv_root.is_dir() and has_managed_marker(deliv_root):
             safe_rmtree(deliv_root, ws_root, preserve_unmanaged=True)
         res = stage_result("deliverables", Status.SKIPPED, "No built submission artifacts ready yet")
         return DeliverablesCommit(ws_root=ws_root, deliv_root=deliv_root, deliv_rel=deliv_rel, stage=res)
@@ -1989,10 +2472,12 @@ def build_manifest_payload(
     build_id: str,
     encoding_mode: str,
     stages: list[dict[str, Any]],
+    config: CourseConfig | None = None,
 ) -> dict[str, Any]:
     """Construct a schema-valid ``build_manifest.json`` payload with full provenance."""
     ws_root = ws_dir.resolve()
     src_hashes = collect_src_hashes(ws_root, paths)
+    course_cfg_sha = compute_course_config_sha256(config)
     ppt_asset_src_map = {
         dst.resolve().relative_to(ws_root).as_posix(): src
         for src, dst in discover_ppt_asset_png_mappings(ws_root, paths)
@@ -2048,6 +2533,7 @@ def build_manifest_payload(
         "built_at": utc_now(),
         "service": oracle_cfg["service"],
         "dmp_file": oracle_cfg["dmp_file"],
+        "course_config_sha256": course_cfg_sha,
         "src_hashes": src_hashes,
         "dist_files": dist_files,
         "artifacts": artifacts,
@@ -2122,11 +2608,22 @@ def merge_stage_into_existing_manifest(
                 if k.startswith(prefix) and k.lower().endswith(".typ"):
                     merged_src[k] = v
     elif stage_name == "diagrams":
+        # P2-06 / T41: refresh ALL diagram spec hashes including external *_bundle.json files
+        diag_specs = discover_diagram_specs(ws_root, paths)
         prefixes = tuple(Path(paths[k]).as_posix().rstrip("/") + "/" for k in ("tfd_dir", "dfd_dir", "er_dir"))
-        merged_src = {k: v for k, v in merged_src.items() if not k.startswith(prefixes)}
-        for k, v in cur_src.items():
-            if k.startswith(prefixes):
-                merged_src[k] = v
+        ext_bundle_rels = {
+            (Path(paths[f"{m}_dir"]).parent / f"{m}_bundle.json").as_posix().lstrip("./")
+            for m in ("tfd", "dfd", "er")
+        }
+        cur_diag_rels = set(diag_specs.all_rel_paths(ws_root))
+        merged_src = {
+            k: v
+            for k, v in merged_src.items()
+            if not (k.startswith(prefixes) or k in ext_bundle_rels)
+        }
+        for rel in sorted(cur_diag_rels):
+            if rel in cur_src:
+                merged_src[rel] = cur_src[rel]
     elif stage_name == "tables":
         for key in ("dd_file", "relations_file"):
             rel = Path(paths[key]).as_posix().lstrip("./")

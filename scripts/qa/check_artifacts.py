@@ -52,13 +52,44 @@ def _check_tfd_paths(tfd_paths: list[Path]) -> tuple[int, list[Issue]]:
             issues.append(Issue("error", "TFD-JSON-INVALID", res.format_error()))
             continue
         raw = res.data
-        specs = raw.get("pages") if isinstance(raw, dict) and isinstance(raw.get("pages"), list) else [raw]
+        if isinstance(raw, dict) and "pages" in raw:
+            pages = raw.get("pages")
+            if not isinstance(pages, list) or len(pages) == 0:
+                issues.append(
+                    Issue(
+                        "error",
+                        "TFD-JSON-INVALID",
+                        f"{path.name}: 'pages' must be a non-empty array of TFD page specs",
+                        path.name,
+                    )
+                )
+                continue
+            specs = pages
+        else:
+            specs = [raw]
         for idx, spec in enumerate(specs, start=1):
             if not isinstance(spec, dict):
+                issues.append(
+                    Issue(
+                        "error",
+                        "TFD-JSON-INVALID",
+                        f"{path.name}#p{idx}: TFD page entry must be a JSON object",
+                        f"{path.name}#p{idx}",
+                    )
+                )
                 continue
             nodes = spec.get("nodes")
             flows = spec.get("flows")
             if not isinstance(nodes, list) or not isinstance(flows, list):
+                if isinstance(raw, dict) and "pages" in raw:
+                    issues.append(
+                        Issue(
+                            "error",
+                            "TFD-JSON-INVALID",
+                            f"{path.name}#p{idx}: TFD page must contain 'nodes' and 'flows' arrays",
+                            f"{path.name}#p{idx}",
+                        )
+                    )
                 continue
             page_count += 1
             page_label = str(spec.get("page_name") or spec.get("title") or f"{path.name}#p{idx}").strip()
