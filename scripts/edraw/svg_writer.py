@@ -157,7 +157,7 @@ def _render_node(node: NodeShape) -> str:
         parts.append("  " + _svg_text_lines(node.x, node.y, full_txt, font_px=font_px, bold=node.bold))
 
     elif node.kind == "dfd_store":
-        # Open right-ended rectangle with left ID compartment
+        # Open right-ended rectangle with optional textbook double-left-bar (||) + left ID compartment
         parts.append(
             f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
             f'fill="{node.fill}" stroke="none"/>'
@@ -166,26 +166,38 @@ def _render_node(node: NodeShape) -> str:
         parts.append(
             f'  <path d="{d}" fill="none" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
         )
-        if node.code:
-            id_w = max(28.0, min(42.0, w * node.header_ratio))
+        dup_bar = 6.0 if node.is_duplicate else 0.0
+        if node.is_duplicate:
             parts.append(
-                f'  <line x1="{_fmt(l + id_w)}" y1="{_fmt(t)}" x2="{_fmt(l + id_w)}" y2="{_fmt(t + h)}" '
+                f'  <line x1="{_fmt(l + dup_bar)}" y1="{_fmt(t)}" x2="{_fmt(l + dup_bar)}" y2="{_fmt(t + h)}" '
+                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+            )
+        if node.code:
+            id_w = max(28.0, min(42.0, (w - dup_bar) * node.header_ratio))
+            div_x = l + dup_bar + id_w
+            parts.append(
+                f'  <line x1="{_fmt(div_x)}" y1="{_fmt(t)}" x2="{_fmt(div_x)}" y2="{_fmt(t + h)}" '
                 f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.9)}"/>'
             )
             parts.append(
                 "  " + _svg_text_lines(
-                    l + id_w * 0.5, node.y, node.code,
+                    l + dup_bar + id_w * 0.5, node.y, node.code,
                     font_px=max(11.0, font_px - 1.0), bold=True,
                 )
             )
             parts.append(
                 "  " + _svg_text_lines(
-                    l + id_w + (w - id_w) * 0.5, node.y, node.label,
+                    div_x + (w - dup_bar - id_w) * 0.5, node.y, node.label,
                     font_px=font_px, bold=node.bold,
                 )
             )
         else:
-            parts.append("  " + _svg_text_lines(node.x, node.y, node.label, font_px=font_px, bold=node.bold))
+            parts.append(
+                "  " + _svg_text_lines(
+                    l + dup_bar + (w - dup_bar) * 0.5, node.y, node.label,
+                    font_px=font_px, bold=node.bold,
+                )
+            )
 
     elif node.kind == "dfd_boundary":
         parts.append(
@@ -383,6 +395,62 @@ def _render_node(node: NodeShape) -> str:
     return "\n".join(parts)
 
 
+def _edge_segments(edge: EdgeConnector) -> list[tuple[float, float, float, float, bool]]:
+    """Return orthogonal segments as (x0, y0, x1, y1, is_horiz)."""
+    segs: list[tuple[float, float, float, float, bool]] = []
+    pts = edge.points
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        if abs(y1 - y0) < 0.8 and abs(x1 - x0) >= 2.0:
+            segs.append((min(x0, x1), y0, max(x0, x1), y1, True))
+        elif abs(x1 - x0) < 0.8 and abs(y1 - y0) >= 2.0:
+            segs.append((x0, min(y0, y1), x1, max(y0, y1), False))
+    return segs
+
+
+def _render_edges_with_gaps(edges: list[EdgeConnector]) -> list[str]:
+    """Render edges in order, inserting crisp white gap-breaks strictly on the underpass wire at crossings."""
+    out: list[str] = []
+    seen_segs: list[tuple[float, float, float, float, bool, float]] = []
+    margin = 4.5  # Keep corners/arrowheads/CPoints intact
+    gap_half = 4.8
+
+    for edge in edges:
+        cur_segs = _edge_segments(edge)
+        # Draw surgical white gap masks strictly along earlier perpendicular segments crossed by this edge
+        for x0, y0, x1, y1, is_h in cur_segs:
+            for sx0, sy0, sx1, sy1, sis_h, s_sw in seen_segs:
+                if is_h == sis_h:
+                    continue
+                if is_h:
+                    # cur horizontal (y0, x0..x1) crosses earlier vertical (sx0, sy0..sy1)
+                    ix, iy = sx0, y0
+                    if (x0 + margin < ix < x1 - margin) and (sy0 + margin < iy < sy1 - margin):
+                        gy0 = max(sy0 + 2.0, iy - gap_half)
+                        gy1 = min(sy1 - 2.0, iy + gap_half)
+                        mask_w = max(4.2, s_sw + 2.8)
+                        out.append(
+                            f'<line x1="{_fmt(ix)}" y1="{_fmt(gy0)}" x2="{_fmt(ix)}" y2="{_fmt(gy1)}" '
+                            f'stroke="#FFFFFF" stroke-width="{_fmt(mask_w)}" stroke-linecap="butt"/>'
+                        )
+                else:
+                    # cur vertical (x0, y0..y1) crosses earlier horizontal (sx0..sx1, sy0)
+                    ix, iy = x0, sy0
+                    if (y0 + margin < iy < y1 - margin) and (sx0 + margin < ix < sx1 - margin):
+                        gx0 = max(sx0 + 2.0, ix - gap_half)
+                        gx1 = min(sx1 - 2.0, ix + gap_half)
+                        mask_w = max(4.2, s_sw + 2.8)
+                        out.append(
+                            f'<line x1="{_fmt(gx0)}" y1="{_fmt(iy)}" x2="{_fmt(gx1)}" y2="{_fmt(iy)}" '
+                            f'stroke="#FFFFFF" stroke-width="{_fmt(mask_w)}" stroke-linecap="butt"/>'
+                        )
+        out.append(_render_edge_line(edge))
+        for x0, y0, x1, y1, is_h in cur_segs:
+            seen_segs.append((x0, y0, x1, y1, is_h, edge.stroke_width))
+    return out
+
+
 def _render_edge_line(edge: EdgeConnector) -> str:
     pts_str = " ".join(f"{_fmt(x)},{_fmt(y)}" for x, y in edge.points)
     dash = ' stroke-dasharray="6,4"' if edge.dashed else ""
@@ -439,11 +507,11 @@ def build_svg(page: DiagramPage) -> str:
     backgrounds = [n for n in page.nodes if n.kind in bg_kinds]
     others = [n for n in page.nodes if n.kind not in bg_kinds]
 
-    # Layer order: boundaries & swimlanes -> shapes -> connector lines -> connector labels (always readable)
+    # Layer order: boundaries & swimlanes -> shapes -> connector lines (with white gap-breaks) -> labels
     parts = (
         [_render_node(n) for n in backgrounds]
         + [_render_node(n) for n in others]
-        + [_render_edge_line(e) for e in page.edges]
+        + _render_edges_with_gaps(page.edges)
         + [lbl for e in page.edges if (lbl := _render_edge_labels(e))]
     )
     body = "\n".join(parts)

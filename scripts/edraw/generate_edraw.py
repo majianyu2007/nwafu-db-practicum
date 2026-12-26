@@ -34,11 +34,17 @@ from model import DiagramPage
 from svg_writer import write_svg
 
 
-def _build_page(mode: str, page_spec: dict[str, Any], page_idx: int) -> DiagramPage:
+def _build_page(
+    mode: str,
+    page_spec: dict[str, Any],
+    page_idx: int,
+    *,
+    dup_stores: bool = True,
+) -> DiagramPage:
     effective_mode = str(page_spec.get("mode", mode)).strip().lower()
     id_start = 1000 + page_idx * 1000
     if effective_mode == "dfd":
-        return build_dfd_page(page_spec, id_start=id_start)
+        return build_dfd_page(page_spec, id_start=id_start, dup_stores=dup_stores)
     if effective_mode == "er":
         return build_er_page(page_spec, id_start=id_start)
     if effective_mode == "tfd":
@@ -81,6 +87,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Validate spec and print diagnostics without writing output files.",
     )
+    parser.add_argument(
+        "--no-dup-stores",
+        action="store_true",
+        help="Disable automatic textbook duplicate data stores (||) in DFD layouts.",
+    )
     args = parser.parse_args(argv)
 
     spec_path = Path(args.spec).expanduser()
@@ -102,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     all_warnings: list[str] = []
 
     for i, ps in enumerate(page_specs):
-        page = _build_page(args.mode, ps, i)
+        page = _build_page(args.mode, ps, i, dup_stores=not args.no_dup_stores)
         pages.append(page)
         for err in page.errors:
             all_errors.append(f"[{page.name}] {err}")

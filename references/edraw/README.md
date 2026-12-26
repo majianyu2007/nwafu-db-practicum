@@ -23,6 +23,9 @@ python3 scripts/edraw/generate_edraw.py --mode tfd --spec scripts/edraw/examples
 
 # 仅语义校验（--strict 将告警视为失败）
 python3 scripts/edraw/generate_edraw.py --mode dfd --spec my_dfd.json --validate-only --strict
+
+# 禁用自动重复数据存储（默认开启，用教材双左竖线 || 就近复制跨行共享存储）
+python3 scripts/edraw/generate_edraw.py --mode dfd --spec my_dfd.json --no-dup-stores --out-edx out/dfd.edx --out-svg out/dfd.svg
 ```
 
 **多页打包**：JSON 顶层写 `{"pages": [page1, page2, ...]}`（每页可设 `"mode": "dfd"|"er"|"tfd"`），输出单文件多页签 `.edx` 与 `<stem>_p1.svg`、`<stem>_p2.svg`...。课程至少需 **3 个核心业务**的 TFD。
@@ -35,13 +38,14 @@ python3 scripts/edraw/generate_edraw.py --mode dfd --spec my_dfd.json --validate
 |---|---|---|
 | `title` / `page_name` | 否 | 图标题 / 页签名称 |
 | `process_style` | 否 | `"rounded"`（默认）或 `"circle"` |
+| `duplicate_stores` | 否 | `true`（默认）：跨行/多加工共享存储自动生成教材双左竖线 `||` 重复副本（也可加 `--no-dup-stores` 全局关闭） |
 | `boundary` | 否 | 父加工虚线框：`{"id": "P0", "label": "P0 系统名"}` |
 | `externals` | 是 | `{"id": "E1", "name": "供应商", "side": "left\|right"}`（可选 `x`/`y`） |
 | `processes` | 是 | `{"id": "P1", "name": "采购管理"}`（可选 `x`/`y`） |
 | `stores` | 否 | `{"id": "S1", "name": "库存账目", "inside_boundary": true}`（可选 `x`/`y`） |
 | `flows` | 是 | `{"id": "F1", "from": "P1", "to": "E1", "label": "采购订货单"}`（可选 `bidirectional`, `dashed`） |
 
-自动拦截违反红线 1（两端均非 `P`）及悬空引用；告警黑洞/无源处理框（红线 3）。
+自动拦截违反红线 1（两端均非 `P`）及悬空引用；告警黑洞/无源处理框（红线 3）。连线采用独立正交轨道（最小间距 `16px`），SVG 预览在垂直交叉点自动绘制白色断口（crossing gap-break）以便逐线追踪；重复数据存储（`||`）在 `.edx` 与 `.svg` 中均同步渲染双左竖线符号并保持相同可见编号与名称。
 
 ### 3.2 `--mode er`
 

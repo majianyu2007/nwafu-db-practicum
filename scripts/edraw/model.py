@@ -63,6 +63,7 @@ class NodeShape:
     header_ratio: float = 0.30  # For dfd_process top band or dfd_store left compartment
     header_width: float = 0.0   # For tfd_lane left role header strip
     copies: int = 1             # For tfd_document multi-copy stack (1..3)
+    is_duplicate: bool = False  # For dfd_store textbook double-left-bar (||) duplicate instance
     cpoints: list[CPoint] = field(default_factory=list)
 
     @property

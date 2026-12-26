@@ -508,7 +508,7 @@ def _serialize_node(node: NodeShape) -> str:
             )
         )
     elif node.kind == "dfd_store":
-        # Fill background (no border) + open-right U-frame + left ID divider (Data Flow Model.edt)
+        # Fill background (no border) + open-right U-frame + optional duplicate bar (||) + left ID divider
         geoms.append(_rect_geometry(w, h, no_fill=False, no_line=True))
         geoms.append(
             "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
@@ -519,34 +519,44 @@ def _serialize_node(node: NodeShape) -> str:
             f'<LineTo JointType="0"><X>{_fmt(w)}</X><Y>{_fmt(h)}</Y></LineTo>'
             "</Geometry>"
         )
-        if node.code:
-            id_w = max(28.0, min(42.0, w * node.header_ratio))
+        dup_bar = 6.0 if node.is_duplicate else 0.0
+        if node.is_duplicate:
             geoms.append(
                 "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
                 "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
-                f'<MoveTo JointType="0"><X>{_fmt(id_w)}</X><Y>0</Y></MoveTo>'
-                f'<LineTo JointType="0"><X>{_fmt(id_w)}</X><Y>{_fmt(h)}</Y></LineTo>'
+                f'<MoveTo JointType="0"><X>{_fmt(dup_bar)}</X><Y>0</Y></MoveTo>'
+                f'<LineTo JointType="0"><X>{_fmt(dup_bar)}</X><Y>{_fmt(h)}</Y></LineTo>'
+                "</Geometry>"
+            )
+        if node.code:
+            id_w = max(28.0, min(42.0, (w - dup_bar) * node.header_ratio))
+            div_x = dup_bar + id_w
+            geoms.append(
+                "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
+                "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
+                f'<MoveTo JointType="0"><X>{_fmt(div_x)}</X><Y>0</Y></MoveTo>'
+                f'<LineTo JointType="0"><X>{_fmt(div_x)}</X><Y>{_fmt(h)}</Y></LineTo>'
                 "</Geometry>"
             )
             texts.append(
                 _text_block_xml(
                     1, node.code, width=id_w - 4, height=h - 4,
-                    gpin_x=id_w * 0.5, gpin_y=h * 0.5,
+                    gpin_x=dup_bar + id_w * 0.5, gpin_y=h * 0.5,
                     font_pt=max(9.0, node.font_size - 0.5), bold=True, color="#0F172A",
                 )
             )
             texts.append(
                 _text_block_xml(
-                    2, node.label, width=w - id_w - 8, height=h - 4,
-                    gpin_x=id_w + (w - id_w) * 0.5, gpin_y=h * 0.5,
+                    2, node.label, width=w - div_x - 8, height=h - 4,
+                    gpin_x=div_x + (w - div_x) * 0.5, gpin_y=h * 0.5,
                     font_pt=node.font_size, bold=node.bold, color="#0F172A",
                 )
             )
         else:
             texts.append(
                 _text_block_xml(
-                    1, node.label, width=w - 10, height=h - 4,
-                    gpin_x=w * 0.5, gpin_y=h * 0.5,
+                    1, node.label, width=w - dup_bar - 10, height=h - 4,
+                    gpin_x=dup_bar + (w - dup_bar) * 0.5, gpin_y=h * 0.5,
                     font_pt=node.font_size, bold=node.bold, color="#0F172A",
                 )
             )
