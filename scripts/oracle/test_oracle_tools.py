@@ -42,13 +42,14 @@ class TestOracleValidatorPositive(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "bundle"
             files = init_bundle(out_dir, "orcl", "campus.dmp")
-            self.assertEqual(len(files), 7)
+            self.assertEqual(len(files), 8)
             expected = {
                 "01_schema.sql",
                 "02_data.sql",
                 "03_objects.sql",
                 "04_verify.sql",
                 "run_all.sql",
+                "run_windows_sqlplus.bat",
                 "exp_backup.bat",
                 "imp_restore.bat",
             }
@@ -69,15 +70,21 @@ class TestOracleValidatorPositive(unittest.TestCase):
             self.assertEqual(data["summary"]["row_counts"]["LAB_LOAN"], 10)
             self.assertEqual(data["summary"]["missing_categories"], [])
 
-            # Check run_all.sql and exp/imp templates
+            # Check run_all.sql and Windows .bat templates
             run_all = (out_dir / "run_all.sql").read_text(encoding="utf-8")
-            for needle in ("SET DEFINE OFF", "SET SERVEROUTPUT ON", "SPOOL", "@01_schema.sql", "@04_verify.sql", "SHOW ERRORS"):
+            for needle in ("SET DEFINE OFF", "SET SERVEROUTPUT ON", "SPOOL", "@01_schema.sql", "@04_verify.sql", "SHOW ERRORS", "NLS_LANG"):
                 self.assertIn(needle, run_all)
-            exp_bat = (out_dir / "exp_backup.bat").read_text(encoding="utf-8")
-            imp_bat = (out_dir / "imp_restore.bat").read_text(encoding="utf-8")
-            self.assertIn("<user>/<pass>@orcl", exp_bat)
+            for bat_name in ("run_windows_sqlplus.bat", "exp_backup.bat", "imp_restore.bat"):
+                raw_bat = (out_dir / bat_name).read_bytes()
+                bat_text = raw_bat.decode("ascii")
+                self.assertIn(b"\r\n", raw_bat)
+                self.assertNotIn(b"\n", raw_bat.replace(b"\r\n", b""))
+                self.assertIn("chcp 65001 >nul", bat_text)
+                self.assertIn("set NLS_LANG=SIMPLIFIED CHINESE_CHINA.AL32UTF8", bat_text)
+                self.assertIn("<user>/<pass>@orcl", bat_text)
+            exp_bat = (out_dir / "exp_backup.bat").read_text(encoding="ascii")
+            imp_bat = (out_dir / "imp_restore.bat").read_text(encoding="ascii")
             self.assertIn("owner=<user>", exp_bat)
-            self.assertIn("<user>/<pass>@orcl", imp_bat)
             self.assertIn("full=y ignore=y", imp_bat)
 
     def test_insert_all_row_counting(self) -> None:
@@ -399,7 +406,243 @@ class TestOraclePackager(unittest.TestCase):
             # Allowed with --force
             written_f, _report_f, code_f = package_from_dir(dirty, base / "dirty_out", "orcl", "x.dmp", force=True)
             self.assertEqual(code_f, 0)
-            self.assertEqual(len(written_f), 7)
+            self.assertEqual(len(written_f), 8)
+
+
+class TestOracleEncoding(unittest.TestCase):
+    def _make_chinese_src(self, src: Path, extra_memo: str = "正常仪器设备") -> None:
+        src.mkdir(parents=True, exist_ok=True)
+        _write(
+            src,
+            "01_schema.sql",
+            """-- Encoding: UTF-8 (AL32UTF8)
+SET DEFINE OFF;
+CREATE TABLE lab_device (
+    dev_id   CHAR(6)       CONSTRAINT pk_lab_device PRIMARY KEY,
+    dev_name VARCHAR2(80)  CONSTRAINT nn_dev_name NOT NULL,
+    memo     VARCHAR2(120)
+);
+""",
+        )
+        rows = "\n".join(
+            f"INSERT INTO lab_device (dev_id, dev_name, memo) VALUES ('DV{i:04d}', '示波器第{i}号机', '{extra_memo}-{i}');"
+            for i in range(1, 11)
+        )
+        _write(
+            src,
+            "02_data.sql",
+            f"""-- Encoding: UTF-8 (AL32UTF8)
+SET DEFINE OFF;
+{rows}
+COMMIT;
+""",
+        )
+        _write(
+            src,
+            "03_objects.sql",
+            """-- Encoding: UTF-8 (AL32UTF8)
+SET DEFINE OFF;
+CREATE INDEX idx_lab_device_name ON lab_device (dev_name);
+CREATE OR REPLACE VIEW v_lab_device AS SELECT dev_id, dev_name FROM lab_device;
+CREATE OR REPLACE PROCEDURE sp_ping(p_cnt OUT NUMBER) AS
+BEGIN
+    SELECT COUNT(*) INTO p_cnt FROM lab_device;
+END sp_ping;
+/
+CREATE OR REPLACE TRIGGER trg_lab_device_bi
+BEFORE INSERT ON lab_device
+FOR EACH ROW
+BEGIN
+    IF :NEW.memo IS NULL THEN
+        :NEW.memo := '无备注';
+    END IF;
+END trg_lab_device_bi;
+/
+""",
+        )
+        _write(
+            src,
+            "04_verify.sql",
+            """-- Encoding: UTF-8 (AL32UTF8)
+SET DEFINE OFF;
+SELECT COUNT(*) FROM lab_device;
+""",
+        )
+
+    def test_encoding_utf8_utf8bom_gbk_and_both_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src = base / "src"
+            self._make_chinese_src(src, extra_memo="陕西杨陵农林实验室")
+
+            # 1. utf8
+            out_utf8 = base / "out_utf8"
+            r_utf8 = subprocess.run(
+                [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_utf8), "--encoding", "utf8", "--strict"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_utf8.returncode, 0, r_utf8.stderr)
+            raw_data_utf8 = (out_utf8 / "02_data.sql").read_bytes()
+            self.assertFalse(raw_data_utf8.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r\n", raw_data_utf8)
+            self.assertIn("陕西杨陵农林实验室", raw_data_utf8.decode("utf-8"))
+            self.assertEqual(validate_paths([str(out_utf8)], check_bundle=True)["summary"]["warning_count"], 0)
+
+            # 2. utf8-bom
+            out_bom = base / "out_bom"
+            r_bom = subprocess.run(
+                [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_bom), "--encoding", "utf8-bom", "--strict"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_bom.returncode, 0, r_bom.stderr)
+            for sql_name in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql", "run_all.sql"):
+                raw = (out_bom / sql_name).read_bytes()
+                self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), f"Missing BOM in {sql_name}")
+            self.assertIn("示波器第10号机", (out_bom / "02_data.sql").read_bytes().decode("utf-8-sig"))
+            val_bom = validate_paths([str(out_bom)], check_bundle=True)
+            self.assertEqual(val_bom["summary"]["error_count"], 0, val_bom["issues"])
+            self.assertEqual(val_bom["summary"]["warning_count"], 0, val_bom["issues"])
+            self.assertEqual(val_bom["summary"]["row_counts"]["LAB_DEVICE"], 10)
+
+            # 3. gbk
+            out_gbk = base / "out_gbk"
+            r_gbk = subprocess.run(
+                [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_gbk), "--encoding", "gbk", "--strict"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_gbk.returncode, 0, r_gbk.stderr)
+            raw_gbk = (out_gbk / "02_data.sql").read_bytes()
+            self.assertIn(b"\r\n", raw_gbk)
+            self.assertNotIn(b"\n", raw_gbk.replace(b"\r\n", b""))
+            self.assertIn("陕西杨陵农林实验室", raw_gbk.decode("gbk", errors="strict"))
+            for bat_name in ("run_windows_sqlplus.bat", "exp_backup.bat", "imp_restore.bat"):
+                raw_bat = (out_gbk / bat_name).read_bytes()
+                bat_text = raw_bat.decode("ascii")
+                self.assertIn(b"\r\n", raw_bat)
+                self.assertNotIn(b"\n", raw_bat.replace(b"\r\n", b""))
+                self.assertIn("chcp 936 >nul", bat_text)
+                self.assertIn("set NLS_LANG=SIMPLIFIED CHINESE_CHINA.ZHS16GBK", bat_text)
+                self.assertIn("<user>/<pass>@orcl", bat_text)
+            val_gbk = validate_paths([str(out_gbk)], check_bundle=True)
+            self.assertEqual(val_gbk["summary"]["error_count"], 0, val_gbk["issues"])
+            self.assertIn("ORC-E02", _codes(val_gbk))
+
+            # 4. both
+            out_both = base / "out_both"
+            r_both = subprocess.run(
+                [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_both), "--encoding", "both", "--strict", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_both.returncode, 0, r_both.stderr)
+            payload = json.loads(r_both.stdout)
+            self.assertEqual(payload["encoding"], "both")
+            self.assertEqual(len(payload["files"]), 16)
+            primary_text = (out_both / "02_data.sql").read_bytes().decode("utf-8", errors="strict")
+            mirror_bytes = (out_both / "gbk" / "02_data.sql").read_bytes()
+            self.assertIn(b"\r\n", mirror_bytes)
+            self.assertNotIn(b"\n", mirror_bytes.replace(b"\r\n", b""))
+            mirror_text = mirror_bytes.decode("gbk", errors="strict")
+            self.assertEqual(primary_text, mirror_text.replace("\r\n", "\n"))
+            self.assertIn("AL32UTF8", (out_both / "run_windows_sqlplus.bat").read_text(encoding="ascii"))
+            self.assertIn("ZHS16GBK", (out_both / "gbk" / "run_windows_sqlplus.bat").read_text(encoding="ascii"))
+
+            # Validating parent dir does not double-count or emit mixed-encoding noise
+            val_both = validate_paths([str(out_both)], check_bundle=True)
+            self.assertEqual(val_both["summary"]["error_count"], 0, val_both["issues"])
+            self.assertEqual(val_both["summary"]["warning_count"], 0, val_both["issues"])
+            self.assertEqual(val_both["summary"]["row_counts"]["LAB_DEVICE"], 10)
+            self.assertEqual(len(val_both["summary"]["mirror_files"]), 5)
+
+            # Corrupting a gbk/ mirror file is still caught as ORC-E01
+            (out_both / "gbk" / "02_data.sql").write_bytes(b"-- broken \xff\xfe\r\n")
+            val_corrupt = validate_paths([str(out_both)], check_bundle=True)
+            self.assertIn("ORC-E01", _codes(val_corrupt))
+
+    def test_gbk_rejects_unencodable_emoji_loudly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src = base / "emoji_src"
+            self._make_chinese_src(src, extra_memo="实验设备🚀测试")
+
+            for mode in ("gbk", "both"):
+                out_dir = base / f"out_{mode}"
+                proc = subprocess.run(
+                    [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_dir), "--encoding", mode],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("U+1F680", proc.stderr)
+                self.assertIn("02_data.sql", proc.stderr)
+                self.assertFalse(out_dir.exists(), f"{out_dir} should not be created on GBK encoding failure")
+
+    def test_validator_detects_garble_mixed_encoding_and_missing_nls_lang(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+
+            # U+FFFD replacement char -> ORC-E01
+            garbled = _write(base, "garbled.sql", "SET DEFINE OFF;\nSELECT '乱码\ufffd字符' FROM dual;\n")
+            r_garble = validate_paths([str(garbled)], check_bundle=False)
+            self.assertIn("ORC-E01", _codes(r_garble))
+            e01 = [i for i in r_garble["issues"] if i["code"] == "ORC-E01"][0]
+            self.assertEqual(e01["line"], 2)
+
+            # Invalid raw bytes -> ORC-E01
+            bad_bytes = base / "bad_bytes.sql"
+            bad_bytes.write_bytes(b"SET DEFINE OFF;\nSELECT '\xff\xfe' FROM dual;\n")
+            r_bytes = validate_paths([str(bad_bytes)], check_bundle=False)
+            self.assertIn("ORC-E01", _codes(r_bytes))
+
+            # Mixed encoding (UTF-8 + GBK in same dir) -> ORC-E02 + ORC-E03
+            mixed_dir = base / "mixed"
+            mixed_dir.mkdir()
+            (mixed_dir / "a.sql").write_text("SET DEFINE OFF;\n-- UTF-8\nSELECT '中文甲' FROM dual;\n", encoding="utf-8")
+            (mixed_dir / "b.sql").write_bytes("SET DEFINE OFF;\nSELECT '中文乙' FROM dual;\n".encode("gbk"))
+            r_mixed = validate_paths([str(mixed_dir)], check_bundle=True)
+            mixed_codes = _codes(r_mixed)
+            self.assertIn("ORC-E02", mixed_codes)
+            self.assertIn("ORC-E03", mixed_codes)
+
+            # Chinese text without NLS_LANG / encoding note -> ORC-E04
+            no_note_dir = base / "no_note"
+            _write(no_note_dir, "data.sql", "SET DEFINE OFF;\nSELECT '西北农林科技大学' FROM dual;\n")
+            r_no_note = validate_paths([str(no_note_dir)], check_bundle=True)
+            self.assertIn("ORC-E04", _codes(r_no_note))
+
+            # Adding sibling run_windows_sqlplus.bat with NLS_LANG clears ORC-E04
+            (no_note_dir / "run_windows_sqlplus.bat").write_text(
+                "@echo off\r\nchcp 65001 >nul\r\nset NLS_LANG=SIMPLIFIED CHINESE_CHINA.AL32UTF8\r\n",
+                encoding="ascii",
+            )
+            r_with_bat = validate_paths([str(no_note_dir)], check_bundle=True)
+            self.assertNotIn("ORC-E04", _codes(r_with_bat))
+
+    def test_from_dir_reads_gbk_source_without_mojibake(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src = base / "gbk_src"
+            self._make_chinese_src(src, extra_memo="机房导入中文")
+            # Re-encode all source files as GBK
+            for p in src.glob("*.sql"):
+                text = p.read_text(encoding="utf-8")
+                p.write_bytes(text.encode("gbk"))
+
+            out = base / "repackaged"
+            written, _report, code = package_from_dir(src, out, "orcl", "backup.dmp", encoding="both")
+            self.assertEqual(code, 0)
+            self.assertEqual(len(written), 16)
+            self.assertIn("机房导入中文", (out / "02_data.sql").read_text(encoding="utf-8"))
+            self.assertIn("机房导入中文", (out / "gbk" / "02_data.sql").read_bytes().decode("gbk"))
+            self.assertNotIn("\ufffd", (out / "02_data.sql").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

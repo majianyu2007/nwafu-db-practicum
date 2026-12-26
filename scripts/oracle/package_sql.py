@@ -2,13 +2,20 @@
 """Zero-dependency Oracle 19c + PL/SQL Developer step-by-step SQL packager.
 
 Produces a clean, Command Window / SQL*Plus ready bundle:
-  - 01_schema.sql      (tables & named integrity constraints)
-  - 02_data.sql        (seed data with SET DEFINE OFF, TO_DATE, explicit COMMIT)
-  - 03_objects.sql     (indexes, views, procedures, functions, triggers, packages)
-  - 04_verify.sql      (row-count, object-status, query, procedure & constraint checks)
-  - run_all.sql        (master runner with SET DEFINE OFF, SERVEROUTPUT ON, SPOOL, SHOW ERRORS)
-  - exp_backup.bat     (exp template matching references/official-docs/oracle-import-export.md)
-  - imp_restore.bat    (imp template matching references/official-docs/oracle-import-export.md)
+  - 01_schema.sql          (tables & named integrity constraints)
+  - 02_data.sql            (seed data with SET DEFINE OFF, TO_DATE, explicit COMMIT)
+  - 03_objects.sql         (indexes, views, procedures, functions, triggers, packages)
+  - 04_verify.sql          (row-count, object-status, query, procedure & constraint checks)
+  - run_all.sql            (master runner with SET DEFINE OFF, SERVEROUTPUT ON, SPOOL, SHOW ERRORS)
+  - run_windows_sqlplus.bat (pure ASCII/CRLF Windows runner setting chcp + NLS_LANG)
+  - exp_backup.bat         (exp template with chcp + NLS_LANG matching oracle-import-export.md)
+  - imp_restore.bat        (imp template with chcp + NLS_LANG matching oracle-import-export.md)
+
+Encoding modes (--encoding):
+  utf8      UTF-8 SQL files (LF) + AL32UTF8 Windows .bat runners (default).
+  utf8-bom  UTF-8 with BOM SQL files (LF) + AL32UTF8 Windows .bat runners.
+  gbk       Strict lossless GBK SQL files (CRLF) + ZHS16GBK Windows .bat runners.
+  both      Primary UTF-8 bundle in <out-dir> + verified lossless GBK/CRLF mirror in <out-dir>/gbk/.
 
 Modes:
   --init --out-dir DIR       Generate a ready-to-run skeleton bundle passing --strict validation.
@@ -27,7 +34,33 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from validate_oracle_sql import _scan_sql, validate_paths
+from validate_oracle_sql import _scan_sql, read_sql_file, validate_paths
+
+VALID_ENCODINGS = ("utf8", "utf8-bom", "gbk", "both")
+
+ENCODING_SPECS = {
+    "utf8": {
+        "python_encoding": "utf-8",
+        "newline": "\n",
+        "chcp": "65001",
+        "nls_lang": "SIMPLIFIED CHINESE_CHINA.AL32UTF8",
+        "label": "UTF-8 (AL32UTF8)",
+    },
+    "utf8-bom": {
+        "python_encoding": "utf-8-sig",
+        "newline": "\n",
+        "chcp": "65001",
+        "nls_lang": "SIMPLIFIED CHINESE_CHINA.AL32UTF8",
+        "label": "UTF-8-BOM (AL32UTF8)",
+    },
+    "gbk": {
+        "python_encoding": "gbk",
+        "newline": "\r\n",
+        "chcp": "936",
+        "nls_lang": "SIMPLIFIED CHINESE_CHINA.ZHS16GBK",
+        "label": "GBK (ZHS16GBK, CRLF)",
+    },
+}
 
 SKELETON_01_SCHEMA = """-- =====================================================================
 -- 01_schema.sql : Tables & Integrity Constraints (Oracle 19c)
@@ -208,9 +241,11 @@ END;
 """
 
 
-def _render_run_all() -> str:
-    return """-- =====================================================================
+def _render_run_all(variant: str = "utf8") -> str:
+    spec = ENCODING_SPECS[variant]
+    return f"""-- =====================================================================
 -- run_all.sql : PL/SQL Developer Command Window / SQL*Plus Master Script
+-- Encoding: {spec['label']} | Windows: chcp {spec['chcp']} & set NLS_LANG={spec['nls_lang']}
 -- Usage in Command Window: @run_all.sql
 -- =====================================================================
 SET DEFINE OFF;
@@ -240,9 +275,28 @@ PROMPT === Done. Inspect run_all.log for full execution output. ===
 """
 
 
-def _render_exp_bat(service: str, dmp_name: str) -> str:
+def _render_run_windows_bat(service: str, variant: str = "utf8") -> str:
+    spec = ENCODING_SPECS[variant]
     return f"""@echo off
-chcp 65001 >nul
+chcp {spec['chcp']} >nul
+set NLS_LANG={spec['nls_lang']}
+REM Oracle 19c SQL*Plus Windows runner ({spec['label']})
+REM Replace <user>/<pass>@{service} with your own credentials before running. Never commit real passwords!
+
+pushd "%~dp0"
+sqlplus <user>/<pass>@{service} @run_all.sql
+popd
+echo.
+echo Done. Inspect run_all.log for full execution output.
+pause
+"""
+
+
+def _render_exp_bat(service: str, dmp_name: str, variant: str = "utf8") -> str:
+    spec = ENCODING_SPECS[variant]
+    return f"""@echo off
+chcp {spec['chcp']} >nul
+set NLS_LANG={spec['nls_lang']}
 REM Oracle 19c user-mode backup script (matches references/official-docs/oracle-import-export.md)
 REM Replace <user>/<pass>@{service} with your own credentials before running. Never commit real passwords!
 
@@ -258,9 +312,11 @@ pause
 """
 
 
-def _render_imp_bat(service: str, dmp_name: str) -> str:
+def _render_imp_bat(service: str, dmp_name: str, variant: str = "utf8") -> str:
+    spec = ENCODING_SPECS[variant]
     return f"""@echo off
-chcp 65001 >nul
+chcp {spec['chcp']} >nul
+set NLS_LANG={spec['nls_lang']}
 REM Oracle 19c cross-user restore script (matches references/official-docs/oracle-import-export.md)
 REM Replace <user>/<pass>@{service} with the target schema credentials before running.
 REM Equivalent to answering "yes" at interactive step 6 (ignore=y) and step 9 (full=y).
@@ -272,6 +328,58 @@ echo.
 echo Note: "exported by <source_user>" and charset conversion warnings are normal on cross-user import.
 pause
 """
+
+
+def _normalize_lf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _find_gbk_unencodable(text: str, label: str, limit: int = 20) -> list[str]:
+    """Return human-readable diagnostics for characters that cannot be encoded in GBK."""
+    hits: list[str] = []
+    for line_no, line in enumerate(_normalize_lf(text).split("\n"), start=1):
+        for col_no, ch in enumerate(line, start=1):
+            try:
+                ch.encode("gbk", errors="strict")
+            except UnicodeEncodeError:
+                hits.append(f"{label}:{line_no}:{col_no} U+{ord(ch):04X} ({ch!r})")
+                if len(hits) >= limit:
+                    return hits
+    return hits
+
+
+def _encode_sql_bytes(text: str, variant: str, label: str) -> bytes:
+    """Encode SQL text strictly using target variant and verify lossless round-trip."""
+    spec = ENCODING_SPECS[variant]
+    lf_text = _normalize_lf(text)
+    out_text = lf_text.replace("\n", spec["newline"])
+    py_enc = spec["python_encoding"]
+
+    if variant == "gbk":
+        bad = _find_gbk_unencodable(lf_text, label)
+        if bad:
+            detail = "; ".join(bad)
+            raise ValueError(
+                f"Cannot encode SQL into lossless GBK (ZHS16GBK): unencodable character(s) found: {detail}. "
+                "Remove unsupported emoji/symbols or use --encoding utf8 / utf8-bom."
+            )
+
+    raw = out_text.encode(py_enc, errors="strict")
+    round_trip = raw.decode(py_enc, errors="strict")
+    if round_trip != out_text:
+        raise ValueError(f"Lossless {py_enc} round-trip verification failed for {label}.")
+    return raw
+
+
+def _encode_bat_bytes(text: str, label: str) -> bytes:
+    """Encode Windows .bat runner strictly as pure ASCII with CRLF line endings."""
+    crlf_text = _normalize_lf(text).replace("\n", "\r\n")
+    try:
+        return crlf_text.encode("ascii", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"Windows batch script {label} must be pure ASCII; invalid char at offset {exc.start}: {exc.object[exc.start]!r}"
+        ) from exc
 
 
 def _classify_file(path: Path) -> str:
@@ -287,7 +395,7 @@ def _classify_file(path: Path) -> str:
         return "01_schema.sql"
 
     # Fallback: inspect SQL content
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text, _enc, _issues = read_sql_file(path)
     masked, _raw_nc, _lits = _scan_sql(text)
     scores = {
         "01_schema.sql": len(re.findall(r"\b(?:CREATE\s+(?:GLOBAL\s+TEMPORARY\s+)?TABLE|ALTER\s+TABLE|DROP\s+TABLE)\b", masked, flags=re.IGNORECASE)),
@@ -301,34 +409,67 @@ def _classify_file(path: Path) -> str:
     return best
 
 
-def _write_bundle(out_dir: Path, contents: dict[str, str], service: str, dmp_name: str) -> list[str]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    written: list[str] = []
+def _prepare_variant_payload(
+    contents: dict[str, str],
+    service: str,
+    dmp_name: str,
+    variant: str,
+    prefix: str = "",
+) -> dict[str, bytes]:
+    """Encode all SQL and BAT files in memory before touching disk (atomic failure on GBK errors)."""
+    encoded: dict[str, bytes] = {}
     for name in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql"):
-        p = out_dir / name
-        p.write_text(contents[name], encoding="utf-8")
-        written.append(str(p))
+        encoded[name] = _encode_sql_bytes(contents[name], variant, f"{prefix}{name}")
 
-    extras = {
-        "run_all.sql": _render_run_all(),
-        "exp_backup.bat": _render_exp_bat(service, dmp_name),
-        "imp_restore.bat": _render_imp_bat(service, dmp_name),
-    }
-    for name, body in extras.items():
-        p = out_dir / name
-        p.write_text(body, encoding="utf-8")
-        written.append(str(p))
+    encoded["run_all.sql"] = _encode_sql_bytes(_render_run_all(variant), variant, f"{prefix}run_all.sql")
+    for name, body in (
+        ("run_windows_sqlplus.bat", _render_run_windows_bat(service, variant)),
+        ("exp_backup.bat", _render_exp_bat(service, dmp_name, variant)),
+        ("imp_restore.bat", _render_imp_bat(service, dmp_name, variant)),
+    ):
+        encoded[name] = _encode_bat_bytes(body, f"{prefix}{name}")
+    return encoded
+
+
+def _write_bundle(
+    out_dir: Path,
+    contents: dict[str, str],
+    service: str,
+    dmp_name: str,
+    encoding: str = "utf8",
+) -> list[str]:
+    if encoding not in VALID_ENCODINGS:
+        raise ValueError(f"Unsupported encoding '{encoding}'. Choose from: {', '.join(VALID_ENCODINGS)}")
+
+    # Prepare and validate ALL output bytes before creating/writing files
+    if encoding == "both":
+        targets: list[tuple[Path, dict[str, bytes]]] = [
+            (out_dir, _prepare_variant_payload(contents, service, dmp_name, "utf8", prefix="")),
+            (out_dir / "gbk", _prepare_variant_payload(contents, service, dmp_name, "gbk", prefix="gbk/")),
+        ]
+    else:
+        targets = [
+            (out_dir, _prepare_variant_payload(contents, service, dmp_name, encoding, prefix="")),
+        ]
+
+    written: list[str] = []
+    for target_dir, payload in targets:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name, raw in payload.items():
+            p = target_dir / name
+            p.write_bytes(raw)
+            written.append(str(p))
     return written
 
 
-def init_bundle(out_dir: Path, service: str, dmp_name: str) -> list[str]:
+def init_bundle(out_dir: Path, service: str, dmp_name: str, encoding: str = "utf8") -> list[str]:
     contents = {
         "01_schema.sql": SKELETON_01_SCHEMA,
         "02_data.sql": SKELETON_02_DATA,
         "03_objects.sql": SKELETON_03_OBJECTS,
         "04_verify.sql": SKELETON_04_VERIFY,
     }
-    return _write_bundle(out_dir, contents, service, dmp_name)
+    return _write_bundle(out_dir, contents, service, dmp_name, encoding=encoding)
 
 
 def package_from_dir(
@@ -339,7 +480,10 @@ def package_from_dir(
     strict: bool = False,
     force: bool = False,
     skip_validate: bool = False,
+    encoding: str = "utf8",
 ) -> tuple[list[str], dict[str, object] | None, int]:
+    if encoding not in VALID_ENCODINGS:
+        raise ValueError(f"Unsupported encoding '{encoding}'. Choose from: {', '.join(VALID_ENCODINGS)}")
     if not src_dir.is_dir():
         raise FileNotFoundError(f"Source directory not found: {src_dir}")
 
@@ -370,7 +514,8 @@ def package_from_dir(
     for p in sql_files:
         target = _classify_file(p)
         rel = p.relative_to(src_dir)
-        text = p.read_text(encoding="utf-8", errors="replace").rstrip()
+        text, _enc, _issues = read_sql_file(p)
+        text = _normalize_lf(text).rstrip()
         buckets[target].append(f"-- Source: {rel}\n{text}\n")
 
     contents: dict[str, str] = {}
@@ -387,7 +532,7 @@ def package_from_dir(
         else:
             contents[name] = f"{headers[name]}\n-- (No source statements assigned to this step.)\n"
 
-    written = _write_bundle(out_dir, contents, service, dmp_name)
+    written = _write_bundle(out_dir, contents, service, dmp_name, encoding=encoding)
     return written, report, 0
 
 
@@ -421,6 +566,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Backup .dmp filename in exp/imp templates (default: practicum_backup.dmp).",
     )
     parser.add_argument(
+        "--encoding",
+        choices=VALID_ENCODINGS,
+        default="utf8",
+        help="Output SQL encoding mode: utf8 (default), utf8-bom, gbk (CRLF), or both (UTF-8 + gbk/ mirror).",
+    )
+    parser.add_argument(
         "--strict",
         action="store_true",
         help="Refuse packaging if validation warnings are present (unless --force).",
@@ -445,12 +596,17 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.out_dir).expanduser()
     try:
         if args.init:
-            written = init_bundle(out_dir, args.service, args.dmp_file)
-            payload = {"mode": "init", "out_dir": str(out_dir), "files": written}
+            written = init_bundle(out_dir, args.service, args.dmp_file, encoding=args.encoding)
+            payload = {
+                "mode": "init",
+                "out_dir": str(out_dir),
+                "encoding": args.encoding,
+                "files": written,
+            }
             if args.json:
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
             else:
-                print(f"Initialized Oracle 19c SQL bundle in {out_dir} ({len(written)} files):")
+                print(f"Initialized Oracle 19c SQL bundle in {out_dir} [{args.encoding}] ({len(written)} files):")
                 for f in written:
                     print(f"  - {f}")
             return 0
@@ -464,11 +620,13 @@ def main(argv: list[str] | None = None) -> int:
             strict=args.strict,
             force=args.force,
             skip_validate=args.skip_validate,
+            encoding=args.encoding,
         )
         payload = {
             "mode": "from-dir",
             "src_dir": str(src_dir),
             "out_dir": str(out_dir),
+            "encoding": args.encoding,
             "files": written,
             "validation": report,
         }
@@ -488,7 +646,7 @@ def main(argv: list[str] | None = None) -> int:
                             file=sys.stderr,
                         )
             else:
-                print(f"Packaged Oracle 19c SQL bundle into {out_dir} ({len(written)} files):")
+                print(f"Packaged Oracle 19c SQL bundle into {out_dir} [{args.encoding}] ({len(written)} files):")
                 for f in written:
                     print(f"  - {f}")
         return code

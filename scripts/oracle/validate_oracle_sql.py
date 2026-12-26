@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import re
 import sys
@@ -60,6 +61,82 @@ DUMMY_LITERALS = {
 }
 
 RE_TOKEN = re.compile(r'"[^"]*"|[A-Za-z_][A-Za-z0-9_$#]*|[0-9]+|[:;().,/]|[^\s\w]')
+RE_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+RE_ENCODING_NOTE = re.compile(
+    r"\b(?:NLS_LANG|AL32UTF8|ZHS16GBK|UTF-?8|UTF8-BOM|GBK|GB18030|CHCP\s+(?:65001|936))\b",
+    flags=re.IGNORECASE,
+)
+
+
+def read_sql_file(path: Path) -> tuple[str, str, list[Issue]]:
+    """Read a SQL file cleanly supporting UTF-8, UTF-8-BOM, and GBK fallback.
+
+    Returns:
+      (decoded_text, encoding_label, issues)
+      encoding_label is one of: "utf-8", "utf-8-bom", "gbk", "invalid".
+    """
+    fname = str(path)
+    raw = path.read_bytes()
+    issues: list[Issue] = []
+
+    if raw.startswith(codecs.BOM_UTF8):
+        try:
+            text = raw.decode("utf-8-sig", errors="strict")
+            encoding = "utf-8-bom"
+        except UnicodeDecodeError as exc:
+            text = raw.decode("utf-8-sig", errors="replace")
+            encoding = "invalid"
+            line_no = raw[: exc.start].count(b"\n") + 1
+            issues.append(
+                Issue(
+                    severity="ERROR",
+                    code="ORC-E01",
+                    file=fname,
+                    line=line_no,
+                    message=f"File has UTF-8 BOM but contains invalid UTF-8 byte sequence at byte offset {exc.start}.",
+                    hint="Re-save the script cleanly as UTF-8 (or regenerate via package_sql.py --encoding utf8|gbk|both).",
+                )
+            )
+    else:
+        try:
+            text = raw.decode("utf-8", errors="strict")
+            encoding = "utf-8"
+        except UnicodeDecodeError:
+            try:
+                text = raw.decode("gbk", errors="strict")
+                encoding = "gbk"
+            except UnicodeDecodeError as exc:
+                text = raw.decode("utf-8", errors="replace")
+                encoding = "invalid"
+                line_no = raw[: exc.start].count(b"\n") + 1
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="ORC-E01",
+                        file=fname,
+                        line=line_no,
+                        message=f"File contains invalid byte sequence (neither valid UTF-8 nor valid GBK) at byte offset {exc.start}.",
+                        hint="Re-save the script cleanly as UTF-8 or GBK; avoid partial encoding conversion or binary garbage.",
+                    )
+                )
+
+    # Check for U+FFFD replacement characters already persisted in the file
+    if "\ufffd" in text:
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            if "\ufffd" in line:
+                col = line.index("\ufffd") + 1
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="ORC-E01",
+                        file=fname,
+                        line=line_no,
+                        message=f"Garbled replacement character U+FFFD detected at column {col}.",
+                        hint="Restore the original Chinese text from a clean source and repackage with matching NLS_LANG (AL32UTF8 or ZHS16GBK).",
+                    )
+                )
+
+    return text, encoding, issues
 
 
 @dataclass
@@ -110,6 +187,9 @@ class BundleSummary:
     row_counts: dict[str, int] = field(default_factory=dict)
     tables_with_pk: set[str] = field(default_factory=set)
     select_inserts: dict[str, int] = field(default_factory=dict)
+    encodings: dict[str, str] = field(default_factory=dict)
+    has_cjk: bool = False
+    has_encoding_note: bool = False
 
 
 def _norm_ident(raw: str) -> str:
@@ -841,7 +921,24 @@ def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
     issues: list[Issue] = []
     fname = str(path)
     summary.files.append(fname)
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text, encoding, enc_issues = read_sql_file(path)
+    issues.extend(enc_issues)
+    summary.encodings[fname] = encoding
+    if encoding == "gbk":
+        issues.append(
+            Issue(
+                severity="WARNING",
+                code="ORC-E02",
+                file=fname,
+                line=1,
+                message="File uses non-UTF-8 encoding (GBK). Ensure Windows runs with chcp 936 and NLS_LANG=SIMPLIFIED CHINESE_CHINA.ZHS16GBK.",
+                hint="For cross-OS workflows, keep primary scripts in UTF-8 and generate a GBK mirror via `package_sql.py --encoding both`.",
+            )
+        )
+    if RE_CJK.search(text):
+        summary.has_cjk = True
+    if RE_ENCODING_NOTE.search(text):
+        summary.has_encoding_note = True
     masked, raw_nc, string_literals = _scan_sql(text)
 
     # 1. Dialect redlines
@@ -1059,7 +1156,71 @@ def _check_bundle_completeness(
     return issues, missing
 
 
-def _collect_sql_files(targets: Iterable[str]) -> list[Path]:
+def _has_sibling_encoding_note(files: list[Path]) -> bool:
+    """Check sibling Windows runner .bat/.cmd scripts or README files for NLS_LANG / encoding notes."""
+    checked_dirs: set[Path] = set()
+    for f in files:
+        parent = f.resolve().parent
+        if parent in checked_dirs:
+            continue
+        checked_dirs.add(parent)
+        try:
+            entries = sorted(parent.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_file():
+                continue
+            low = entry.name.lower()
+            if not (low.endswith((".bat", ".cmd")) or low.startswith("readme")):
+                continue
+            try:
+                content, _enc, _issues = read_sql_file(entry)
+            except OSError:
+                continue
+            if RE_ENCODING_NOTE.search(content):
+                return True
+    return False
+
+
+def _check_bundle_encoding_hygiene(
+    summary: BundleSummary,
+    primary_files: list[Path],
+) -> list[Issue]:
+    issues: list[Issue] = []
+    anchor_file = summary.files[0] if summary.files else "<bundle>"
+
+    distinct_encodings = sorted({enc for enc in summary.encodings.values() if enc != "invalid"})
+    if len(distinct_encodings) > 1:
+        detail = ", ".join(distinct_encodings)
+        issues.append(
+            Issue(
+                severity="WARNING",
+                code="ORC-E03",
+                file=anchor_file,
+                line=1,
+                message=f"Mixed file encodings detected across SQL bundle: {detail}.",
+                hint="Normalize all primary .sql files to one encoding (recommended: UTF-8, plus a GBK mirror under gbk/ via `package_sql.py --encoding both`).",
+            )
+        )
+
+    if summary.has_cjk and not summary.has_encoding_note and not _has_sibling_encoding_note(primary_files):
+        issues.append(
+            Issue(
+                severity="WARNING",
+                code="ORC-E04",
+                file=anchor_file,
+                line=1,
+                message="Chinese characters detected in SQL bundle with no NLS_LANG / encoding note or Windows runner script.",
+                hint="Add an encoding/NLS_LANG comment or package with `package_sql.py --encoding both` to generate run_windows_sqlplus.bat with explicit NLS_LANG.",
+            )
+        )
+
+    return issues
+
+
+def _collect_sql_files_split(targets: Iterable[str]) -> tuple[list[Path], list[Path]]:
+    """Collect SQL files, separating packager-generated gbk/ mirror files when primary siblings exist."""
     files: list[Path] = []
     seen: set[Path] = set()
     for raw in targets:
@@ -1079,7 +1240,23 @@ def _collect_sql_files(targets: Iterable[str]) -> list[Path]:
                 files.append(p)
         else:
             raise ValueError(f"Unsupported path: {p}")
-    return files
+
+    primary_files: list[Path] = []
+    mirror_files: list[Path] = []
+    for f in files:
+        rp = f.resolve()
+        if rp.parent.name.lower() == "gbk":
+            sibling = rp.parent.parent / rp.name
+            if sibling in seen:
+                mirror_files.append(f)
+                continue
+        primary_files.append(f)
+    return primary_files, mirror_files
+
+
+def _collect_sql_files(targets: Iterable[str]) -> list[Path]:
+    primary, mirrors = _collect_sql_files_split(targets)
+    return primary + mirrors
 
 
 def validate_paths(
@@ -1088,22 +1265,34 @@ def validate_paths(
     max_rows: int = DEFAULT_MAX_ROWS,
     check_bundle: bool = True,
 ) -> dict[str, object]:
-    files = _collect_sql_files(targets)
-    if not files:
+    primary_files, mirror_files = _collect_sql_files_split(targets)
+    if not primary_files and not mirror_files:
         raise ValueError("No .sql files found.")
 
     summary = BundleSummary()
     issues: list[Issue] = []
-    for f in files:
+    for f in primary_files:
         issues.extend(validate_file(f, summary))
+
+    # Still verify packager gbk/ mirror files decode cleanly without U+FFFD garble,
+    # without double-counting rows/objects or triggering mixed-encoding noise.
+    mirror_encodings: dict[str, str] = {}
+    for mf in mirror_files:
+        _text, enc, enc_issues = read_sql_file(mf)
+        mirror_encodings[str(mf)] = enc
+        issues.extend(enc_issues)
 
     missing: list[str] = []
     if check_bundle:
         bundle_issues, missing = _check_bundle_completeness(summary, min_rows, max_rows)
         issues.extend(bundle_issues)
+        issues.extend(_check_bundle_encoding_hygiene(summary, primary_files))
 
     error_count = sum(1 for i in issues if i.severity == "ERROR")
     warning_count = sum(1 for i in issues if i.severity == "WARNING")
+
+    all_encodings = dict(summary.encodings)
+    all_encodings.update(mirror_encodings)
 
     return {
         "files": summary.files,
@@ -1112,6 +1301,8 @@ def validate_paths(
             "warning_count": warning_count,
             "min_rows": min_rows,
             "max_rows": max_rows,
+            "encodings": all_encodings,
+            "mirror_files": [str(mf) for mf in mirror_files],
             "objects": {
                 "tables": summary.tables,
                 "constraints": summary.constraints,
@@ -1146,6 +1337,14 @@ def _print_text_report(result: dict[str, object]) -> None:
     if s["row_counts"]:
         rc = ", ".join(f"{k}={v}" for k, v in s["row_counts"].items())
         print(f"  Rows: {rc}")
+    if s.get("encodings"):
+        enc_counts: dict[str, int] = {}
+        for enc in s["encodings"].values():
+            enc_counts[enc] = enc_counts.get(enc, 0) + 1
+        enc_str = ", ".join(f"{k}={v}" for k, v in sorted(enc_counts.items()))
+        mirror_cnt = len(s.get("mirror_files") or [])
+        mirror_note = f" (incl. {mirror_cnt} gbk/ mirror file(s))" if mirror_cnt else ""
+        print(f"  Encodings: {enc_str}{mirror_note}")
     print(f"  Diagnostics: {s['error_count']} error(s), {s['warning_count']} warning(s)")
 
     for item in result["issues"]:

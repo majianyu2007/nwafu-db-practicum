@@ -18,7 +18,10 @@ python3 scripts/oracle/package_sql.py --init --out-dir out/oracle_bundle
 # 3. 校验现有 SQL 目录并重新打包为标准 4 步结构（有错误默认拒绝，--force 可强制打包）
 python3 scripts/oracle/package_sql.py --from-dir my_sql/ --out-dir out/oracle_bundle --strict
 
-# 4. 运行自测（全量正/负例，零残留临时文件）
+# 4. 跨系统打包（主目录 UTF-8/LF + gbk/ 无损 GBK/CRLF 镜像，含 Windows NLS_LANG 运行脚本）
+python3 scripts/oracle/package_sql.py --from-dir my_sql/ --out-dir out/oracle_bundle --encoding both --strict
+
+# 5. 运行自测（全量正/负例，零残留临时文件）
 python3 scripts/oracle/test_oracle_tools.py
 ```
 
@@ -26,7 +29,7 @@ python3 scripts/oracle/test_oracle_tools.py
 
 **常用参数**：
 - `validate_oracle_sql.py`：`--json`、`--strict`、`--min-rows N`（默认 `10`）、`--max-rows N`（默认 `20`）、`--no-bundle-checks`。
-- `package_sql.py`：`--init` / `--from-dir DIR`、`--out-dir DIR`、`--service orcl`、`--dmp-file practicum_backup.dmp`、`--strict`、`--force`、`--skip-validate`、`--json`。
+- `package_sql.py`：`--init` / `--from-dir DIR`、`--out-dir DIR`、`--encoding utf8|utf8-bom|gbk|both`（默认 `utf8`）、`--service orcl`、`--dmp-file practicum_backup.dmp`、`--strict`、`--force`、`--skip-validate`、`--json`。
 
 ---
 
@@ -59,6 +62,10 @@ python3 scripts/oracle/test_oracle_tools.py
 | `ORC-C02` | WARNING | 缺少六类必需对象之一（表/约束/索引/视图/过程/触发器） | 补齐缺失对象 |
 | `ORC-C03` | WARNING | `CREATE TABLE` 未检测到主键约束 | 添加 `CONSTRAINT pk_xxx PRIMARY KEY (...)` |
 | `ORC-Q01` | WARNING | `INSERT` 中出现 `张三`/`李四`/`user1`/`test` 等占位数据 | 替换为符合选题的真实数据 |
+| `ORC-E01` | ERROR | 存在非法字节序列或乱码替换符 `\ufffd`（U+FFFD） | 从干净源恢复中文文本并按匹配的 `NLS_LANG` 重打包 |
+| `ORC-E02` | WARNING | 文件为非 UTF-8 编码（GBK） | Windows 运行前设置 `chcp 936` 与 `NLS_LANG=SIMPLIFIED CHINESE_CHINA.ZHS16GBK` |
+| `ORC-E03` | WARNING | 同一 SQL 目录内混用多种编码（如 UTF-8 与 GBK） | 统一主目录编码（推荐 UTF-8 + `gbk/` 镜像） |
+| `ORC-E04` | WARNING | 含中文文本但缺少 `NLS_LANG`/编码说明或 Windows `.bat` 运行脚本 | 添加编码注释或使用 `package_sql.py --encoding both` 生成 `run_windows_sqlplus.bat` |
 
 > 注：自动跳过 `--` / `/* ... */` 注释与单引号字符串内部（含 `q'[...]'`），且仅统计顶层 `INSERT`（不把过程/触发器内的日志插入算入种子行数）。
 
@@ -74,8 +81,22 @@ python3 scripts/oracle/test_oracle_tools.py
 | `02_data.sql` | 先父后子插入真实数据（含 `SET DEFINE OFF`、`TO_DATE`、`COMMIT;`） |
 | `03_objects.sql` | 索引、视图、存储过程、函数、触发器（末尾均含独立 `/`） |
 | `04_verify.sql` | 行数核对、`USER_OBJECTS`/`USER_ERRORS` 查错、视图查询与过程测试块 |
-| `run_all.sql` | 主控脚本（`SET DEFINE OFF`、`SET SERVEROUTPUT ON`、`SPOOL run_all.log`、`@01`~`@04`、`SHOW ERRORS`） |
-| `exp_backup.bat` / `imp_restore.bat` | `exp`/`imp` 模板（占位符 `<user>/<pass>@orcl`） |
+| `run_all.sql` | 主控脚本（含编码/`NLS_LANG` 说明、`SET DEFINE OFF`、`SET SERVEROUTPUT ON`、`SPOOL run_all.log`、`@01`~`@04`、`SHOW ERRORS`） |
+| `run_windows_sqlplus.bat` | 纯 ASCII/CRLF 的 Windows `sqlplus` 一键运行脚本（显式设置 `chcp` 与 `NLS_LANG`） |
+| `exp_backup.bat` / `imp_restore.bat` | 纯 ASCII/CRLF 的 `exp`/`imp` 模板（显式设置 `chcp` 与 `NLS_LANG`，占位符 `<user>/<pass>@orcl`） |
+
+### 跨系统编码指南（macOS UTF-8 → Windows `ZHS16GBK`）
+
+机房 / 虚拟机 Windows 上的 `sqlplus` 与旧版 PL/SQL Developer 常默认 `ZHS16GBK`，直接跑 macOS 生成的 UTF-8 中文脚本容易变 `???`。推荐按场景选用 `--encoding`：
+
+| 模式 | 输出内容 | Windows 设置 | 适用场景 |
+|---|---|---|---|
+| `utf8`（默认） | 主目录 UTF-8（LF）+ AL32UTF8 `.bat` | `chcp 65001` + `NLS_LANG=SIMPLIFIED CHINESE_CHINA.AL32UTF8` | 现代终端 / SQLcl / 已设为 `AL32UTF8` 的客户端 |
+| `utf8-bom` | 主目录 UTF-8-BOM（LF）+ AL32UTF8 `.bat` | 同上 | 需要 Windows 记事本 / PL/SQL Developer 自动识别 UTF-8 |
+| `gbk` | 主目录无损 GBK（CRLF）+ ZHS16GBK `.bat` | `chcp 936` + `NLS_LANG=SIMPLIFIED CHINESE_CHINA.ZHS16GBK` | 老版本 `ZHS16GBK` 机房环境（含无法转 GBK 的 Emoji/符号时直接报错拒绝写入） |
+| `both` | 主目录 UTF-8（LF）+ `<out-dir>/gbk/` 无损 GBK（CRLF）镜像 | 主目录用 `AL32UTF8`，`gbk/` 用 `ZHS16GBK` | **跨系统交付首选**；直接双击对应目录的 `run_windows_sqlplus.bat`（先替换 `<user>/<pass>@orcl`） |
+
+> 注：`validate_oracle_sql.py <out-dir>` 会自动校验 `gbk/` 镜像是否可无损解码、无 `\ufffd`（`ORC-E01`），且不重复统计行数或误报混编码。
 
 **机房运行步骤**：
 1. 打开 **PL/SQL Developer**，以普通用户 **Normal** 方式登录 `orcl`。
