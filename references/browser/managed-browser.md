@@ -76,6 +76,27 @@ python3 scripts/browser/chaoxing_copilot.py ai-send \
 
 > **安全红线**：严禁对**考试、测验、作业最终提交、考勤签到**提供任何无人值守自动提交能力；所有非 AI 对话的写入操作一律停在用户目视确认之前。
 
+### 3.3 未提交作业暂存（`mooc2/work/dowork`）与 AI 实践（`situationalDialogue`）
+
+```bash
+# 1. 未提交作业页（半自动预填 + 附件上传 + 门控仅存草稿；绝不自动点「提交」）
+python3 scripts/browser/chaoxing_copilot.py work-inspect --match dowork
+python3 scripts/browser/chaoxing_copilot.py work-prefill --match dowork --qid <qid> --text "<说明文字>"
+python3 scripts/browser/chaoxing_copilot.py work-attach --match dowork --qid <qid> --file ./out/dfd.edx
+python3 scripts/browser/chaoxing_copilot.py work-attach --match dowork --qid <qid> --file ./out/dd_tables.xlsx
+python3 scripts/browser/chaoxing_copilot.py work-save-draft --match dowork --ack-risk   # 仅调用 saveWork() 存草稿
+
+# 2. AI 实践情景对话（situationalDialogue；CDP Input.insertText 兼容 notAllowPaste=1，绝不自动点「结束对话」）
+python3 scripts/browser/chaoxing_copilot.py dialogue-info --match situationalDialogue
+python3 scripts/browser/chaoxing_copilot.py dialogue-prefill --match situationalDialogue --text "<单轮发言>"
+python3 scripts/browser/chaoxing_copilot.py dialogue-read --match situationalDialogue --json
+python3 scripts/browser/chaoxing_copilot.py dialogue-wait-reply --match situationalDialogue --timeout 90 --json
+python3 scripts/browser/chaoxing_copilot.py dialogue-send --match situationalDialogue --text "<单轮发言>" --auto-send --ack-risk --wait-reply
+```
+
+- `work-save-draft` 缺 `--ack-risk` 以退出码 `2` 拒绝；`dialogue-send` 缺 `--auto-send` 或 `--ack-risk` 以退出码 `2` 拒绝。
+- `work-attach` 从当前托管浏览器会话读取实时 Cookie 与 `#uploadEnc`/`#uploadTimeStamp`/`#userId` 令牌直传附件（支持最大 500MB，禁止 `.html`/`.gif`），避免大图/大文件经 CDP base64 膨胀；上传后仅插入编辑器并停在保存/提交之前。
+
 ---
 
 ## 4. 三层降级与无浏览器兼容协议

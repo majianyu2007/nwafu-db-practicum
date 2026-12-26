@@ -1385,3 +1385,305 @@ class ChaoxingClient:
             "ai_practice_assistant_url": ai_practice_url,
             "agent_text_preview": agent_summary[:1500],
         }
+
+    def _request_json_get_or_post(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        referer: str,
+        data: bytes | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        headers = {
+            "Referer": referer,
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "application/json, text/plain, */*",
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        payload_bytes = b"" if (method.upper() == "POST" and data is None) else data
+        _, raw_text = self.request_text(url, data=payload_bytes, headers=headers)
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ChaoxingError(f"Non-JSON response from {url}: {raw_text[:200]}") from exc
+        if not isinstance(parsed, dict):
+            raise ChaoxingError(f"Unexpected JSON root type from {url}: {type(parsed).__name__}")
+        return parsed
+
+    def get_task_engine_summary(self, course_ctx: dict[str, Any]) -> dict[str, Any]:
+        """Fetch dynamic `task.chaoxing.com` task-engine groups, plans, and progress (read-only).
+
+        Discovers tasks dynamically via `mobilelearn.chaoxing.com/v2/apis/active/getData`
+        and follows `jumpStudyPlanList` to obtain `encryTaskUserId`. Never hardcodes
+        group or plan counts.
+        """
+        cid = course_ctx["course_id"]
+        clid = course_ctx["class_id"]
+        if not (cid and clid):
+            raise ChaoxingError("Missing course_id or class_id for task-engine query.")
+
+        get_data_url = (
+            "https://mobilelearn.chaoxing.com/v2/apis/active/getData?"
+            + urllib.parse.urlencode(
+                {
+                    "DB_STRATEGY": "DEFAULT",
+                    "courseId": cid,
+                    "classId": clid,
+                }
+            )
+        )
+        raw_gd = self._request_json_get_or_post(
+            get_data_url, referer="https://mobilelearn.chaoxing.com/"
+        )
+        entries = raw_gd.get("data") if isinstance(raw_gd.get("data"), list) else []
+        tasks: list[dict[str, Any]] = []
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            task_id = entry.get("id")
+            if not task_id:
+                continue
+            task_summary: dict[str, Any] = {
+                "task_id": str(task_id),
+                "name": str(entry.get("name") or "").strip(),
+                "type": str(entry.get("type") or ""),
+                "create_date": str(entry.get("createDate") or ""),
+                "last_study_date": str(entry.get("lastStudyDateStr") or ""),
+                "qualify_status": str(entry.get("userTaskQualifyStatus") or ""),
+                "plan_count": entry.get("planCount"),
+                "plan_finish_count": entry.get("planFinishCount"),
+                "progress": entry.get("taskStudyProgress"),
+                "speed_percent": None,
+                "qualified": None,
+                "groups": [],
+                "standards": [],
+            }
+
+            jump_url = (
+                "https://task.chaoxing.com/api/v1/middlePageApi/jumpStudyPlanList?"
+                + urllib.parse.urlencode({"taskId": str(task_id), "moocClassId": str(clid)})
+            )
+            final_url, _ = self.request_text(
+                jump_url,
+                headers={"Referer": "https://mobilelearn.chaoxing.com/"},
+            )
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(final_url).query)
+            enc_task_user_id = (qs.get("encryTaskUserId") or [""])[0]
+            if not enc_task_user_id:
+                task_summary["error"] = f"Could not extract encryTaskUserId from redirect: {final_url}"
+                tasks.append(task_summary)
+                continue
+
+            enc_q = urllib.parse.quote(enc_task_user_id, safe="")
+            task_ref = "https://task.chaoxing.com/"
+
+            # 1) Speed of progress
+            try:
+                sp = self._request_json_get_or_post(
+                    f"https://task.chaoxing.com/userStudyTask/getTaskSpeedOfProgress?encryTaskUserId={enc_q}",
+                    method="POST",
+                    referer=task_ref,
+                )
+                sp_data = sp.get("data") if isinstance(sp.get("data"), dict) else {}
+                task_summary["plan_finish_count"] = sp_data.get("completeNum", task_summary["plan_finish_count"])
+                task_summary["plan_count"] = sp_data.get("studyPlanNum", task_summary["plan_count"])
+                task_summary["speed_percent"] = sp_data.get("speedOfprogress")
+            except ChaoxingError as exc:
+                task_summary["progress_error"] = str(exc)
+
+            # 2) Dynamic groups & per-group plans
+            grp_resp = self._request_json_get_or_post(
+                f"https://task.chaoxing.com/userStudyPlan/getGroupData?encryTaskUserId={enc_q}",
+                method="POST",
+                referer=task_ref,
+            )
+            raw_groups = grp_resp.get("data") if isinstance(grp_resp.get("data"), list) else []
+            for g in raw_groups:
+                if not isinstance(g, dict):
+                    continue
+                tg = g.get("taskGroup") if isinstance(g.get("taskGroup"), dict) else {}
+                enc_gid = str(g.get("encryptGroupId") or "")
+                plans_out: list[dict[str, Any]] = []
+                if enc_gid:
+                    egid_q = urllib.parse.quote(enc_gid, safe="")
+                    pl_resp = self._request_json_get_or_post(
+                        f"https://task.chaoxing.com/userStudyPlan/getPlanDataByGroupId"
+                        f"?encryTaskUserId={enc_q}&encryGroupId={egid_q}",
+                        method="POST",
+                        referer=task_ref,
+                    )
+                    raw_plans = pl_resp.get("data") if isinstance(pl_resp.get("data"), list) else []
+                    for p in raw_plans:
+                        if not isinstance(p, dict):
+                            continue
+                        score_obj = p.get("score") if isinstance(p.get("score"), dict) else {}
+                        plans_out.append(
+                            {
+                                "plan_id": str(p.get("planId") or ""),
+                                "name": str(p.get("name") or "").strip(),
+                                "plan_type": p.get("planType"),
+                                "plan_type_name": str(p.get("planTypeName") or "").strip(),
+                                "is_finish": bool(p.get("isFinish")),
+                                "job_complete_rate": p.get("jobCompleteRate"),
+                                "allow_study": bool(p.get("planAllowStudy", True)),
+                                "allow_condition": str(p.get("planAllowStudyCondition") or ""),
+                                "external_data_id": str(p.get("externalDataId") or ""),
+                                "start_date": str(p.get("startDateStr") or ""),
+                                "end_date": str(p.get("endDateStr") or ""),
+                                "hyper_link": upgrade_chaoxing_https(str(p.get("hyperLink") or "")),
+                                "total_score": score_obj.get("totalScore"),
+                                "work_status": score_obj.get("workStatus"),
+                                "ai_publish_uuid": str(score_obj.get("aiPublishRelationUuid") or ""),
+                            }
+                        )
+                task_summary["groups"].append(
+                    {
+                        "group_id": str(tg.get("id") or ""),
+                        "sort": tg.get("sort"),
+                        "name": str(tg.get("name") or "").strip(),
+                        "allow_study": bool(g.get("groupAllowStudy")),
+                        "unlock_condition": str(g.get("groupAllowStudyCondition") or ""),
+                        "plan_count": len(plans_out),
+                        "plans": plans_out,
+                    }
+                )
+
+            # 3) Pass standards
+            try:
+                std_resp = self._request_json_get_or_post(
+                    f"https://task.chaoxing.com/userStudyPlan/getUserStandard?encryTaskUserId={enc_q}",
+                    method="GET",
+                    referer=task_ref,
+                )
+                std_data = std_resp.get("data") if isinstance(std_resp.get("data"), dict) else {}
+                qualify_dto = (
+                    std_data.get("userTaskQualifyDTO")
+                    if isinstance(std_data.get("userTaskQualifyDTO"), dict)
+                    else {}
+                )
+                task_summary["qualified"] = qualify_dto.get("qualified")
+                for item in qualify_dto.get("passStandardCalcResultDTOList") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    pbo = item.get("planUserBO") if isinstance(item.get("planUserBO"), dict) else {}
+                    pl = pbo.get("plan") if isinstance(pbo.get("plan"), dict) else {}
+                    task_summary["standards"].append(
+                        {
+                            "name": str(pl.get("name") or "").strip(),
+                            "plan_type": pl.get("planType"),
+                            "method": str(item.get("standardPlanTypeMethod") or ""),
+                            "determine_type": str(item.get("eachSetPlanDetermineType") or ""),
+                            "finish": pbo.get("finish"),
+                            "standard_is_set": bool(item.get("standardIsSet")),
+                            "qualified": bool(item.get("qualified")),
+                            "current_score_val": item.get("currentScoreVal"),
+                            "current_score_str": str(item.get("currentScoreStr") or ""),
+                        }
+                    )
+            except ChaoxingError as exc:
+                task_summary["standard_error"] = str(exc)
+
+            tasks.append(task_summary)
+
+        return {
+            "course_id": cid,
+            "class_id": clid,
+            "task_count": len(tasks),
+            "tasks": tasks,
+        }
+
+    def get_ai_practice_info(self, url: str) -> dict[str, Any]:
+        """Read-only metadata inspection for `mooc2-ans-vue/situationalDialogue` AI实践."""
+        norm_url = upgrade_chaoxing_https(url.strip())
+        parsed = urllib.parse.urlparse(norm_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        def _param(*keys: str) -> str:
+            for k in keys:
+                vals = qs.get(k)
+                if vals and vals[0]:
+                    return vals[0]
+            return ""
+
+        course_id = _param("courseid", "courseId")
+        class_id = _param("clazzid", "classId")
+        cpi = _param("cpi")
+        pub_uuid = _param("publishRelationUuid")
+        if not (course_id and class_id and pub_uuid):
+            raise ChaoxingError(
+                "situationalDialogue URL must include courseid, clazzid, and publishRelationUuid query parameters."
+            )
+
+        base = "https://mooc2-ans.chaoxing.com"
+        ans_meta_url = f"{base}/mooc2-ans/ai-evaluate/v2/answer/answer-data-json?" + urllib.parse.urlencode(
+            {"courseid": course_id, "clazzid": class_id, "publishRelationUuid": pub_uuid}
+        )
+        ans_meta_resp = self._request_json_get_or_post(ans_meta_url, referer=norm_url)
+        ans_meta = ans_meta_resp.get("data") if isinstance(ans_meta_resp.get("data"), dict) else {}
+
+        cpi_eff = cpi or str(ans_meta.get("cpi") or "")
+        load_params: dict[str, str] = {
+            "courseid": course_id,
+            "clazzid": class_id,
+            "publishRelationUuid": pub_uuid,
+        }
+        if cpi_eff:
+            load_params["cpi"] = cpi_eff
+        load_url = f"{base}/mooc2-ans/ai-evaluate/v2/answer/load-data?" + urllib.parse.urlencode(load_params)
+        load_resp = self._request_json_get_or_post(load_url, referer=norm_url)
+        load_data = load_resp.get("data") if isinstance(load_resp.get("data"), dict) else {}
+
+        ai_enc = str(load_data.get("aiEnc") or ans_meta.get("aiEnc") or "")
+        model_mode = ""
+        if ai_enc and cpi_eff:
+            try:
+                models_url = f"{base}/ai-ans/ai-evaluate/v2/scene-chat/models?" + urllib.parse.urlencode(
+                    {
+                        "courseId": course_id,
+                        "clazzId": class_id,
+                        "cpi": cpi_eff,
+                        "aiEnc": ai_enc,
+                        "isPreview": "0",
+                    }
+                )
+                models_resp = self._request_json_get_or_post(models_url, referer=norm_url)
+                mdata = models_resp.get("data") if isinstance(models_resp.get("data"), dict) else {}
+                model_mode = str(mdata.get("mode") or "")
+            except ChaoxingError:
+                pass
+
+        pub_setting = (
+            load_data.get("publishSetting")
+            if isinstance(load_data.get("publishSetting"), dict)
+            else {}
+        )
+        return {
+            "url": norm_url,
+            "course_id": course_id,
+            "class_id": class_id,
+            "publish_relation_uuid": pub_uuid,
+            "title": str(load_data.get("title") or "").strip(),
+            "start_time": str(load_data.get("startTime") or ""),
+            "end_time": str(load_data.get("endTime") or ""),
+            "task_ended": str(load_data.get("taskEndedFlag") or "") == "1",
+            "requirement": str(load_data.get("requirement") or "").strip(),
+            "scene": str(load_data.get("scene") or "").strip(),
+            "user_character": str(load_data.get("userCharacter") or "").strip(),
+            "ai_character": str(load_data.get("aiCharacter") or "").strip(),
+            "prologue": str(load_data.get("prologueContent") or "").strip(),
+            "score_strict_level": str(load_data.get("scoreStrictLevelStr") or ""),
+            "reach_standard": pub_setting.get("reachStandard"),
+            "score_type": pub_setting.get("scoreType"),
+            "not_allow_paste": bool(pub_setting.get("notAllowPaste") == 1),
+            "answer_count": load_data.get("answerCount"),
+            "score_count": load_data.get("scoreCount"),
+            "remain_answer_count": load_data.get("remainAnswerCount"),
+            "remain_score_count": load_data.get("remainScoreCount"),
+            "answer_count_limit": load_data.get("answerCountLimit"),
+            "image_enabled": bool(load_data.get("sceneChatImageEnabled")),
+            "model_mode": model_mode,
+            "answer_records": load_data.get("answerRecords") or [],
+        }

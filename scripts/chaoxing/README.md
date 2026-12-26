@@ -8,7 +8,7 @@
 | 文件 | 职责 |
 |---|---|
 | `cdp_cookies.py` | 纯标准库本地 CDP WebSocket 客户端与 Cookie 存取（读 `$HOME/.nwafu-db-practicum/browser-state.json`，以 `0600` 权限存至 `$HOME/.nwafu-db-practicum/chaoxing-cookies.json`；支持 Netscape / `Cookie:` 头 / stdin 导入） |
-| `client.py` | `ChaoxingClient`：账号核验、多班级课程消歧、动态令牌提取、须知、章节任务点、资料/子目录遍历与 UTF-8 安全下载、作业列表/详情（兼容客观题与主观 SQL 题）、考试、`mobilelearn` 活动/签到/AI 实践、AI 助教工作台 |
+| `client.py` | `ChaoxingClient`：账号核验、多班级课程消歧、动态令牌提取、须知、章节任务点、资料/子目录遍历与 UTF-8 安全下载、作业列表/详情（兼容客观题与主观 SQL 题）、考试、`mobilelearn` 活动/签到/AI 实践、`task.chaoxing.com` 动态任务引擎（分组/闯关/达标标准）、`situationalDialogue` AI 实践元信息、AI 助教工作台 |
 | `cli.py` | 命令行入口（备选 `login` 优先 `pycryptodome`，缺失自动回退系统 `openssl` CLI） |
 
 ## 命令速查（严格只读）
@@ -31,7 +31,9 @@ python3 scripts/chaoxing/cli.py homeworks --course <classId或班级名> [--todo
 python3 scripts/chaoxing/cli.py homework-detail --course <classId或班级名> --work <作业名或workId> --json --out /tmp/task.json
 python3 scripts/chaoxing/cli.py exams --course <classId或班级名>
 
-# 5. 查考勤签到、AI 实践活动（--type all|sign|ai）与 AI 助教工作台
+# 5. 查任务引擎（task.chaoxing.com 动态分组/闯关进度）、考勤签到、AI 实践活动与 AI 助教工作台
+python3 scripts/chaoxing/cli.py tasks --course <classId或班级名> [--json]
+python3 scripts/chaoxing/cli.py ai-practice-info --url "<situationalDialogue_url>" [--json]
 python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type sign
 python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type ai
 python3 scripts/chaoxing/cli.py ai-workbench --course <classId或班级名>

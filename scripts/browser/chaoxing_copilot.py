@@ -16,8 +16,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import mimetypes
 import sys
 import time
+import urllib.parse
+import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +38,14 @@ RISK_NOTICE = (
     "  2. 配额消耗：每次提问会消耗平台当日或课程分配的 AI 调用次数；\n"
     "  3. 不可撤回：消息与会话记录一旦发出，可能留存于教师可见的学习记录中；\n"
     "  4. 风控提醒：高频或异常自动化操作可能触发平台风控（脚本不绕过验证码/登录门禁）。\n"
-    "  （如仅需预填草稿并手动点击发送，请改用 `ai-prefill`。）"
+    "  （如仅需预填草稿并手动点击发送，请改用 `ai-prefill` / `dialogue-prefill`。）"
+)
+
+WORK_SAVE_RISK_NOTICE = (
+    "[风险提示 / RISK NOTICE] 即将触发超星作业页面的「暂时保存」（saveWork()，仅存草稿，绝不提交）。\n"
+    "  1. 会覆盖该题在服务器端的已有草稿内容；\n"
+    "  2. 提交前请务必在浏览器中目视核对正文与所有附件文件名（如 *.edx/*.eddx 与 *.xlsx）；\n"
+    "  3. 本脚本绝不触发「提交」（submitValidate()），最终提交必须由你亲自点击并确认。"
 )
 
 ALLOWED_MODULES = (
@@ -907,6 +918,602 @@ def cmd_ai_send(args: argparse.Namespace) -> int:
     return 0 if payload["ok"] else 1
 
 
+# ==============================================================================
+# Live-verified `mooc2/work/dowork` (unsubmitted homework staging) JS helpers
+# ==============================================================================
+
+JS_WORK_INSPECT = r"""
+(() => {
+  const isDowork = location.href.includes('/work/dowork');
+  const qs = [...document.querySelectorAll('.questionLi.singleQuesId')].map((el, idx) => {
+    const qid = el.getAttribute('data') || (el.id || '').replace(/^question/, '');
+    const typeInput = qid ? document.querySelector(`#answertype${qid}`) : null;
+    const ta = qid ? document.querySelector(`#answer${qid}`) : null;
+    const ueInst = (window.UE && window.UE.instants)
+      ? Object.values(window.UE.instants).find(i => i && i.key === `answer${qid}`)
+      : null;
+    const ueHtml = ueInst && typeof ueInst.getContent === 'function' ? ueInst.getContent() : (ta ? ta.value : '');
+    const attachEls = [];
+    if (ueHtml) {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = ueHtml;
+      tmp.querySelectorAll('iframe.attach-iframe, [module="insertAttach"]').forEach(ifr => {
+        attachEls.push({
+          objectid: ifr.getAttribute('objectid') || '',
+          filename: ifr.getAttribute('filename') || '',
+          filetype: ifr.getAttribute('filetype') || '',
+          filesize: ifr.getAttribute('filesize') || '',
+        });
+      });
+    }
+    const promptNode = el.querySelector('.mark_name') || el;
+    return {
+      index: idx + 1,
+      qid,
+      typename: el.getAttribute('typename') || '',
+      answertype: typeInput ? typeInput.value : '',
+      prompt_preview: (promptNode.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 400),
+      ueditor_ready: Boolean(ueInst && ueInst.isReady),
+      answer_length: (ueHtml || '').length,
+      attachments: attachEls,
+    };
+  });
+  const saveBtn = document.querySelector('a[onclick*="saveWork"]');
+  const submitBtn = document.querySelector('a.completeBtn[onclick*="submitValidate"], a[onclick*="submitValidate"]');
+  const form = document.querySelector('#submitForm');
+  return {
+    title: document.title,
+    url: location.href,
+    is_dowork: isDowork,
+    has_form: Boolean(form),
+    form_action_path: form ? (form.getAttribute('action') || '').split('?')[0] : '',
+    upload_ready: Boolean(
+      document.querySelector('#uploadEnc') &&
+      document.querySelector('#uploadTimeStamp') &&
+      document.querySelector('#userId')
+    ),
+    has_save_draft_button: Boolean(saveBtn),
+    has_submit_button: Boolean(submitBtn),
+    question_count: qs.length,
+    questions: qs,
+  };
+})()
+"""
+
+JS_DIALOGUE_INSPECT = r"""
+(() => {
+  const url = location.href;
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const startBtn = document.querySelector('button.start-button');
+  const ta = document.querySelector('textarea.input-textarea');
+  const sendBtn = document.querySelector('button.send-button');
+  const finishBtn = document.querySelector('button.finish-button');
+  const msgList = document.querySelector('.message-list');
+  const loading = document.querySelector('.message-bubble__loading');
+  let stage = 'unknown';
+  if (isVisible(ta) || isVisible(sendBtn) || isVisible(msgList)) stage = 'chat';
+  else if (isVisible(startBtn)) stage = 'pre_start';
+  const bodyText = document.body ? document.body.innerText : '';
+  const qMatch = bodyText.match(/已练习\s*(\d+)\s*次[\s\S]{0,20}剩余练习次数\s*(\d+)\s*次/);
+  return {
+    title: document.title,
+    url,
+    stage,
+    has_start_button: Boolean(startBtn && isVisible(startBtn)),
+    has_input: Boolean(ta && isVisible(ta)),
+    input_selector: ta && isVisible(ta) ? 'textarea.input-textarea' : '',
+    has_send_button: Boolean(sendBtn && isVisible(sendBtn)),
+    send_enabled: Boolean(sendBtn && isVisible(sendBtn) && !sendBtn.disabled),
+    has_finish_button: Boolean(finishBtn && isVisible(finishBtn)),
+    is_loading: Boolean(loading && isVisible(loading)),
+    quota_hint: qMatch ? `used=${qMatch[1]}, remain=${qMatch[2]}` : '',
+    text_preview: bodyText.replace(/\s+/g, ' ').trim().slice(0, 500),
+  };
+})()
+"""
+
+JS_DIALOGUE_READ = r"""
+(() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  };
+  const rows = [...document.querySelectorAll('.message-list .message-row')];
+  const messages = [];
+  for (const row of rows) {
+    const aiBubble = row.querySelector('.message-bubble--ai');
+    const userBubble = row.querySelector('.message-bubble--user, .message-content--user');
+    const loading = row.querySelector('.message-bubble__loading');
+    if (aiBubble) {
+      const md = aiBubble.querySelector('.message-bubble__markdown') || aiBubble;
+      const text = (md.innerText || '').trim();
+      messages.push({ role: 'assistant', text, loading: Boolean(loading && isVisible(loading)) });
+    } else if (userBubble) {
+      const text = (userBubble.innerText || '').trim();
+      if (text) messages.push({ role: 'user', text, loading: false });
+    }
+  }
+  const loadingAny = [...document.querySelectorAll('.message-bubble__loading')].some(isVisible);
+  const assistantMsgs = messages.filter(m => m.role === 'assistant');
+  const lastAi = assistantMsgs.length ? assistantMsgs[assistantMsgs.length - 1] : null;
+  const finishBtn = document.querySelector('button.finish-button');
+  return {
+    title: document.title,
+    url: location.href,
+    is_generating: loadingAny || Boolean(lastAi && lastAi.loading && !lastAi.text),
+    message_count: messages.length,
+    assistant_count: assistantMsgs.length,
+    last_reply: lastAi ? lastAi.text : '',
+    has_finish_button: Boolean(finishBtn && isVisible(finishBtn)),
+    messages,
+  };
+})()
+"""
+
+
+def _format_human_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes}B"
+    if num_bytes < 1024 ** 2:
+        return f"{num_bytes / 1024:.2f}K"
+    if num_bytes < 1024 ** 3:
+        return f"{num_bytes / (1024 ** 2):.2f}M"
+    return f"{num_bytes / (1024 ** 3):.2f}G"
+
+
+def _multipart_encode(field_name: str, filename: str, content: bytes, content_type: str) -> tuple[bytes, str]:
+    boundary = f"----nwafu-{uuid.uuid4().hex}"
+    safe_name = filename.replace('"', "_").replace("\r", "").replace("\n", "")
+    body = b"".join(
+        [
+            f"--{boundary}\r\n".encode("utf-8"),
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_name}"\r\n'.encode("utf-8"),
+            f"Content-Type: {content_type}\r\n\r\n".encode("utf-8"),
+            content,
+            f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        ]
+    )
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+def _build_work_prefill_js(qid: str, content: str, is_html: bool) -> str:
+    qid_json = json.dumps(qid, ensure_ascii=False)
+    content_json = json.dumps(content, ensure_ascii=False)
+    is_html_js = "true" if is_html else "false"
+    return rf"""
+(() => {{
+  const QID = {qid_json};
+  const CONTENT = {content_json};
+  const IS_HTML = {is_html_js};
+  const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br/>');
+  const html = IS_HTML ? CONTENT : `<p>${{esc(CONTENT)}}</p>`;
+  const ue = window.UE && typeof window.UE.getEditor === 'function' ? window.UE.getEditor(`answer${{QID}}`) : null;
+  if (!ue) return {{ ok: false, error: `UEditor instance answer${{QID}} not found.` }};
+  if (!ue.isReady) return {{ ok: false, error: `UEditor answer${{QID}} is not ready yet.` }};
+  ue.setContent(html);
+  if (typeof ue.sync === 'function') ue.sync();
+  if (typeof ue.fireEvent === 'function') {{ try {{ ue.fireEvent('contentChange'); }} catch (_) {{}} }}
+  return {{
+    ok: true,
+    qid: QID,
+    editor_id: `answer${{QID}}`,
+    content_length: ue.getContent().length,
+    preview: ue.getContentTxt().slice(0, 140),
+  }};
+}})()
+"""
+
+
+def _build_work_insert_attach_js(qid: str, obj_id: str, filename: str, ext: str, size_str: str) -> str:
+    payload_json = json.dumps(
+        {
+            "qid": qid,
+            "objectid": obj_id,
+            "filename": filename,
+            "filetype": ext,
+            "filesize": size_str,
+        },
+        ensure_ascii=False,
+    )
+    return rf"""
+(() => {{
+  const P = {payload_json};
+  const ue = window.UE && typeof window.UE.getEditor === 'function' ? window.UE.getEditor(`answer${{P.qid}}`) : null;
+  if (!ue || !ue.isReady) return {{ ok: false, error: `UEditor answer${{P.qid}} not ready.` }};
+  const metaJson = JSON.stringify({{ objectid: P.objectid, name: P.filename, type: P.filetype, size: P.filesize }});
+  const encodedName = btoa(encodeURIComponent(metaJson));
+  const escAttr = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const html = `<p><br></p><div class="editor-iframe" contenteditable="false"><iframe frameborder="0" scrolling="no" src="/ananas/common-modules/attachment/insertCloud.html" class="attach-iframe" module="insertAttach" objectid="${{escAttr(P.objectid)}}" filename="${{escAttr(P.filename)}}" filetype="${{escAttr(P.filetype)}}" filesize="${{escAttr(P.filesize)}}" name="${{encodedName}}" style="display: block; max-width: 620px; width: 100%; height: 74px;"></iframe></div><p><br></p>`;
+  ue.execCommand('insertHTML', html, true);
+  if (typeof ue.sync === 'function') ue.sync();
+  return {{
+    ok: true,
+    qid: P.qid,
+    objectid: P.objectid,
+    filename: P.filename,
+    filetype: P.filetype,
+    filesize: P.filesize,
+    editor_html_length: ue.getContent().length,
+  }};
+}})()
+"""
+
+
+def _select_tab_prefer(port: int, keywords: tuple[str, ...], target_id: str | None = None, match: str | None = None) -> dict[str, Any]:
+    if target_id or match:
+        return cdp_client.select_tab(port, target_id=target_id, match=match)
+    tabs = cdp_client.get_page_tabs(port)
+    for kw in keywords:
+        for tab in tabs:
+            if kw in tab.get("url", "").lower():
+                return tab
+    if not tabs:
+        raise cdp_client.CDPError(f"No open page tabs on 127.0.0.1:{port}")
+    return tabs[0]
+
+
+def cmd_work_inspect(args: argparse.Namespace) -> int:
+    port = cdp_client.resolve_port(args.port)
+    tab = _select_tab_prefer(port, ("/work/dowork", "chaoxing.com"), target_id=args.target, match=args.match)
+    info = _eval_json(tab["webSocketDebuggerUrl"], JS_WORK_INSPECT) or {}
+    print(json.dumps({"tab_id": tab["id"], **info}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_work_prefill(args: argparse.Namespace) -> int:
+    port = cdp_client.resolve_port(args.port)
+    text = _load_prompt_text(args)
+    tab = _select_tab_prefer(port, ("/work/dowork",), target_id=args.target, match=args.match)
+    res = _eval_json(tab["webSocketDebuggerUrl"], _build_work_prefill_js(args.qid, text, args.html)) or {}
+    payload = {"mode": "half_auto_prefill_only", "saved": False, "submitted": False, "tab_id": tab["id"], **res}
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_work_attach(args: argparse.Namespace) -> int:
+    file_path = Path(args.file).expanduser().resolve()
+    if not file_path.is_file():
+        raise ValueError(f"Attachment file not found: {file_path}")
+    file_bytes = file_path.read_bytes()
+    if not file_bytes:
+        raise ValueError(f"Attachment file is empty: {file_path}")
+    ext = file_path.suffix.lstrip(".").lower()
+    if ext in ("html", "gif"):
+        raise ValueError(f"Chaoxing local attachment upload blocks .{ext} files.")
+
+    port = cdp_client.resolve_port(args.port)
+    tab = _select_tab_prefer(port, ("/work/dowork",), target_id=args.target, match=args.match)
+    ws_url = tab["webSocketDebuggerUrl"]
+
+    # Read fresh upload auth tokens from the live dowork DOM
+    meta = _eval_json(
+        ws_url,
+        """(() => ({
+          url: location.href,
+          uploadEnc: (document.querySelector('#uploadEnc') || {}).value || window.uploadEnc || '',
+          uploadTimeStamp: (document.querySelector('#uploadTimeStamp') || {}).value || window.currentTime || '',
+          uid: (document.querySelector('#userId') || document.querySelector('#uploadUid') || {}).value || window.uid || '',
+          uploadType: (document.querySelector('#uploadtype') || {}).value || window.uploadType || 'work',
+          uploadDomain: (window.ServerHost && window.ServerHost.uploadDomain) || 'https://mooc1.chaoxing.com/upload-ans',
+        }))()""",
+    ) or {}
+    if not (meta.get("uploadEnc") and meta.get("uploadTimeStamp") and meta.get("uid")):
+        raise RuntimeError("Missing #uploadEnc/#uploadTimeStamp/#userId tokens on the dowork tab.")
+
+    # Export cookies directly from the live managed browser (matches active session)
+    ver = cdp_client.get_version(port)
+    with cdp_client.CDPSession(ver["webSocketDebuggerUrl"]) as bcdp:
+        cookies = (bcdp.call("Storage.getCookies") or {}).get("cookies", [])
+    cookie_map: dict[str, str] = {}
+    for ck in cookies:
+        if "chaoxing.com" in (ck.get("domain") or "").lower():
+            cookie_map[ck["name"]] = ck.get("value", "")
+    cookie_header = "; ".join(f"{k}={v}" for k, v in cookie_map.items())
+
+    upload_url = (
+        f"{meta['uploadDomain'].rstrip('/')}/ueditorupload/attachment?"
+        + urllib.parse.urlencode(
+            {
+                "uploadtype": meta["uploadType"],
+                "source": "1",
+                "enc2": meta["uploadEnc"],
+                "t": meta["uploadTimeStamp"],
+                "uid": meta["uid"],
+            }
+        )
+    )
+    ctype = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+    body, mp_header = _multipart_encode("upfile", file_path.name, file_bytes, ctype)
+    req = urllib.request.Request(
+        upload_url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": mp_header,
+            "Cookie": cookie_header,
+            "Referer": meta["url"],
+            "Origin": "https://mooc1.chaoxing.com",
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+        },
+    )
+    with urllib.request.urlopen(req, timeout=120.0) as resp:
+        raw_resp = resp.read().decode("utf-8", errors="replace")
+    try:
+        up_json = json.loads(raw_resp)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Non-JSON upload response: {raw_resp[:240]}") from exc
+    if up_json.get("state") != "SUCCESS":
+        raise RuntimeError(f"Upload failed: {up_json}")
+
+    up_url = str(up_json.get("url") or "")
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(up_url).query)
+    obj_id = (qs.get("objectId") or qs.get("objectid") or [""])[0]
+    if not obj_id:
+        raise RuntimeError(f"Upload succeeded without objectId in url: {up_url}")
+    orig_name = str(up_json.get("original") or file_path.name)
+    up_ext = str(up_json.get("fileType") or ext).lstrip(".").lower() or ext
+    size_str = _format_human_size(int(up_json.get("size") or len(file_bytes)))
+
+    ins_res = _eval_json(
+        ws_url,
+        _build_work_insert_attach_js(args.qid, obj_id, orig_name, up_ext, size_str),
+    ) or {}
+    payload = {
+        "mode": "half_auto_attach_only",
+        "saved": False,
+        "submitted": False,
+        "tab_id": tab["id"],
+        "file": str(file_path),
+        **ins_res,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if ins_res.get("ok") else 1
+
+
+def cmd_work_save_draft(args: argparse.Namespace) -> int:
+    if not args.ack_risk:
+        print("REFUSED: work-save-draft requires --ack-risk.\n" + WORK_SAVE_RISK_NOTICE, file=sys.stderr)
+        return 2
+    print(WORK_SAVE_RISK_NOTICE, file=sys.stderr)
+    port = cdp_client.resolve_port(args.port)
+    tab = _select_tab_prefer(port, ("/work/dowork",), target_id=args.target, match=args.match)
+    res = _eval_json(
+        tab["webSocketDebuggerUrl"],
+        """(() => {
+          if (typeof window.saveWork !== 'function') return { ok: false, error: 'window.saveWork() not found.' };
+          const btn = document.querySelector('a[onclick*="saveWork"]');
+          window.saveWork();
+          return { ok: true, triggered: 'saveWork()', has_button: Boolean(btn), submitted: false };
+        })()""",
+    ) or {}
+    if res.get("ok"):
+        time.sleep(1.5)
+        toast = _eval_json(
+            tab["webSocketDebuggerUrl"],
+            "(() => ({ toast: ((document.querySelector('#dialogToast') || {}).innerText || '').replace(/\\s+/g,' ').trim() }))()",
+        ) or {}
+        res["toast_after_save"] = toast.get("toast", "")
+    print(json.dumps({"tab_id": tab["id"], **res}, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def _dialogue_insert_text_via_cdp(ws_url: str, text: str) -> dict[str, Any]:
+    """Focus `textarea.input-textarea`, clear existing text, and type via CDP `Input.insertText`.
+
+    Works cleanly even when `notAllowPaste=1` blocks DOM paste events, without
+    tampering with page event listeners or installing userscripts.
+    """
+    with cdp_client.CDPSession(ws_url, timeout=15.0) as cdp:
+        focus_res = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """(() => {
+                  const ta = document.querySelector('textarea.input-textarea');
+                  if (!ta) return { ok: false, error: 'textarea.input-textarea not found (click 开始对话 first?).' };
+                  ta.focus();
+                  ta.select();
+                  return { ok: true, prev_len: (ta.value || '').length };
+                })()""",
+                "returnByValue": True,
+            },
+        )
+        fv = focus_res.get("result", {}).get("value") or {}
+        if not fv.get("ok"):
+            return fv
+        if fv.get("prev_len", 0) > 0:
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+            cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
+        cdp.call("Input.insertText", {"text": text})
+        verify_res = cdp.call(
+            "Runtime.evaluate",
+            {
+                "expression": """(() => {
+                  const ta = document.querySelector('textarea.input-textarea');
+                  const btn = document.querySelector('button.send-button');
+                  return {
+                    ok: true,
+                    input_selector: 'textarea.input-textarea',
+                    value_length: ta ? (ta.value || '').length : 0,
+                    value_preview: ta ? (ta.value || '').slice(0, 120) : '',
+                    has_send_button: Boolean(btn),
+                    send_enabled: Boolean(btn && !btn.disabled),
+                  };
+                })()""",
+                "returnByValue": True,
+            },
+        )
+        return verify_res.get("result", {}).get("value") or {"ok": False, "error": "Failed to verify inserted text."}
+
+
+def _dialogue_wait_for_reply(
+    ws_url: str,
+    timeout: float,
+    poll: float,
+    prev_count: int | None = None,
+    prev_text: str | None = None,
+) -> dict[str, Any]:
+    start = time.monotonic()
+    deadline = start + max(1.0, timeout)
+    last_snapshot: dict[str, Any] = {}
+    stable_ticks = 0
+    last_seen = ""
+    while time.monotonic() < deadline:
+        snap = _eval_json(ws_url, JS_DIALOGUE_READ) or {}
+        last_snapshot = snap
+        reply = str(snap.get("last_reply") or "")
+        a_count = int(snap.get("assistant_count") or 0)
+        is_gen = bool(snap.get("is_generating"))
+        has_new = (
+            a_count > prev_count or (reply and reply != (prev_text or ""))
+            if prev_count is not None
+            else (bool(reply and reply != prev_text) if prev_text is not None else bool(reply))
+        )
+        if has_new and reply and not is_gen:
+            if reply == last_seen:
+                stable_ticks += 1
+                if stable_ticks >= 2:
+                    return {"ok": True, "timed_out": False, "elapsed_seconds": round(time.monotonic() - start, 2), **snap}
+            else:
+                last_seen = reply
+                stable_ticks = 0
+        else:
+            last_seen = reply
+            stable_ticks = 0
+        time.sleep(max(0.25, poll))
+    return {"ok": False, "timed_out": True, "elapsed_seconds": round(time.monotonic() - start, 2), **last_snapshot}
+
+
+def cmd_dialogue_info(args: argparse.Namespace) -> int:
+    port = cdp_client.resolve_port(args.port)
+    tab = _select_tab_prefer(port, ("situationaldialogue", "chaoxing.com"), target_id=args.target, match=args.match)
+    dom_info = _eval_json(tab["webSocketDebuggerUrl"], JS_DIALOGUE_INSPECT) or {}
+    payload: dict[str, Any] = {"tab_id": tab["id"], **dom_info}
+    # Best-effort enrich with read-only `load-data` metadata when URL has required params
+    url = str(dom_info.get("url") or "")
+    if "publishRelationUuid=" in url:
+        try:
+            chaoxing_dir = REPO_ROOT / "scripts" / "chaoxing"
+            if str(chaoxing_dir) not in sys.path:
+                sys.path.insert(0, str(chaoxing_dir))
+            from client import ChaoxingClient
+
+            c = ChaoxingClient()
+            c.load_cookies_from_file()
+            payload["metadata"] = c.get_ai_practice_info(url)
+        except Exception as exc:
+            payload["metadata_error"] = str(exc)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_dialogue_prefill(args: argparse.Namespace) -> int:
+    port = cdp_client.resolve_port(args.port)
+    text = _load_prompt_text(args)
+    tab = _select_tab_prefer(port, ("situationaldialogue",), target_id=args.target, match=args.match)
+    res = _dialogue_insert_text_via_cdp(tab["webSocketDebuggerUrl"], text)
+    print(json.dumps({"mode": "half_auto_cdp_insert_text", "sent": False, "tab_id": tab["id"], **res}, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_dialogue_read(args: argparse.Namespace) -> int:
+    port = cdp_client.resolve_port(args.port)
+    tab = _select_tab_prefer(port, ("situationaldialogue",), target_id=args.target, match=args.match)
+    snap = _eval_json(tab["webSocketDebuggerUrl"], JS_DIALOGUE_READ) or {}
+    msgs = snap.get("messages", [])
+    if args.limit > 0:
+        msgs = msgs[-args.limit:]
+        snap["messages"] = msgs
+    if args.json:
+        print(json.dumps({"tab_id": tab["id"], **snap}, ensure_ascii=False, indent=2))
+    else:
+        print(f"Title: {snap.get('title', '')} | Generating: {snap.get('is_generating', False)} | Turns: {snap.get('message_count', 0)}")
+        for m in msgs:
+            role = "USER" if m.get("role") == "user" else "AI"
+            print(f"[{role}] {m.get('text', '')}\n")
+    return 0
+
+
+def cmd_dialogue_wait_reply(args: argparse.Namespace) -> int:
+    port = cdp_client.resolve_port(args.port)
+    tab = _select_tab_prefer(port, ("situationaldialogue",), target_id=args.target, match=args.match)
+    res = _dialogue_wait_for_reply(
+        tab["webSocketDebuggerUrl"],
+        timeout=args.timeout,
+        poll=args.poll,
+        prev_count=args.prev_count,
+        prev_text=args.prev_text,
+    )
+    if args.json:
+        print(json.dumps({"tab_id": tab["id"], **res}, ensure_ascii=False, indent=2))
+    else:
+        print(f"[{'DONE' if res.get('ok') else 'TIMEOUT'}] elapsed={res.get('elapsed_seconds')}s")
+        print(res.get("last_reply", ""))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_dialogue_send(args: argparse.Namespace) -> int:
+    if not (args.auto_send and args.ack_risk):
+        print(
+            "REFUSED: Full-auto dialogue-send requires BOTH --auto-send and --ack-risk.\n"
+            + RISK_NOTICE,
+            file=sys.stderr,
+        )
+        return 2
+    print(RISK_NOTICE, file=sys.stderr)
+    port = cdp_client.resolve_port(args.port)
+    text = _load_prompt_text(args)
+    tab = _select_tab_prefer(port, ("situationaldialogue",), target_id=args.target, match=args.match)
+    ws_url = tab["webSocketDebuggerUrl"]
+
+    before = _eval_json(ws_url, JS_DIALOGUE_READ) or {}
+    prev_count = int(before.get("assistant_count") or 0)
+    prev_text = str(before.get("last_reply") or "")
+
+    prefill = _dialogue_insert_text_via_cdp(ws_url, text)
+    if not prefill.get("ok"):
+        print(json.dumps({"ok": False, "stage": "prefill", **prefill}, ensure_ascii=False, indent=2))
+        return 1
+    time.sleep(0.3)
+    click_res = _eval_json(
+        ws_url,
+        """(() => {
+          const btn = document.querySelector('button.send-button');
+          if (!btn) return { ok: false, error: 'button.send-button not found.' };
+          if (btn.disabled) return { ok: false, error: 'button.send-button is disabled.' };
+          btn.click();
+          return { ok: true, selector: 'button.send-button', finished: false };
+        })()""",
+    ) or {}
+    if not click_res.get("ok"):
+        print(json.dumps({"ok": False, "stage": "send", "prefill": prefill, "click": click_res}, ensure_ascii=False, indent=2))
+        return 1
+    payload: dict[str, Any] = {
+        "ok": True,
+        "mode": "full_auto_sent",
+        "sent": True,
+        "finished": False,
+        "tab_id": tab["id"],
+        "prefill": prefill,
+        "click": click_res,
+    }
+    if args.wait_reply:
+        reply_res = _dialogue_wait_for_reply(ws_url, timeout=args.timeout, poll=args.poll, prev_count=prev_count, prev_text=prev_text)
+        payload["reply"] = reply_res
+        payload["ok"] = bool(reply_res.get("ok"))
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if payload["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -979,6 +1586,76 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--target", help="Target ID prefix")
     p_send.add_argument("--match", help="Tab title/URL substring")
     p_send.set_defaults(func=cmd_ai_send)
+
+    # --- Unsubmitted `mooc2/work/dowork` staging (NEVER auto-submits final homework!) ---
+    p_wi = sub.add_parser("work-inspect", help="Inspect live mooc2/work/dowork questions, UEditor & attachments (read-only)")
+    p_wi.add_argument("--target", help="Target ID prefix")
+    p_wi.add_argument("--match", help="Tab title/URL substring (e.g. dowork)")
+    p_wi.set_defaults(func=cmd_work_inspect)
+
+    p_wp = sub.add_parser("work-prefill", help="[Half-auto] Prefill a dowork UEditor answer WITHOUT saving or submitting")
+    p_wp.add_argument("--qid", required=True, help="Question ID (from work-inspect)")
+    p_wp.add_argument("--text", help="Plain text or HTML content")
+    p_wp.add_argument("--file", help="UTF-8 file containing answer text or HTML")
+    p_wp.add_argument("--html", action="store_true", help="Treat input as raw HTML instead of plain text")
+    p_wp.add_argument("--target", help="Target ID prefix")
+    p_wp.add_argument("--match", help="Tab title/URL substring")
+    p_wp.set_defaults(func=cmd_work_prefill)
+
+    p_wa = sub.add_parser("work-attach", help="[Half-auto] Upload local file (.edx/.eddx/.xlsx/etc.) and insert into dowork UEditor")
+    p_wa.add_argument("--qid", required=True, help="Question ID (from work-inspect)")
+    p_wa.add_argument("--file", required=True, help="Path to local file to upload (max 500MB; .html/.gif blocked)")
+    p_wa.add_argument("--target", help="Target ID prefix")
+    p_wa.add_argument("--match", help="Tab title/URL substring")
+    p_wa.set_defaults(func=cmd_work_attach)
+
+    p_ws = sub.add_parser("work-save-draft", help="[Gated] Trigger dowork 「暂时保存」 draft save only (NEVER submits)")
+    p_ws.add_argument("--ack-risk", action="store_true", help="Acknowledge overwriting draft in browser")
+    p_ws.add_argument("--target", help="Target ID prefix")
+    p_ws.add_argument("--match", help="Tab title/URL substring")
+    p_ws.set_defaults(func=cmd_work_save_draft)
+
+    # --- Real `AI实践-作答` (`situationalDialogue`) copilot ---
+    p_di = sub.add_parser("dialogue-info", help="Inspect live situationalDialogue DOM & read-only load-data metadata")
+    p_di.add_argument("--target", help="Target ID prefix")
+    p_di.add_argument("--match", help="Tab title/URL substring")
+    p_di.set_defaults(func=cmd_dialogue_info)
+
+    p_dp = sub.add_parser("dialogue-prefill", help="[Half-auto] Type message via CDP Input.insertText (works with notAllowPaste=1)")
+    p_dp.add_argument("--text", help="Message text to insert")
+    p_dp.add_argument("--file", help="UTF-8 file containing message text")
+    p_dp.add_argument("--target", help="Target ID prefix")
+    p_dp.add_argument("--match", help="Tab title/URL substring")
+    p_dp.set_defaults(func=cmd_dialogue_prefill)
+
+    p_dr = sub.add_parser("dialogue-read", help="Read situationalDialogue conversation messages (read-only)")
+    p_dr.add_argument("--limit", type=int, default=10, help="Last N messages (0 = all)")
+    p_dr.add_argument("--target", help="Target ID prefix")
+    p_dr.add_argument("--match", help="Tab title/URL substring")
+    p_dr.add_argument("--json", action="store_true")
+    p_dr.set_defaults(func=cmd_dialogue_read)
+
+    p_dw = sub.add_parser("dialogue-wait-reply", help="Wait for situationalDialogue AI reply to finish")
+    p_dw.add_argument("--timeout", type=float, default=90.0)
+    p_dw.add_argument("--poll", type=float, default=1.0)
+    p_dw.add_argument("--prev-count", type=int, default=None)
+    p_dw.add_argument("--prev-text", default=None)
+    p_dw.add_argument("--target", help="Target ID prefix")
+    p_dw.add_argument("--match", help="Tab title/URL substring")
+    p_dw.add_argument("--json", action="store_true")
+    p_dw.set_defaults(func=cmd_dialogue_wait_reply)
+
+    p_ds = sub.add_parser("dialogue-send", help="[Full-auto opt-in] Type & send in situationalDialogue (requires --auto-send --ack-risk; never clicks 结束对话)")
+    p_ds.add_argument("--text", help="Message text to send")
+    p_ds.add_argument("--file", help="UTF-8 file containing message text")
+    p_ds.add_argument("--auto-send", action="store_true", help="Opt into clicking button.send-button automatically")
+    p_ds.add_argument("--ack-risk", action="store_true", help="Acknowledge 误发/配额消耗/不可撤回/风控 risks")
+    p_ds.add_argument("--wait-reply", action="store_true")
+    p_ds.add_argument("--timeout", type=float, default=90.0)
+    p_ds.add_argument("--poll", type=float, default=1.0)
+    p_ds.add_argument("--target", help="Target ID prefix")
+    p_ds.add_argument("--match", help="Tab title/URL substring")
+    p_ds.set_defaults(func=cmd_dialogue_send)
 
     return parser
 

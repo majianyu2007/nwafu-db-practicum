@@ -324,6 +324,77 @@ def cmd_activities(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tasks(args: argparse.Namespace) -> int:
+    client = _client_with_cookies(args)
+    course = client.resolve_course(args.course)
+    ctx = client.get_course_context(course.url)
+    res = client.get_task_engine_summary(ctx)
+    payload = {"course": asdict(course), **res}
+    lines = [
+        f"Course: {course.name} [{course.class_name or course.class_id}] ({res['task_count']} task-engine course(s)):"
+    ]
+    if not res["tasks"]:
+        lines.append("  (No task-engine project tasks linked to this class.)")
+    for t in res["tasks"]:
+        pct = f"{t['speed_percent']}%" if t.get("speed_percent") is not None else "N/A"
+        lines.append(
+            f"  Task: {t['name']} | {t['plan_finish_count']}/{t['plan_count']} ({pct}) | "
+            f"qualify={t['qualify_status'] or '-'}"
+        )
+        if t.get("error"):
+            lines.append(f"    [WARN] {t['error']}")
+        for g in t.get("groups", []):
+            lock = "UNLOCKED" if g["allow_study"] else f"LOCKED ({g['unlock_condition'] or '需完成前置'})"
+            lines.append(f"    [Group {g['sort']}] {g['name']} — {lock} ({g['plan_count']} plan(s))")
+            for idx, p in enumerate(g["plans"], 1):
+                tag = "[DONE]" if p["is_finish"] else "[TODO]"
+                rate = f"{p['job_complete_rate']}%" if p.get("job_complete_rate") is not None else "-"
+                extra = f" | score={p['total_score']}" if p.get("total_score") else ""
+                lines.append(f"      {idx}. {tag} [{p['plan_type_name'] or p['plan_type']}] {p['name']} ({rate}{extra})")
+    _emit(payload, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
+    return 0
+
+
+def cmd_ai_practice_info(args: argparse.Namespace) -> int:
+    client = _client_with_cookies(args)
+    target_url = args.url
+    if not target_url:
+        if not args.course:
+            raise ChaoxingError("Provide --url <situationalDialogue_url> (from the 任务 tab or browser).")
+        course = client.resolve_course(args.course)
+        ctx = client.get_course_context(course.url)
+        summary = client.get_task_engine_summary(ctx)
+        ai_plans = [
+            p
+            for t in summary["tasks"]
+            for g in t["groups"]
+            for p in g["plans"]
+            if p.get("plan_type") == 15 or "AI实践" in (p.get("plan_type_name") or "")
+        ]
+        for p in ai_plans:
+            if p.get("hyper_link") and "situationalDialogue" in p["hyper_link"]:
+                target_url = p["hyper_link"]
+                break
+        if not target_url:
+            names = ", ".join(p["name"] for p in ai_plans) or "(none)"
+            raise ChaoxingError(
+                f"Found AI实践 plan(s) ({names}) but task API did not expose a direct publishRelationUuid URL. "
+                "Open the task in the managed browser and pass `--url <situationalDialogue_url>`."
+            )
+    info = client.get_ai_practice_info(target_url)
+    lines = [
+        f"AI实践: {info['title']} ({info['start_time']} ~ {info['end_time']})",
+        f"  Pass Standard: {info['reach_standard']}分 (strict={info['score_strict_level'] or '-'}) | notAllowPaste={info['not_allow_paste']}",
+        f"  Quota: used={info['answer_count']} / limit={info['answer_count_limit']} (remain={info['remain_answer_count']})",
+        f"  Roles: student={info['user_character']} | AI={info['ai_character']} | model={info['model_mode'] or '-'}",
+        f"  Requirement: {info['requirement'][:260]}",
+        f"  Prologue: {info['prologue'][:200]}",
+        f"  Existing Records: {len(info['answer_records'])}",
+    ]
+    _emit(info, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
+    return 0
+
+
 def cmd_ai_workbench(args: argparse.Namespace) -> int:
     client = _client_with_cookies(args)
     course = client.resolve_course(args.course)
@@ -459,6 +530,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_act.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")
     p_act.add_argument("--type", choices=["all", "sign", "ai"], default="all", help="Filter activity kind (default: all)")
     p_act.set_defaults(func=cmd_activities)
+
+    p_tasks = sub.add_parser("tasks", parents=[common], help="Read-only dynamic task.chaoxing.com task-engine groups, plans & progress")
+    p_tasks.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")
+    p_tasks.set_defaults(func=cmd_tasks)
+
+    p_aip = sub.add_parser("ai-practice-info", parents=[common], help="Read-only metadata inspection for AI实践 situationalDialogue")
+    p_aip.add_argument("--url", help="Direct situationalDialogue URL (with courseid, clazzid, publishRelationUuid)")
+    p_aip.add_argument("--course", help="Optional course hint when attempting auto-discovery via `tasks`")
+    p_aip.set_defaults(func=cmd_ai_practice_info)
 
     p_ai = sub.add_parser("ai-workbench", parents=[common], help="Read-only inspection of course AI workbench (AI助教)")
     p_ai.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")

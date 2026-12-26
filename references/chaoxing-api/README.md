@@ -18,7 +18,8 @@
 | `passport2.chaoxing.com` | 登录认证、账号校验（`/mooc/accountManage`） | ✅ 已验证 |
 | `mooc2-ans.chaoxing.com` | 课程列表、主页、须知、章节、资料、`aiPracticeAssistant` | ✅ 已验证 |
 | `mooc1.chaoxing.com` | 作业、考试、资料直链下载、`ananas` 状态、`getStuAiWorkBench`、`ai-read`、`ai-writing` | ✅ 已验证 |
-| `mobilelearn.chaoxing.com` | 课堂活动、签到/签退、AI 实践（`/v2/apis/active/student/activelist`） | ✅ 标准 JSON |
+| `mobilelearn.chaoxing.com` | 课堂活动、签到/签退（`/v2/apis/active/student/activelist`）及任务引擎入口（`/v2/apis/active/getData`） | ✅ 标准 JSON |
+| `task.chaoxing.com` | 项目式学习/闯关任务引擎（分组解锁、作业、章节、AI 实践进度与达标标准） | ✅ 已验证 |
 | `fanyazyk2.chaoxing.com` | 资料助手 / AI 资源库（`/aizyk2mooc/frontv3/search`） | ✅ 已验证 |
 | `groupweb.chaoxing.com` | 课程讨论区（`/course/topic/topicList`） | ✅ 已验证 |
 | `stat2-ans.chaoxing.com` | 学习记录壳页（子 API 需前端 `statRequest.js` 签名，直连 403） | ⚠️ 仅托管浏览器查看 |
@@ -48,7 +49,10 @@
 | 作业列表 | `GET https://mooc1.chaoxing.com/mooc2/work/list` | 通用串 + `enc=<workEnc>`；XHR 头 | `<li data="<detail_url>" aria-label="...">`；已完成详情页（`mooc2/work/view`）为纯只读 DOM，无表单/提交按钮 |
 | 作业详情 | `GET <detail_url>` | URL 自带鉴权 | 兼容客观题 `<span>` 与主观 SQL 题 `<dd>` 答案 |
 | 考试列表 | `GET https://mooc1.chaoxing.com/exam-ans/mooc2/exam/exam-list` | 通用串 + `enc=<examEnc>&openc=<openc>`；XHR 头 | `viewExamAnswer('<examId>','<answerId>')` |
-| 活动/签到/AI 实践 | `GET https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist` | `fid=0&courseId=<id>&classId=<id>&showNotStartedActive=0`；XHR 头 | JSON `data.activeList[]`：`activeType` `2`=签到、`74`=签退、`77`=AI实践、`42`=练习、`19`=作业、`35`=任务、`43`=投票 |
+| 活动/签到/任务入口 | `GET https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist` | `fid=0&courseId=<id>&classId=<id>&showNotStartedActive=0`；XHR 头 | JSON `data.activeList[]`：`activeType` `2`=签到、`74`=签退、`77`=AI实践、`42`=练习、`19`=作业、`35`=任务、`43`=投票 |
+| **任务引擎入口（重要）** | `GET https://mobilelearn.chaoxing.com/v2/apis/active/getData` | `DB_STRATEGY=DEFAULT&courseId=<cid>&classId=<clid>` | 部分课程把闯关作业与 AI 实践放在 `task.chaoxing.com` 而非经典 `mooc2/work/list`；用 `cli.py tasks` 读取 |
+| **任务引擎详情** | `GET https://task.chaoxing.com/api/v1/middlePageApi/jumpStudyPlanList` → `POST /userStudyTask/getTaskSpeedOfProgress`、`POST /userStudyPlan/getGroupData`、`POST /userStudyPlan/getPlanDataByGroupId`、`GET /userStudyPlan/getUserStandard` | `taskId=<id>&moocClassId=<clid>` → `encryTaskUserId=<enc>` | 动态遍历全部分组与计划（不写死分组数/数量）；返回锁态、解锁条件、完成率与达标项 |
+| **AI 实践（情景对话）只读信息** | `GET mooc2-ans/ai-evaluate/v2/answer/answer-data-json`、`load-data` 与 `GET /ai-ans/ai-evaluate/v2/scene-chat/models` | `courseid`、`clazzid`、`cpi`、`publishRelationUuid` | 返回任务标题、时间窗、达标分（`reachStandard`）、配额（`remainAnswerCount`/`answerCountLimit`）、禁粘贴标识（`notAllowPaste`）、角色设定与历史记录；用 `cli.py ai-practice-info --url "<url>"` 读取 |
 
 ---
 
@@ -66,7 +70,29 @@
 
 ---
 
-## 5. 分工边界与排障
+## 5. 作业作答页（`mooc2/work/dowork`）与 AI 实践（`situationalDialogue`）现网规范
+
+> 均已通过现网只读核验；所有写操作仅在可见托管浏览器中经 [`chaoxing_copilot.py`](../browser/managed-browser.md) 分步执行，**严禁自动最终提交作业或结束对话评分**。
+
+### 5.1 未提交作业作答页（`mooc2/work/dowork`）
+
+- **题目与编辑器 DOM**：题块 `.questionLi.singleQuesId[typename][data="<qid>"]`（勿用 `.TiMu`，会匹配外层容器），题型隐藏域 `#answertype<qid>`（`4`=简答题），UEditor 实例 `UE.getEditor("answer<qid>")`（iframe `#ueditor_0`）。
+- **附件上传（`attachment_new`）**：页面顶部隐藏域提供 `#uploadEnc`、`#uploadTimeStamp`、`#userId`、`#uploadtype`；工具栏按钮 `#edui70.edui-for-attachment_new` 内嵌 WebUploader iframe。上传接口为：
+  - `POST https://mooc1.chaoxing.com/upload-ans/ueditorupload/attachment?uploadtype=work&source=1&enc2=<uploadEnc>&t=<uploadTimeStamp>&uid=<userId>`（multipart 字段 `upfile`，上限 500MB，本地上传禁止 `.html`/`.gif`，支持 `.edx`/`.eddx`/`.xlsx`）。
+  - 返回 `{"state":"SUCCESS","url":"...?objectId=<objId>","original":"<filename>","fileType":".<ext>","size":<bytes>}` 后，按 `uploadCommon.js:addFileToEditor` 插入 `insertCloud.html` 的 `<iframe class="attach-iframe" module="insertAttach" ...>`。
+- **暂存与提交**：
+  - 「暂时保存」：`a.fl[onclick="saveWork();"]`，同步 UEditor 后 AJAX `POST` 至 `#submitForm.action`（`pyFlag=1`），仅覆盖草稿，绝不提交。
+  - 「提交」：`a.completeBtn.fl[onclick="submitValidate();"]`，弹窗 `#workpop` 确认（`#popok`），超过限次弹出 `.verify-mask` 验证码；**必须由学生本人目视确认并点击**。
+
+### 5.2 AI 实践情景对话（`mooc2-ans-vue/situationalDialogue`）
+
+- **页面路由**：`/situationalDialogue`（预启动页，`button.start-button`）→ `/situationalDialogue/chat`（对话页）。
+- **对话 DOM（静态核验，0 次配额消耗）**：输入框 `textarea.input-textarea`（若 `notAllowPaste=1` 会拦截 DOM `paste` 事件，Co-Pilot 改用标准 CDP `Input.insertText` 键盘输入，不篡改页面事件监听器）；发送按钮 `button.send-button`；消息列表 `.message-list .message-row`（AI 气泡 `.message-bubble--ai` / `.message-bubble__markdown`，用户气泡 `.message-bubble--user`，加载态 `.message-bubble__loading`）；结束评分按钮 `button.finish-button`（**绝不自动点击**）。
+- **后端接口**：只读为 `answer-data-json`、`load-data`、`scene-chat/models`；写/流式（仅供文档记录）为 `POST .../answer/init`、`POST .../scene-chat`、`POST .../answer/submit`、`GET/SSE .../evaluate/stream`。
+
+---
+
+## 6. 分工边界与排障
 
 - **只读数据抓取**：用 `scripts/chaoxing/cli.py`（默认 `1.0s` 请求间隔，302 回登录页时重跑 `sync-cookies`）。
 - **签名统计与 AI 交互**：交由托管浏览器与 [`scripts/browser/chaoxing_copilot.py`](../browser/managed-browser.md)（半自动预填默认，全自动 `ai-send` 须显式 `--auto-send --ack-risk`）。
