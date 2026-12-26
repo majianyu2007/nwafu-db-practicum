@@ -116,6 +116,7 @@ def write_managed_marker(
     meta: Mapping[str, Any] | str | None = None,
     *,
     files: Iterable[str] | None = None,
+    managed_hashes: Mapping[str, str] | None = None,
 ) -> Path:
     """Atomically write ``.practicum-managed`` ownership metadata in ``dir_path``."""
     target_dir = Path(dir_path)
@@ -133,6 +134,15 @@ def write_managed_marker(
     if files is not None:
         normalized = sorted({normalize_rel_path(p) for p in files if normalize_rel_path(p)})
         payload["managed_files"] = normalized
+    if managed_hashes is not None:
+        norm_hashes: dict[str, str] = {}
+        for k, v in managed_hashes.items():
+            rel = normalize_rel_path(str(k))
+            if rel:
+                norm_hashes[rel] = str(v).strip().lower()
+        payload["managed_hashes"] = dict(sorted(norm_hashes.items()))
+        if files is None and "managed_files" not in payload:
+            payload["managed_files"] = sorted(norm_hashes.keys())
 
     marker_path = target_dir / MANAGED_MARKER
     write_text_utf8(

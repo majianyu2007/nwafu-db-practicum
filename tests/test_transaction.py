@@ -40,6 +40,7 @@ from core import (
     write_managed_marker,
     write_transaction_log,
 )
+from core.checks import check_artifact_integrity_stage
 
 
 def _write_file(path: Path, content: str | bytes) -> Path:
@@ -574,7 +575,8 @@ class TestRecoveryManifestCommitted(unittest.TestCase):
             self.assertTrue(extra.is_file())
             self.assertTrue(mp.is_file())
             self.assertTrue((deliv / "01-需求分析" / "new.txt").is_file())
-            self.assertEqual(load_transaction_log(ws)[0], Status.PASS)
+            # Pending manifest and WAL are cleared once commit point is confirmed.
+            self.assertEqual(load_transaction_log(ws)[0], Status.MISSING)
 
     def test_manifest_committed_preserves_unmarked_backup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -585,6 +587,7 @@ class TestRecoveryManifestCommitted(unittest.TestCase):
             self.assertEqual(res.status, Status.CONFLICT)
             self.assertEqual(res.transaction_state, TransactionState.COMMITTED_WITH_BACKUP)
             self.assertTrue((backup / "01-需求分析" / "old.txt").is_file())
+            self.assertEqual(load_transaction_log(ws)[0], Status.MISSING)
 
     def test_manifest_committed_rejects_mismatched_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -755,6 +758,410 @@ class TestCorruptTerminalAndOrphans(unittest.TestCase):
             self.assertIn(s_clean.name, res.removed_paths)
             self.assertTrue((s_unmarked / "keep.txt").is_file())
             self.assertIn(s_unmarked.name, res.preserved_paths)
+
+
+class TestHardenedOrphanAndWalUndoRedo(unittest.TestCase):
+    def _create_prev_release(self, ws: Path, prev_bid: str = "build-prev") -> tuple[Path, Path, dict[str, str], str]:
+        deliv = ws / "交付成品"
+        sql_fp = _write_file(deliv / "03-Oracle实施" / "01_ddl.sql", "CREATE TABLE t(id NUMBER);\n")
+        write_managed_marker(
+            deliv,
+            {"role": "deliverables", "build_id": prev_bid},
+            managed_hashes={"03-Oracle实施/01_ddl.sql": sha256_file(sql_fp)},
+        )
+        deliv_snap = snapshot_directory_hashes(ws, deliv)
+        mp, prev_sha = _write_valid_manifest(ws, prev_bid, "交付成品/03-Oracle实施/01_ddl.sql")
+        return deliv, mp, deliv_snap, prev_sha
+
+    def test_cleanup_orphan_preserves_modified_backup_sql_t97(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            self._create_prev_release(ws)
+            backup = ws / ".prev_build-20260101T000000Z-t97"
+            sql_fp = _write_file(backup / "03-Oracle实施" / "01_ddl.sql", "CREATE TABLE t(id NUMBER);\n")
+            write_managed_marker(
+                backup,
+                {"role": "deliverables_backup", "build_id": "prev"},
+                managed_hashes={"03-Oracle实施/01_ddl.sql": sha256_file(sql_fp)},
+            )
+            # User adds USER_NOTE inside orphan backup SQL.
+            _write_file(sql_fp, "CREATE TABLE t(id NUMBER);\n-- USER_NOTE: keep this\n")
+
+            res = cleanup_orphan_temp_dirs(ws)
+            self.assertIn(backup.name, res.preserved)
+            self.assertNotIn(backup.name, res.removed)
+            self.assertIn("USER_NOTE", sql_fp.read_text(encoding="utf-8"))
+
+    def test_cleanup_orphan_preserves_missing_managed_hashes_t98(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            self._create_prev_release(ws)
+
+            b_no_hash = ws / ".prev_build-20260101T000000Z-nohash"
+            f1 = _write_file(b_no_hash / "03-Oracle实施" / "01_ddl.sql", "SELECT 1 FROM dual;\n")
+            write_managed_marker(b_no_hash, {"role": "deliverables_backup"}, files=["03-Oracle实施/01_ddl.sql"])
+
+            s_no_hash = ws / ".staging_build-20260101T000000Z-nohash"
+            f2 = _write_file(s_no_hash / "report.pdf", b"%PDF-1.4")
+            write_managed_marker(s_no_hash, {"role": "staging"}, files=["report.pdf"])
+
+            # Empty managed_hashes must also be preserved.
+            s_empty_hash = ws / ".staging_build-20260101T000000Z-emptyhash"
+            f3 = _write_file(s_empty_hash / "a.txt", "data")
+            write_managed_marker(s_empty_hash, {"role": "staging"}, files=["a.txt"], managed_hashes={})
+
+            # Partial managed_hashes missing one actual file must also be preserved.
+            s_partial = ws / ".staging_build-20260101T000000Z-partial"
+            fa = _write_file(s_partial / "a.txt", "a")
+            fb = _write_file(s_partial / "b.txt", "b")
+            write_managed_marker(
+                s_partial,
+                {"role": "staging"},
+                files=["a.txt", "b.txt"],
+                managed_hashes={"a.txt": sha256_file(fa)},
+            )
+
+            # Legacy file_hashes covering all files cleanly IS removed.
+            s_legacy_ok = ws / ".staging_build-20260101T000000Z-legacyok"
+            fl = _write_file(s_legacy_ok / "ok.txt", "ok")
+            write_managed_marker(
+                s_legacy_ok,
+                {"role": "staging", "file_hashes": {"ok.txt": sha256_file(fl)}},
+            )
+
+            res = cleanup_orphan_temp_dirs(ws)
+            self.assertIn(b_no_hash.name, res.preserved)
+            self.assertIn(s_no_hash.name, res.preserved)
+            self.assertIn(s_empty_hash.name, res.preserved)
+            self.assertIn(s_partial.name, res.preserved)
+            self.assertIn(s_legacy_ok.name, res.removed)
+            self.assertTrue(f1.is_file())
+            self.assertTrue(f2.is_file())
+            self.assertTrue(f3.is_file())
+            self.assertTrue(fb.is_file())
+            self.assertFalse(s_legacy_ok.exists())
+
+    def test_cleanup_orphan_preserves_when_deliverables_missing_or_wal_active(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            # 交付成品/ is absent -> non-empty .prev_build-* is the only recoverable version.
+            backup = ws / ".prev_build-20260101T000000Z-onlycopy"
+            sql_fp = _write_file(backup / "03-Oracle实施" / "01_ddl.sql", "CREATE TABLE t(id INT);\n")
+            write_managed_marker(
+                backup,
+                {"role": "deliverables_backup"},
+                managed_hashes={"03-Oracle实施/01_ddl.sql": sha256_file(sql_fp)},
+            )
+            res_missing_deliv = cleanup_orphan_temp_dirs(ws)
+            self.assertIn(backup.name, res_missing_deliv.preserved)
+            self.assertTrue(sql_fp.is_file())
+
+            # Now create 交付成品/, but write an active WAL -> everything preserved!
+            _write_file(ws / "交付成品" / "03-Oracle实施" / "01_ddl.sql", "CREATE TABLE t2(id INT);\n")
+            staging = ws / ".staging_build-20260101T000000Z-walactive"
+            sf = _write_file(staging / "x.txt", "x")
+            write_managed_marker(staging, {"role": "staging"}, managed_hashes={"x.txt": sha256_file(sf)})
+            pm = _write_file(ws / ".pending_manifest_build-20260101T000000Z-walactive.json", "{}")
+            write_transaction_log(ws, create_transaction_record(build_id="build-active", state=WalState.PREPARED))
+
+            res_wal = cleanup_orphan_temp_dirs(ws)
+            self.assertIn(backup.name, res_wal.preserved)
+            self.assertIn(staging.name, res_wal.preserved)
+            self.assertIn(pm.name, res_wal.preserved)
+            self.assertEqual(res_wal.removed, [])
+
+    def test_wal_f01_crash_between_rename_deliv_to_backup_and_staging_to_deliv_t99(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            deliv, mp, deliv_before, prev_sha = self._create_prev_release(ws, "build-prev")
+
+            bid = new_build_id("build")
+            backup = ws / f".prev_{bid}"
+            staging = ws / f".staging_{bid}"
+            deliv.rename(backup)
+            new_fp = _write_file(staging / "03-Oracle实施" / "01_ddl.sql", "CREATE TABLE t_v2(id INT);\n")
+            write_managed_marker(
+                staging,
+                {"role": "staging", "build_id": bid},
+                managed_hashes={"03-Oracle实施/01_ddl.sql": sha256_file(new_fp)},
+            )
+            staging_snap = snapshot_directory_hashes(ws, staging)
+            pending = _write_file(ws / f".pending_manifest_{bid}.json", "{}")
+
+            write_transaction_log(
+                ws,
+                create_transaction_record(
+                    build_id=bid,
+                    previous_build_id="build-prev",
+                    deliverables_dir="交付成品",
+                    staging_dir=staging.name,
+                    backup_dir=backup.name,
+                    pending_manifest_path=pending.name,
+                    deliv_before_hashes=deliv_before,
+                    staging_hashes=staging_snap,
+                    prev_manifest_sha256=prev_sha,
+                    expected_manifest_sha256="f" * 64,
+                    state=WalState.PREPARED,
+                ),
+            )
+
+            res = recover_incomplete_transactions(ws)
+            self.assertTrue(res.ok, res.message)
+            self.assertTrue(res.recovered)
+            self.assertEqual(res.action, "undo_restored_backup")
+            self.assertEqual(res.transaction_state, TransactionState.ABORTED)
+            self.assertEqual(snapshot_directory_hashes(ws, deliv), deliv_before)
+            self.assertFalse(backup.exists())
+            self.assertFalse(staging.exists())
+            self.assertFalse(pending.exists())
+            self.assertEqual(sha256_file(mp), prev_sha)
+            self.assertEqual(load_transaction_log(ws)[0], Status.MISSING)
+
+            # T105: Second consecutive recovery is idempotent no-op.
+            res2 = recover_incomplete_transactions(ws)
+            self.assertTrue(res2.ok)
+            self.assertFalse(res2.recovered)
+            self.assertEqual(res2.action, "none")
+
+    def test_wal_f02_crash_after_second_rename_while_wal_still_prepared_t100(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            deliv, mp, deliv_before, prev_sha = self._create_prev_release(ws, "build-prev")
+
+            bid = new_build_id("build")
+            backup = ws / f".prev_{bid}"
+            deliv.rename(backup)
+            new_fp = _write_file(deliv / "03-Oracle实施" / "01_ddl.sql", "CREATE TABLE t_v2(id INT);\n")
+            write_managed_marker(
+                deliv,
+                {"role": "deliverables", "build_id": bid},
+                managed_hashes={"03-Oracle实施/01_ddl.sql": sha256_file(new_fp)},
+            )
+            staging_snap = snapshot_directory_hashes(ws, deliv)
+            pending = _write_file(ws / f".pending_manifest_{bid}.json", "{}")
+
+            write_transaction_log(
+                ws,
+                create_transaction_record(
+                    build_id=bid,
+                    previous_build_id="build-prev",
+                    deliverables_dir="交付成品",
+                    staging_dir=f".staging_{bid}",  # Already renamed onto deliv
+                    backup_dir=backup.name,
+                    pending_manifest_path=pending.name,
+                    deliv_before_hashes=deliv_before,
+                    staging_hashes=staging_snap,
+                    prev_manifest_sha256=prev_sha,
+                    expected_manifest_sha256="e" * 64,
+                    state=WalState.PREPARED,
+                ),
+            )
+
+            res = recover_incomplete_transactions(ws)
+            self.assertTrue(res.ok, res.message)
+            self.assertTrue(res.recovered)
+            self.assertEqual(res.action, "rolled_back_swapped")
+            self.assertEqual(snapshot_directory_hashes(ws, deliv), deliv_before)
+            self.assertFalse(backup.exists())
+            self.assertFalse(pending.exists())
+            self.assertEqual(sha256_file(mp), prev_sha)
+            self.assertEqual(load_transaction_log(ws)[0], Status.MISSING)
+
+    def test_wal_f03_crash_after_manifest_committed_wal_still_swapped_redo_t101(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            deliv, mp, deliv_before, prev_sha = self._create_prev_release(ws, "build-prev")
+
+            bid = new_build_id("build")
+            backup = ws / f".prev_{bid}"
+            deliv.rename(backup)
+            _write_file(deliv / "03-Oracle实施" / "01_ddl.sql", "CREATE TABLE t_v2(id INT);\n")
+            write_managed_marker(deliv, {"role": "deliverables", "build_id": bid}, files=["03-Oracle实施/01_ddl.sql"])
+            staging_snap = snapshot_directory_hashes(ws, deliv)
+
+            # Write new manifest (commit point crossed) while WAL is STILL SWAPPED!
+            _, expected_new_sha = _write_valid_manifest(ws, bid, "交付成品/03-Oracle实施/01_ddl.sql")
+            pending = _write_file(ws / f".pending_manifest_{bid}.json", mp.read_text(encoding="utf-8"))
+
+            write_transaction_log(
+                ws,
+                create_transaction_record(
+                    build_id=bid,
+                    previous_build_id="build-prev",
+                    deliverables_dir="交付成品",
+                    staging_dir=f".staging_{bid}",
+                    backup_dir=backup.name,
+                    pending_manifest_path=pending.name,
+                    deliv_before_hashes=deliv_before,
+                    staging_hashes=staging_snap,
+                    prev_manifest_sha256=prev_sha,
+                    expected_manifest_sha256=expected_new_sha,
+                    state=WalState.SWAPPED,
+                ),
+            )
+
+            res = recover_incomplete_transactions(ws)
+            self.assertTrue(res.ok, res.message)
+            self.assertTrue(res.recovered)
+            self.assertEqual(res.action, "redo_committed")
+            self.assertEqual(res.transaction_state, TransactionState.COMMITTED)
+            self.assertEqual(snapshot_directory_hashes(ws, deliv), staging_snap)
+            self.assertEqual(sha256_file(mp), expected_new_sha)
+            self.assertFalse(backup.exists())
+            self.assertFalse(pending.exists())
+            self.assertEqual(load_transaction_log(ws)[0], Status.MISSING)
+
+            # Sub-case: backup already absent -> redo_finalized
+            pending2 = _write_file(ws / f".pending_manifest_{bid}.json", mp.read_text(encoding="utf-8"))
+            write_transaction_log(
+                ws,
+                create_transaction_record(
+                    build_id=bid,
+                    previous_build_id="build-prev",
+                    deliverables_dir="交付成品",
+                    backup_dir=backup.name,
+                    pending_manifest_path=pending2.name,
+                    deliv_before_hashes=deliv_before,
+                    staging_hashes=staging_snap,
+                    prev_manifest_sha256=prev_sha,
+                    expected_manifest_sha256=expected_new_sha,
+                    state=WalState.SWAPPED,
+                ),
+            )
+            res2 = recover_incomplete_transactions(ws)
+            self.assertTrue(res2.ok)
+            self.assertEqual(res2.action, "redo_finalized")
+            self.assertEqual(res2.transaction_state, TransactionState.COMMITTED)
+            self.assertFalse(pending2.exists())
+
+            # Sub-case: deliverables modified after commit -> CONFLICT, WAL retained
+            _write_file(deliv / "03-Oracle实施" / "01_ddl.sql", "CREATE TABLE t_user_edit(id INT);\n")
+            write_transaction_log(
+                ws,
+                create_transaction_record(
+                    build_id=bid,
+                    previous_build_id="build-prev",
+                    deliverables_dir="交付成品",
+                    deliv_before_hashes=deliv_before,
+                    staging_hashes=staging_snap,
+                    prev_manifest_sha256=prev_sha,
+                    expected_manifest_sha256=expected_new_sha,
+                    state=WalState.SWAPPED,
+                ),
+            )
+            res3 = recover_incomplete_transactions(ws)
+            self.assertEqual(res3.status, Status.CONFLICT)
+            self.assertEqual(res3.action, "conflict_redo_deliverables")
+            self.assertEqual(load_transaction_log(ws)[0], Status.PASS)
+
+    def test_wal_first_publish_undo_and_mid_recovery_crash_t104_t105(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            bid = new_build_id("build")
+            deliv = ws / "交付成品"
+            _write_file(deliv / "01-需求分析" / "a.txt", "first-publish")
+            write_managed_marker(deliv, {"role": "deliverables", "build_id": bid}, files=["01-需求分析/a.txt"])
+            staging_snap = snapshot_directory_hashes(ws, deliv)
+
+            # Morphology D: first publish, no prev manifest, no backup, no staging
+            write_transaction_log(
+                ws,
+                create_transaction_record(
+                    build_id=bid,
+                    deliverables_dir="交付成品",
+                    deliv_before_hashes={},
+                    staging_hashes=staging_snap,
+                    state=WalState.SWAPPED,
+                ),
+            )
+            res_d = recover_incomplete_transactions(ws)
+            self.assertTrue(res_d.ok, res_d.message)
+            self.assertEqual(res_d.action, "rolled_back_swapped")
+            self.assertFalse(deliv.exists())
+            self.assertEqual(load_transaction_log(ws)[0], Status.MISSING)
+
+        # T104: simulated crash midway through Morphology B (backup already renamed to deliv, staging still exists)
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            deliv, _, deliv_before, prev_sha = self._create_prev_release(ws, "build-prev")
+            bid = new_build_id("build")
+            staging = ws / f".staging_{bid}"
+            _write_file(staging / "new.txt", "new")
+            write_managed_marker(staging, {"role": "staging", "build_id": bid}, files=["new.txt"])
+            write_transaction_log(
+                ws,
+                create_transaction_record(
+                    build_id=bid,
+                    previous_build_id="build-prev",
+                    deliverables_dir="交付成品",
+                    staging_dir=staging.name,
+                    backup_dir=f".prev_{bid}",  # Already restored to deliv
+                    deliv_before_hashes=deliv_before,
+                    staging_hashes=snapshot_directory_hashes(ws, staging),
+                    prev_manifest_sha256=prev_sha,
+                    state=WalState.SWAPPED,
+                ),
+            )
+            res_mid = recover_incomplete_transactions(ws)
+            self.assertTrue(res_mid.ok, res_mid.message)
+            self.assertEqual(res_mid.action, "cleaned_prepared")
+            self.assertFalse(staging.exists())
+            self.assertEqual(snapshot_directory_hashes(ws, deliv), deliv_before)
+            self.assertEqual(load_transaction_log(ws)[0], Status.MISSING)
+
+            # T105: consecutive call is idempotent.
+            res_again = recover_incomplete_transactions(ws)
+            self.assertTrue(res_again.ok)
+            self.assertFalse(res_again.recovered)
+            self.assertEqual(res_again.action, "none")
+
+    def test_check_artifact_integrity_stage_detects_incomplete_wal_t112(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            self._create_prev_release(ws, "build-prev")
+            paths = {
+                "deliverables_dir": "交付成品",
+                "sql_dist_dir": "sql/dist",
+                "sql_src_dir": "sql/src",
+                "tfd_dir": "specs/tfd",
+                "dfd_dir": "specs/dfd",
+                "er_dir": "specs/er",
+                "dd_file": "specs/dd.json",
+                "relations_file": "specs/relations.json",
+                "facts_file": "specs/project_facts.json",
+                "ppt_deck_file": "ppt/deck.json",
+                "report_dir": "report",
+            }
+            # Hanging PREPARED WAL
+            write_transaction_log(
+                ws,
+                create_transaction_record(build_id="build-hang", state=WalState.PREPARED),
+            )
+            strict_res = check_artifact_integrity_stage(ws, paths, profile="draft", strict=True)
+            self.assertEqual(strict_res["status"], Status.FAIL.value)
+            self.assertEqual(strict_res["details"]["code"], "INCOMPLETE-TRANSACTION-WAL")
+
+            release_res = check_artifact_integrity_stage(ws, paths, profile="release", strict=False)
+            self.assertEqual(release_res["status"], Status.FAIL.value)
+            self.assertEqual(release_res["details"]["code"], "INCOMPLETE-TRANSACTION-WAL")
+
+            # Non-strict draft remains compatible with T96.
+            draft_res = check_artifact_integrity_stage(ws, paths, profile="draft", strict=False)
+            self.assertEqual(draft_res["status"], Status.PASS.value)
+
+            # Corrupt WAL also fails under strict/release.
+            (ws / TRANSACTION_LOG_FILENAME).write_text("{corrupt", encoding="utf-8")
+            corrupt_res = check_artifact_integrity_stage(ws, paths, profile="release", strict=True)
+            self.assertEqual(corrupt_res["status"], Status.FAIL.value)
+            self.assertEqual(corrupt_res["details"]["code"], "INCOMPLETE-TRANSACTION-WAL")
+
+            # Terminal WAL does not fail.
+            write_transaction_log(
+                ws,
+                create_transaction_record(build_id="build-done", state=WalState.CLEANED),
+            )
+            ok_res = check_artifact_integrity_stage(ws, paths, profile="release", strict=True)
+            self.assertNotEqual(ok_res.get("details", {}).get("code"), "INCOMPLETE-TRANSACTION-WAL")
 
 
 if __name__ == "__main__":

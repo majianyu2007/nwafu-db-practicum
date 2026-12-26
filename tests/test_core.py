@@ -38,6 +38,7 @@ from core import (
     assess_write,
     build_artifact_entry,
     check_artifact_integrity,
+    clear_pending_stage_artifacts,
     coerce_status,
     collect_stage_manifest_entries,
     compute_course_config_sha256,
@@ -60,7 +61,10 @@ from core import (
     new_build_id,
     normalize_rel_path,
     parse_course_yaml,
+    promote_pending_stage_artifacts,
+    read_managed_marker,
     read_text_utf8,
+    record_pending_stage_artifacts,
     record_stage_artifacts,
     resolve_delivery_artifacts,
     resolve_ppt_asset,
@@ -1371,6 +1375,107 @@ class TestLifecycle(unittest.TestCase):
                 return
             with self.assertRaises(WorkspaceSecurityError):
                 snapshot_directory_hashes(ws, link_dir)
+
+    def test_write_managed_marker_supports_managed_hashes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / ".prev_build-1"
+            fp = d / "03-Oracle实施" / "01_ddl.sql"
+            fp.parent.mkdir(parents=True)
+            fp.write_text("SELECT 1 FROM dual;\n", encoding="utf-8")
+            digest = sha256_file(fp)
+            write_managed_marker(
+                d,
+                {"role": "deliverables_backup"},
+                managed_hashes={"./03-Oracle实施/01_ddl.sql": digest.upper()},
+            )
+            marker = read_managed_marker(d)
+            assert marker is not None
+            self.assertEqual(marker["managed_files"], ["03-Oracle实施/01_ddl.sql"])
+            self.assertEqual(marker["managed_hashes"], {"03-Oracle实施/01_ddl.sql": digest})
+
+    def test_pending_stages_prewrite_promote_clear_and_dual_layer_assess_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            sm_path = stage_manifest_path(ws)
+            mp = ws / "build_manifest.json"
+            diag_dir = ws / "diagrams"
+            diag_dir.mkdir(parents=True)
+
+            # Previous committed v1 files in stages["diagrams"]
+            a_fp = diag_dir / "a.svg"
+            b_fp = diag_dir / "b.svg"
+            a_fp.write_text("<svg>a-v1</svg>", encoding="utf-8")
+            b_fp.write_text("<svg>b-v1</svg>", encoding="utf-8")
+            record_stage_artifacts(ws, "diagrams", [a_fp, b_fp], "bid-1")
+
+            # Compute intended v2 hashes BEFORE os.replace happens
+            tmp_a = ws / "tmp_a_v2.svg"
+            tmp_b = ws / "tmp_b_v2.svg"
+            tmp_a.write_text("<svg>a-v2</svg>", encoding="utf-8")
+            tmp_b.write_text("<svg>b-v2</svg>", encoding="utf-8")
+            sha_a_v2 = sha256_file(tmp_a)
+            sha_b_v2 = sha256_file(tmp_b)
+            record_pending_stage_artifacts(
+                ws,
+                "diagrams",
+                [
+                    {"path": "diagrams/a.svg", "sha256": sha_a_v2, "origin": "generated"},
+                    {"path": "diagrams/b.svg", "sha256": sha_b_v2, "origin": "generated"},
+                ],
+                "bid-2",
+                encoding_mode="utf8",
+            )
+
+            # Validation rejects invalid pending_stages
+            self.assertTrue(validate_stage_manifest_data({"schema_version": 1, "stages": {}, "pending_stages": []}))
+
+            # Simulated F04/F08 crash: a.svg replaced with v2, b.svg still v1
+            a_fp.write_text("<svg>a-v2</svg>", encoding="utf-8")
+            loaded = load_stage_manifest_strict(sm_path)
+            self.assertEqual(loaded.status, Status.PASS)
+            assert loaded.data is not None
+            self.assertIn("diagrams", loaded.data["pending_stages"])
+            merged = collect_stage_manifest_entries(loaded.data)
+            self.assertEqual(merged["diagrams/a.svg"]["sha256"], sha_a_v2)
+            self.assertEqual(merged["diagrams/b.svg"]["sha256"], sha_b_v2)
+
+            # Both a.svg (matches pending v2) and b.svg (matches committed v1) are safely retryable!
+            dec_a = assess_write(ws, "diagrams/a.svg", mp, stage_manifest=sm_path)
+            self.assertTrue(dec_a.allowed)
+            self.assertEqual(dec_a.reason, "unchanged_stage_generated")
+            dec_b = assess_write(ws, "diagrams/b.svg", mp, stage_manifest=sm_path)
+            self.assertTrue(dec_b.allowed)
+            self.assertEqual(dec_b.reason, "unchanged_stage_generated")
+
+            # User-modified file matches NEITHER v1 NOR v2 -> CONFLICT!
+            a_fp.write_text("<svg>user-hand-edited</svg>", encoding="utf-8")
+            dec_user = assess_write(ws, "diagrams/a.svg", mp, stage_manifest=sm_path)
+            self.assertFalse(dec_user.allowed)
+            self.assertEqual(dec_user.status, Status.CONFLICT)
+            self.assertEqual(dec_user.reason, "user_modified_generated")
+
+            # Promote pending_stages -> stages and remove pending_stages key
+            a_fp.write_text("<svg>a-v2</svg>", encoding="utf-8")
+            b_fp.write_text("<svg>b-v2</svg>", encoding="utf-8")
+            promote_pending_stage_artifacts(ws, "diagrams")
+            after_promote = load_stage_manifest_strict(sm_path)
+            assert after_promote.data is not None
+            self.assertNotIn("pending_stages", after_promote.data)
+            self.assertEqual(after_promote.data["last_build_id"], "bid-2")
+            self.assertEqual(after_promote.data["stages"]["diagrams"]["build_id"], "bid-2")
+
+            # record_pending + clear_pending_stage_artifacts
+            c_fp = ws / "diagrams" / "c.svg"
+            record_pending_stage_artifacts(
+                ws,
+                "diagrams_extra",
+                [{"path": "diagrams/c.svg", "sha256": "c" * 64, "origin": "generated"}],
+                "bid-3",
+            )
+            self.assertIn("diagrams_extra", load_stage_manifest_strict(sm_path).data["pending_stages"])
+            clear_pending_stage_artifacts(ws, "diagrams_extra")
+            self.assertNotIn("pending_stages", load_stage_manifest_strict(sm_path).data)
+            self.assertFalse(c_fp.exists())
 
 
 if __name__ == "__main__":

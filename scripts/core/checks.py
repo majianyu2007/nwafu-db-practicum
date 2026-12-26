@@ -48,6 +48,12 @@ from .lifecycle import (
 )
 from .manifest import load_manifest_strict, sha256_file
 from .status import Status, aggregate_status, coerce_status
+from .transaction import (
+    TERMINAL_WAL_STATES,
+    TRANSACTION_LOG_FILENAME,
+    WalState,
+    load_transaction_log,
+)
 
 VALID_SUBMISSION_MODES: tuple[str, ...] = ("sample", "identified", "anonymous")
 
@@ -527,8 +533,53 @@ def check_artifact_integrity_stage(
     profile: str,
     strict: bool,
 ) -> dict[str, Any]:
-    """Independent integrity gate for ``build_manifest.json`` and deliverables (#04, T21-T23/T32)."""
+    """Independent integrity gate for ``build_manifest.json``, WAL, and deliverables (#04, T21-T23/T32/T112)."""
     ws_root = ws_dir.resolve()
+
+    # T112: Under --strict or --profile release, any hanging/corrupt WAL must block PASS.
+    if profile == "release" or strict:
+        wal_status, wal_record, wal_reason = load_transaction_log(ws_root)
+        if wal_status is Status.CORRUPT:
+            msg = f"FAIL: INCOMPLETE-TRANSACTION-WAL (corrupt {TRANSACTION_LOG_FILENAME}): {wal_reason}"
+            return stage_result(
+                "artifact_integrity",
+                Status.FAIL,
+                msg,
+                details={
+                    "code": "INCOMPLETE-TRANSACTION-WAL",
+                    "wal_status": wal_status.value,
+                    "transaction_log": TRANSACTION_LOG_FILENAME,
+                    "reason": wal_reason,
+                },
+                output=f"[FAIL] INCOMPLETE-TRANSACTION-WAL {TRANSACTION_LOG_FILENAME}: {wal_reason}",
+            )
+        if wal_status is Status.PASS and wal_record is not None:
+            raw_state = str(wal_record.get("state") or "").strip().upper()
+            try:
+                wal_state = WalState(raw_state)
+            except ValueError:
+                wal_state = None
+            if wal_state is None or wal_state not in TERMINAL_WAL_STATES:
+                bid = wal_record.get("build_id")
+                state_label = wal_state.value if wal_state is not None else raw_state
+                msg = f"FAIL: INCOMPLETE-TRANSACTION-WAL (state={state_label}, build_id={bid})"
+                return stage_result(
+                    "artifact_integrity",
+                    Status.FAIL,
+                    msg,
+                    details={
+                        "code": "INCOMPLETE-TRANSACTION-WAL",
+                        "wal_status": wal_status.value,
+                        "wal_state": state_label,
+                        "build_id": bid,
+                        "transaction_log": TRANSACTION_LOG_FILENAME,
+                    },
+                    output=(
+                        f"[FAIL] INCOMPLETE-TRANSACTION-WAL {TRANSACTION_LOG_FILENAME}: "
+                        f"incomplete transaction state={state_label} build_id={bid}"
+                    ),
+                )
+
     bm_path = ws_root / BUILD_MANIFEST_NAME
     bm_res = load_manifest_strict(bm_path)
 

@@ -132,13 +132,10 @@ def collect_manifest_entries(manifest_data: Mapping[str, Any]) -> dict[str, dict
     return merged
 
 
-def collect_stage_manifest_entries(stage_data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """Collect normalized artifact entries across all stages in a stage manifest."""
-    merged: dict[str, dict[str, Any]] = {}
-    stages = stage_data.get("stages")
-    if not isinstance(stages, Mapping):
-        return merged
-    for stage_name, stage_info in stages.items():
+def _iter_stage_section_entries(section: Any) -> Iterable[dict[str, Any]]:
+    if not isinstance(section, Mapping):
+        return
+    for stage_name, stage_info in section.items():
         if not isinstance(stage_info, Mapping):
             continue
         artifacts = stage_info.get("artifacts")
@@ -151,7 +148,30 @@ def collect_stage_manifest_entries(stage_data: Mapping[str, Any]) -> dict[str, d
             entry = dict(item)
             entry["path"] = rel
             entry.setdefault("stage", str(stage_name))
-            merged[rel] = entry
+            yield entry
+
+
+def _collect_stage_manifest_entry_lists(
+    stage_data: Mapping[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """Collect all entries per normalized path across both ``stages`` and ``pending_stages``."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for section_key in ("stages", "pending_stages"):
+        for entry in _iter_stage_section_entries(stage_data.get(section_key)):
+            grouped.setdefault(entry["path"], []).append(entry)
+    return grouped
+
+
+def collect_stage_manifest_entries(stage_data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Collect normalized artifact entries across both ``stages`` and ``pending_stages``.
+
+    Entries in ``pending_stages`` override older committed entries in ``stages``
+    for the same path so pre-written stage intents take precedence during recovery.
+    """
+    merged: dict[str, dict[str, Any]] = {}
+    for section_key in ("stages", "pending_stages"):
+        for entry in _iter_stage_section_entries(stage_data.get(section_key)):
+            merged[entry["path"]] = entry
     return merged
 
 
@@ -410,8 +430,9 @@ def assess_generated_removal(
 
     # Condition 2: Registered in at least one valid manifest
     pub_entry = collect_manifest_entries(pub_data).get(rel) if pub_data is not None else None
-    stage_entry = collect_stage_manifest_entries(stage_data).get(rel) if stage_data is not None else None
-    if pub_entry is None and stage_entry is None:
+    stage_entries = _collect_stage_manifest_entry_lists(stage_data).get(rel, []) if stage_data is not None else []
+    stage_entry = stage_entries[-1] if stage_entries else None
+    if pub_entry is None and not stage_entries:
         return RemovalDecision(
             False,
             "UNREGISTERED",
@@ -470,17 +491,19 @@ def assess_generated_removal(
             return pub_decision
 
     stage_decision: RemovalDecision | None = None
-    if stage_entry is not None:
-        stage_decision = _assess_entry_removal_conditions(
+    for cand_entry in reversed(stage_entries):
+        cand_dec = _assess_entry_removal_conditions(
             root,
             rel,
-            stage_entry,
+            cand_entry,
             actual_sha,
             primary_inputs=primary_inputs,
             manifest_label=".practicum-stage-manifest.json",
         )
-        if stage_decision.allowed:
-            return stage_decision
+        if cand_dec.allowed:
+            return cand_dec
+        if stage_decision is None:
+            stage_decision = cand_dec
 
     # Return the most informative blocking decision.
     if pub_decision is not None and stage_decision is not None:
@@ -662,8 +685,9 @@ def assess_write(
         )
 
     pub_entry = collect_manifest_entries(pub_data).get(rel) if pub_data is not None else None
-    stage_entry = collect_stage_manifest_entries(stage_data).get(rel) if stage_data is not None else None
-    if pub_entry is None and stage_entry is None:
+    stage_entries = _collect_stage_manifest_entry_lists(stage_data).get(rel, []) if stage_data is not None else []
+    stage_entry = stage_entries[-1] if stage_entries else None
+    if pub_entry is None and not stage_entries:
         return WriteDecision(
             False,
             Status.CONFLICT,
@@ -686,6 +710,18 @@ def assess_write(
             entry=pub_entry,
         )
 
+    for cand_entry in reversed(stage_entries):
+        cand_origin = str(cand_entry.get("origin") or "").strip().lower()
+        if cand_origin == "imported":
+            return WriteDecision(
+                False,
+                Status.CONFLICT,
+                "imported_protected",
+                f"Conflict: preserved imported file '{rel}' (stage manifest origin=imported)",
+                path=rel,
+                entry=cand_entry,
+            )
+
     actual_sha = sha256_file(fp)
 
     if pub_entry is not None and pub_origin == "generated":
@@ -701,18 +737,10 @@ def assess_write(
                     entry=pub_entry,
                 )
 
-    if stage_entry is not None:
-        if stage_origin == "imported":
-            return WriteDecision(
-                False,
-                Status.CONFLICT,
-                "imported_protected",
-                f"Conflict: preserved imported file '{rel}' (stage manifest origin=imported)",
-                path=rel,
-                entry=stage_entry,
-            )
-        if stage_origin == "generated":
-            expected_stage_sha = stage_entry.get("sha256")
+    for cand_entry in reversed(stage_entries):
+        cand_origin = str(cand_entry.get("origin") or "").strip().lower()
+        if cand_origin == "generated":
+            expected_stage_sha = cand_entry.get("sha256")
             if isinstance(expected_stage_sha, str) and expected_stage_sha.strip():
                 if actual_sha.lower() == expected_stage_sha.strip().lower():
                     return WriteDecision(
@@ -721,7 +749,7 @@ def assess_write(
                         "unchanged_stage_generated",
                         f"Unchanged stage-generated file '{rel}'; overwrite allowed",
                         path=rel,
-                        entry=stage_entry,
+                        entry=cand_entry,
                     )
 
     if pub_entry is not None and pub_origin == "generated":

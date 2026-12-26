@@ -200,39 +200,28 @@ def stage_manifest_path(ws_root: str | Path) -> Path:
     return Path(ws_root).expanduser().resolve() / STAGE_MANIFEST_FILENAME
 
 
-def validate_stage_manifest_data(data: Any) -> list[str]:
-    """Validate parsed stage manifest JSON structure strictly."""
-    if not isinstance(data, dict):
-        return [f"$: Stage manifest root must be a JSON object, got {type(data).__name__}"]
+def _validate_stage_map(stage_map: Any, root_prefix: str, errors: list[str]) -> None:
+    if not isinstance(stage_map, dict):
+        errors.append(f"{root_prefix}: expected JSON object, got {type(stage_map).__name__}")
+        return
 
-    errors: list[str] = []
-    schema_version = data.get("schema_version")
-    if isinstance(schema_version, bool) or schema_version != 1:
-        errors.append(f"$.schema_version: expected integer 1, got {schema_version!r}")
-
-    if "kind" in data and data.get("kind") != "stage_manifest":
-        errors.append(f"$.kind: expected 'stage_manifest', got {data.get('kind')!r}")
-
-    stages = data.get("stages")
-    if not isinstance(stages, dict):
-        errors.append(f"$.stages: expected JSON object, got {type(stages).__name__}")
-        return errors
-
-    for stage_name, stage_info in stages.items():
+    for stage_name, stage_info in stage_map.items():
         if not isinstance(stage_name, str) or not stage_name.strip():
-            errors.append(f"$.stages: stage name must be a non-empty string, got {stage_name!r}")
+            errors.append(f"{root_prefix}: stage name must be a non-empty string, got {stage_name!r}")
             continue
         if not isinstance(stage_info, dict):
-            errors.append(f"$.stages.{stage_name}: expected JSON object, got {type(stage_info).__name__}")
+            errors.append(
+                f"{root_prefix}.{stage_name}: expected JSON object, got {type(stage_info).__name__}"
+            )
             continue
         artifacts = stage_info.get("artifacts")
         if not isinstance(artifacts, list):
             errors.append(
-                f"$.stages.{stage_name}.artifacts: expected list, got {type(artifacts).__name__}"
+                f"{root_prefix}.{stage_name}.artifacts: expected list, got {type(artifacts).__name__}"
             )
             continue
         for idx, item in enumerate(artifacts):
-            prefix = f"$.stages.{stage_name}.artifacts[{idx}]"
+            prefix = f"{root_prefix}.{stage_name}.artifacts[{idx}]"
             if not isinstance(item, dict):
                 errors.append(f"{prefix}: expected JSON object, got {type(item).__name__}")
                 continue
@@ -263,6 +252,25 @@ def validate_stage_manifest_data(data: Any) -> list[str]:
                 errors.append(f"{prefix}.producer: expected string")
             if "build_id" in item and not isinstance(item["build_id"], str):
                 errors.append(f"{prefix}.build_id: expected string")
+
+
+def validate_stage_manifest_data(data: Any) -> list[str]:
+    """Validate parsed stage manifest JSON structure strictly."""
+    if not isinstance(data, dict):
+        return [f"$: Stage manifest root must be a JSON object, got {type(data).__name__}"]
+
+    errors: list[str] = []
+    schema_version = data.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != 1:
+        errors.append(f"$.schema_version: expected integer 1, got {schema_version!r}")
+
+    if "kind" in data and data.get("kind") != "stage_manifest":
+        errors.append(f"$.kind: expected 'stage_manifest', got {data.get('kind')!r}")
+
+    _validate_stage_map(data.get("stages"), "$.stages", errors)
+
+    if "pending_stages" in data and data.get("pending_stages") is not None:
+        _validate_stage_map(data.get("pending_stages"), "$.pending_stages", errors)
 
     return errors
 
@@ -344,6 +352,228 @@ def _normalize_stage_input_rel(root: Path, item: str | Path) -> str:
     return normalize_rel_path(item)
 
 
+def _normalize_stage_artifacts_list(
+    root: Path,
+    clean_stage: str,
+    artifacts: Iterable[Mapping[str, Any] | str | Path],
+    build_id: str,
+    encoding_mode: str | None = None,
+    *,
+    allow_missing_target: bool = False,
+) -> list[dict[str, Any]]:
+    normalized_entries: list[dict[str, Any]] = []
+    for item in artifacts:
+        if isinstance(item, Mapping):
+            raw_path = item.get("path")
+            if not raw_path:
+                raise ValueError(f"Stage '{clean_stage}' artifact entry is missing 'path'")
+            rel = _normalize_stage_input_rel(root, str(raw_path))
+            fp = (root / rel).resolve()
+            raw_sha = item.get("sha256")
+            if isinstance(raw_sha, str) and raw_sha.strip():
+                sha_val = raw_sha.strip().lower()
+            else:
+                sha_val = sha256_file(fp)
+            raw_size = item.get("size")
+            size_val: int | None
+            if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0:
+                size_val = raw_size
+            elif fp.is_file():
+                size_val = fp.stat().st_size
+            elif allow_missing_target:
+                size_val = None
+            else:
+                size_val = fp.stat().st_size
+            raw_inputs = item.get("inputs")
+            norm_inputs: list[str] = []
+            if isinstance(raw_inputs, Iterable) and not isinstance(raw_inputs, (str, bytes)):
+                norm_inputs = [_normalize_stage_input_rel(root, inp) for inp in raw_inputs if str(inp).strip()]
+            raw_input_hashes = item.get("input_hashes")
+            input_hashes: dict[str, str] = {}
+            if isinstance(raw_input_hashes, Mapping):
+                for k, v in raw_input_hashes.items():
+                    if isinstance(v, str) and v.strip():
+                        input_hashes[_normalize_stage_input_rel(root, str(k))] = v.strip().lower()
+            for inp_rel in norm_inputs:
+                if inp_rel not in input_hashes:
+                    inp_fp = root / inp_rel
+                    if inp_fp.is_file():
+                        input_hashes[inp_rel] = sha256_file(inp_fp)
+
+            entry: dict[str, Any] = {
+                "path": rel,
+                "stage": clean_stage,
+                "producer": str(item.get("producer") or ""),
+                "inputs": norm_inputs,
+                "input_hashes": input_hashes,
+                "sha256": sha_val,
+                "origin": str(item.get("origin") or "generated").strip().lower(),
+                "build_id": str(item.get("build_id") or build_id),
+            }
+            if size_val is not None:
+                entry["size"] = size_val
+            if encoding_mode is not None:
+                entry["encoding"] = encoding_mode
+            elif isinstance(item.get("encoding"), str) and item["encoding"]:
+                entry["encoding"] = item["encoding"]
+            normalized_entries.append(entry)
+        else:
+            rel = _normalize_stage_input_rel(root, item)
+            built = build_artifact_entry(
+                root,
+                rel,
+                stage=clean_stage,
+                encoding=encoding_mode or "utf-8",
+                origin="generated",
+            )
+            built.setdefault("producer", "")
+            built.setdefault("inputs", [])
+            built.setdefault("input_hashes", {})
+            built["build_id"] = build_id
+            normalized_entries.append(built)
+    return normalized_entries
+
+
+def record_pending_stage_artifacts(
+    ws_root: str | Path,
+    stage_name: str,
+    artifacts: Iterable[Mapping[str, Any] | str | Path],
+    build_id: str,
+    encoding_mode: str | None = None,
+) -> Path:
+    """Pre-write intended stage outputs and exact SHA-256 hashes under ``pending_stages``.
+
+    Must be called BEFORE executing ``os.replace`` into target directories so that
+    if the process crashes mid-swap (F04/F07/F08), subsequent ``assess_write()`` calls
+    recognize already-landed unmodified outputs as tool-generated while still
+    protecting any manual user modifications.
+    """
+    clean_stage = stage_name.strip()
+    if not clean_stage:
+        raise ValueError("stage_name must be a non-empty string")
+    if not isinstance(build_id, str) or not build_id.strip():
+        raise ValueError("build_id must be a non-empty string")
+
+    root = Path(ws_root).expanduser().resolve()
+    sm_path = stage_manifest_path(root)
+    existing = load_stage_manifest_strict(sm_path)
+    if existing.status is Status.CORRUPT:
+        raise ValueError(
+            f"Refusing to overwrite corrupt stage manifest '{sm_path.name}': {existing.reason}"
+        )
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if existing.status is Status.PASS and existing.data is not None:
+        payload: dict[str, Any] = dict(existing.data)
+        stages: dict[str, Any] = dict(existing.data.get("stages") or {})
+        pending_stages: dict[str, Any] = dict(existing.data.get("pending_stages") or {})
+    else:
+        payload = {"schema_version": 1, "kind": "stage_manifest"}
+        stages = {}
+        pending_stages = {}
+
+    normalized_entries = _normalize_stage_artifacts_list(
+        root,
+        clean_stage,
+        artifacts,
+        build_id,
+        encoding_mode=encoding_mode,
+        allow_missing_target=True,
+    )
+    pending_record: dict[str, Any] = {
+        "build_id": build_id,
+        "updated_at": now_iso,
+        "artifacts": normalized_entries,
+    }
+    if encoding_mode is not None:
+        pending_record["encoding_mode"] = encoding_mode
+    pending_stages[clean_stage] = pending_record
+
+    payload["schema_version"] = 1
+    payload["kind"] = "stage_manifest"
+    payload["updated_at"] = now_iso
+    payload["stages"] = stages
+    payload["pending_stages"] = pending_stages
+    return save_stage_manifest_atomic(sm_path, payload, validate=True)
+
+
+def promote_pending_stage_artifacts(
+    ws_root: str | Path,
+    stage_name: str,
+) -> Path:
+    """Atomically promote ``pending_stages[stage_name]`` to ``stages[stage_name]``."""
+    clean_stage = stage_name.strip()
+    if not clean_stage:
+        raise ValueError("stage_name must be a non-empty string")
+
+    root = Path(ws_root).expanduser().resolve()
+    sm_path = stage_manifest_path(root)
+    existing = load_stage_manifest_strict(sm_path)
+    if existing.status is not Status.PASS or existing.data is None:
+        raise ValueError(
+            f"Cannot promote pending stage '{clean_stage}' from '{sm_path.name}': {existing.reason}"
+        )
+
+    pending_stages: dict[str, Any] = dict(existing.data.get("pending_stages") or {})
+    if clean_stage not in pending_stages:
+        raise ValueError(f"No pending stage record found for '{clean_stage}' in '{sm_path.name}'")
+
+    promoted = dict(pending_stages.pop(clean_stage))
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    promoted["updated_at"] = now_iso
+
+    payload: dict[str, Any] = dict(existing.data)
+    stages: dict[str, Any] = dict(existing.data.get("stages") or {})
+    stages[clean_stage] = promoted
+
+    payload["schema_version"] = 1
+    payload["kind"] = "stage_manifest"
+    payload["updated_at"] = now_iso
+    if isinstance(promoted.get("build_id"), str) and promoted["build_id"].strip():
+        payload["last_build_id"] = promoted["build_id"]
+    if isinstance(promoted.get("encoding_mode"), str) and promoted["encoding_mode"].strip():
+        payload["encoding_mode"] = promoted["encoding_mode"]
+    payload["stages"] = stages
+    if pending_stages:
+        payload["pending_stages"] = pending_stages
+    else:
+        payload.pop("pending_stages", None)
+    return save_stage_manifest_atomic(sm_path, payload, validate=True)
+
+
+def clear_pending_stage_artifacts(
+    ws_root: str | Path,
+    stage_name: str,
+) -> Path | None:
+    """Clear ``pending_stages[stage_name]`` when a stage aborts before landing files."""
+    clean_stage = stage_name.strip()
+    if not clean_stage:
+        raise ValueError("stage_name must be a non-empty string")
+
+    root = Path(ws_root).expanduser().resolve()
+    sm_path = stage_manifest_path(root)
+    existing = load_stage_manifest_strict(sm_path)
+    if existing.status is Status.MISSING:
+        return None
+    if existing.status is Status.CORRUPT or existing.data is None:
+        raise ValueError(
+            f"Refusing to mutate corrupt stage manifest '{sm_path.name}': {existing.reason}"
+        )
+
+    pending_stages: dict[str, Any] = dict(existing.data.get("pending_stages") or {})
+    if clean_stage not in pending_stages:
+        return sm_path
+
+    pending_stages.pop(clean_stage, None)
+    payload: dict[str, Any] = dict(existing.data)
+    payload["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if pending_stages:
+        payload["pending_stages"] = pending_stages
+    else:
+        payload.pop("pending_stages", None)
+    return save_stage_manifest_atomic(sm_path, payload, validate=True)
+
+
 def record_stage_artifacts(
     ws_root: str | Path,
     stage_name: str,
@@ -376,74 +606,20 @@ def record_stage_artifacts(
     if existing.status is Status.PASS and existing.data is not None:
         payload: dict[str, Any] = dict(existing.data)
         stages: dict[str, Any] = dict(existing.data.get("stages") or {})
+        pending_stages: dict[str, Any] = dict(existing.data.get("pending_stages") or {})
     else:
         payload = {"schema_version": 1, "kind": "stage_manifest"}
         stages = {}
+        pending_stages = {}
 
-    normalized_entries: list[dict[str, Any]] = []
-    for item in artifacts:
-        if isinstance(item, Mapping):
-            raw_path = item.get("path")
-            if not raw_path:
-                raise ValueError(f"Stage '{clean_stage}' artifact entry is missing 'path'")
-            rel = _normalize_stage_input_rel(root, str(raw_path))
-            fp = (root / rel).resolve()
-            raw_sha = item.get("sha256")
-            if isinstance(raw_sha, str) and raw_sha.strip():
-                sha_val = raw_sha.strip().lower()
-            else:
-                sha_val = sha256_file(fp)
-            raw_size = item.get("size")
-            if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0:
-                size_val = raw_size
-            else:
-                size_val = fp.stat().st_size
-            raw_inputs = item.get("inputs")
-            norm_inputs: list[str] = []
-            if isinstance(raw_inputs, Iterable) and not isinstance(raw_inputs, (str, bytes)):
-                norm_inputs = [_normalize_stage_input_rel(root, inp) for inp in raw_inputs if str(inp).strip()]
-            raw_input_hashes = item.get("input_hashes")
-            input_hashes: dict[str, str] = {}
-            if isinstance(raw_input_hashes, Mapping):
-                for k, v in raw_input_hashes.items():
-                    if isinstance(v, str) and v.strip():
-                        input_hashes[_normalize_stage_input_rel(root, str(k))] = v.strip().lower()
-            for inp_rel in norm_inputs:
-                if inp_rel not in input_hashes:
-                    inp_fp = root / inp_rel
-                    if inp_fp.is_file():
-                        input_hashes[inp_rel] = sha256_file(inp_fp)
-
-            entry: dict[str, Any] = {
-                "path": rel,
-                "stage": clean_stage,
-                "producer": str(item.get("producer") or ""),
-                "inputs": norm_inputs,
-                "input_hashes": input_hashes,
-                "sha256": sha_val,
-                "size": size_val,
-                "origin": str(item.get("origin") or "generated").strip().lower(),
-                "build_id": str(item.get("build_id") or build_id),
-            }
-            if encoding_mode is not None:
-                entry["encoding"] = encoding_mode
-            elif isinstance(item.get("encoding"), str) and item["encoding"]:
-                entry["encoding"] = item["encoding"]
-            normalized_entries.append(entry)
-        else:
-            rel = _normalize_stage_input_rel(root, item)
-            built = build_artifact_entry(
-                root,
-                rel,
-                stage=clean_stage,
-                encoding=encoding_mode or "utf-8",
-                origin="generated",
-            )
-            built.setdefault("producer", "")
-            built.setdefault("inputs", [])
-            built.setdefault("input_hashes", {})
-            built["build_id"] = build_id
-            normalized_entries.append(built)
+    normalized_entries = _normalize_stage_artifacts_list(
+        root,
+        clean_stage,
+        artifacts,
+        build_id,
+        encoding_mode=encoding_mode,
+        allow_missing_target=False,
+    )
 
     stage_record: dict[str, Any] = {
         "build_id": build_id,
@@ -453,6 +629,7 @@ def record_stage_artifacts(
     if encoding_mode is not None:
         stage_record["encoding_mode"] = encoding_mode
     stages[clean_stage] = stage_record
+    pending_stages.pop(clean_stage, None)
 
     payload["schema_version"] = 1
     payload["kind"] = "stage_manifest"
@@ -461,6 +638,10 @@ def record_stage_artifacts(
     if encoding_mode is not None:
         payload["encoding_mode"] = encoding_mode
     payload["stages"] = stages
+    if pending_stages:
+        payload["pending_stages"] = pending_stages
+    else:
+        payload.pop("pending_stages", None)
     return save_stage_manifest_atomic(sm_path, payload, validate=True)
 
 
