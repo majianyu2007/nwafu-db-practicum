@@ -170,6 +170,8 @@ def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
         [sys.executable, str(CLI), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
 
@@ -181,6 +183,8 @@ def _assert_typst_compiles_cleanly(test: unittest.TestCase, typ_path: Path, pdf_
         ["typst", "compile", str(typ_path), str(pdf_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     test.assertEqual(proc.returncode, 0, msg=f"typst compile failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
@@ -366,6 +370,8 @@ class TestRenderTables(unittest.TestCase):
                     ["pdfinfo", str(pdf_path)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 if info.returncode == 0:

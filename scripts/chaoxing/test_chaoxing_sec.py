@@ -213,13 +213,16 @@ class CliRedactionAndCookieImportTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_stdin.returncode, 0, msg=p_stdin.stderr)
             self.assertNotIn(FAKE_UID, p_stdin.stdout + p_stdin.stderr)
             self.assertNotIn(FAKE_COOKIE_VAL, p_stdin.stdout + p_stdin.stderr)
             self.assertNotIn("sess_secret_99", p_stdin.stdout + p_stdin.stderr)
-            self.assertEqual(stat.S_IMODE(cookies_out.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(cookies_out.stat().st_mode), 0o600)
             parsed = json.loads(p_stdin.stdout)
             self.assertEqual(parsed["cookie_count"], 3)
             self.assertTrue(parsed["credential_present"])
@@ -234,6 +237,8 @@ class CliRedactionAndCookieImportTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_file.returncode, 0, msg=p_file.stderr)
@@ -247,6 +252,8 @@ class CliRedactionAndCookieImportTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_hdr.returncode, 0, msg=p_hdr.stderr)
@@ -264,6 +271,8 @@ class CliRedactionAndCookieImportTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_bad.returncode, 1)
@@ -291,7 +300,14 @@ class UnifiedAuthGateTests(unittest.TestCase):
             ["dialogue-submit", "--url", "https://example.com/s", "--record-uuid", "r1", "--ack-risk"],
         ]
         for args in http_refused:
-            p = subprocess.run([sys.executable, "-B", cli_path, *args], capture_output=True, text=True, check=False)
+            p = subprocess.run(
+                [sys.executable, "-B", cli_path, *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
             self.assertEqual(p.returncode, 2, msg=f"CLI args={args} rc={p.returncode} err={p.stderr}")
 
         browser_refused = [
@@ -311,11 +327,19 @@ class UnifiedAuthGateTests(unittest.TestCase):
             ["dialogue-send", "--text", "hi", "--auto-send"],
         ]
         for args in browser_refused:
-            p = subprocess.run([sys.executable, "-B", cop_path, *args], capture_output=True, text=True, check=False)
+            p = subprocess.run(
+                [sys.executable, "-B", cop_path, *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
             self.assertEqual(p.returncode, 2, msg=f"Copilot args={args} rc={p.returncode} err={p.stderr}")
 
 
 class InstallMarkerSafetyTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "install.sh targets POSIX shells (macOS/Linux)")
     def test_install_sh_marker_protects_unmanaged_dirs_and_foreign_symlinks(self) -> None:
         install_sh = str(REPO_ROOT / "scripts" / "install.sh")
         with tempfile.TemporaryDirectory(prefix="nwafu-inst-test-") as tmp:
@@ -327,6 +351,8 @@ class InstallMarkerSafetyTests(unittest.TestCase):
                 ["bash", install_sh, "--copy", "--target", str(target), "--skip-doctor"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_copy.returncode, 0, msg=p_copy.stderr)
@@ -339,6 +365,8 @@ class InstallMarkerSafetyTests(unittest.TestCase):
                 ["bash", install_sh, "--uninstall", "--target", str(target)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_un.returncode, 0, msg=p_un.stderr)
@@ -354,6 +382,8 @@ class InstallMarkerSafetyTests(unittest.TestCase):
                 ["bash", install_sh, "--copy", "--target", str(target), "--skip-doctor"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_over.returncode, 1)
@@ -364,6 +394,8 @@ class InstallMarkerSafetyTests(unittest.TestCase):
                 ["bash", install_sh, "--uninstall", "--target", str(target)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_del.returncode, 1)
@@ -381,6 +413,8 @@ class InstallMarkerSafetyTests(unittest.TestCase):
                 ["bash", install_sh, "--uninstall", "--target", str(foreign_link)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_sym.returncode, 1)

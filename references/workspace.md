@@ -7,7 +7,7 @@
 ```text
 <workspace>/
 ├── practicum.json              # 清单（课题名、相对路径、Oracle 服务名、答辩时长）
-├── build_manifest.json         # 构建清单（源 SHA-256、encoding_mode、新鲜产物列表，供 STALE 检测）
+├── build_manifest.json         # 构建清单（build_id、源 SHA-256、encoding_mode、artifacts/dist_files 溯源与哈希）
 ├── specs/
 │   ├── tfd/                    # TFD JSON 规格
 │   ├── dfd/                    # 三层 DFD JSON 规格
@@ -65,7 +65,13 @@ python3 scripts/practicum.py build --dir ../my-db-practicum --only sql --encodin
 | `sql` | `sql/src/` 含 `.sql` 文件 | `scripts/oracle/package_sql.py` |
 | `ppt` | `ppt/deck.json` 含非空 `slides` | `scripts/ppt/build_pptx.py` |
 | `typst` | `report/*.typ` 或 `ppt/*.typ` 存在（不含 `report/tables/*.typ` 片段）且 `typst` 在 `PATH` | `typst compile --root <workspace_dir> <file.typ> <file.pdf>`（可直接引用 `../diagrams/*.svg`） |
-| `deliverables` | 前序非跳过阶段全部成功且有可提交产物 | 事务式组装至 `.staging_deliverables/`（写入 `.practicum-managed`）并原子替换 `交付成品/`；任一构建阶段失败时**完整保留上一版 `交付成品/` 且不覆盖 `build_manifest.json`** |
+| `deliverables` | 前序非跳过阶段全部成功且有可提交产物 | 事务式组装至独立暂存目录（写入 `.practicum-managed`）并原子替换 `交付成品/`；任一构建阶段失败时**完整保留上一版 `交付成品/` 且不覆盖 `build_manifest.json`**。`--only deliverables` 执行有效性前置校验：清单缺失/损坏、产物缺失/损坏或对应源文件已删除时拒绝复用旧产物 |
+
+**统一课程配置源**：校验与构建参数统一读取 [`config/course.yaml`](../config/course.yaml)（支持工作区覆盖或环境变量 `NWAFU_COURSE_CONFIG`），如每表行数 `rows_per_table.min/max`、DFD 层数、范式目标、答辩时长与考核权重。
+
+**并发构建锁**：`build` 启动时在工作区获取原子锁文件 `.practicum.lock`（`O_CREAT | O_EXCL` 写入 PID/时间戳/`build_id`，退出时自动清理）；同一工作区发生并发构建时串行等待或明确拒绝冲突，避免暂存目录与清单互相踩踏。
+
+**源文件删除保护**：清单记录生成产物的 `producer`、`inputs` 与 `origin`（`generated` / `imported`）；若任一源文件被删除且非外部导入产物，构建不再复用旧生成物，检查阶段将其标记为 `STALE`。
 
 ### 3. `check` — 一键核验仪表盘
 
@@ -75,11 +81,12 @@ python3 scripts/practicum.py check --dir ../my-db-practicum --profile draft --st
 python3 scripts/practicum.py check --dir ../my-db-practicum --profile release --strict --json
 ```
 
-支持状态枚举：`PASS` / `FAIL` / `SKIPPED` / `STALE` / `UNKNOWN` / `INCOMPLETE`。
+支持状态枚举：`PASS` / `FAIL` / `SKIPPED` / `STALE` / `UNKNOWN` / `INCOMPLETE` / `MISSING` / `CORRUPT` / `MODIFIED`（任一非 `PASS`/`SKIPPED` 异常均不会被聚合为 `PASS`）。
 - `qa` → `scripts/qa/check_artifacts.py --profile draft|release --validate-schemas`（完整传入 `--tfd-dir`、`--dfd-dir`/bundle、`--dd`、`--er`、`--relations`、`--sql-dir`、`--deck`、`--facts`、`--practicum`；JSON 损坏直接 `FAIL`）
 - `oracle` → `scripts/oracle/validate_oracle_sql.py --encoding auto`（分开校验 `sql/src/` 与 `sql/dist/`，并对比 `sql_manifest.json` 哈希标记 `STALE`）
 - `ppt` → `scripts/ppt/audit_pptx_quality.py --json`（`draft` 默认 `--fail-on high`，`--strict` 或 `release` 用 `--fail-on medium`）
-- `freshness` → 对比当前源码 SHA-256 与 `build_manifest.json`（及 `sql_manifest.json`），源码变动未重建时标记 **`STALE`**
-- `release` → `--profile release` 下强制核验全部必需交付物（TFD、完整三层 DFD L0+L1+>=1 L2、DD、ER、无 `UNKNOWN` 范式的 Relations、新鲜 SQL、论文 PDF、PPTX 及必需工具 `typst`），缺项或 `STALE`/`UNKNOWN`/`SKIPPED` 均返回非零退出码。
+- `freshness` → 对比当前源码 SHA-256 与 `build_manifest.json`（及 `sql_manifest.json`），源码变动或删除未重建时标记 **`STALE`**
+- `artifact_integrity` → 独立核验 `build_manifest.json` 与交付产物：清单缺失/损坏报 `MISSING`/`CORRUPT`；交付文件不存在报 `MISSING`；0 字节或 `.xlsx`/`.pptx` ZIP 结构损坏报 `CORRUPT`；SHA-256 与清单不一致报 `MODIFIED`；`release` 下必需交付子目录缺失或为空报 `INCOMPLETE`；非导入产物的 `inputs` 源文件被删除报 `STALE`
+- `release` → `--profile release` 下强制核验全部必需交付物（TFD、完整三层 DFD L0+L1+>=1 L2、DD、ER、无 `UNKNOWN` 范式的 Relations、新鲜 SQL、论文 PDF、PPTX 及必需工具 `typst`），缺项或 `STALE`/`UNKNOWN`/`INCOMPLETE`/`MISSING`/`CORRUPT`/`MODIFIED`/`SKIPPED` 均返回非零退出码。
 
 **路径与归属保护**：`practicum.json` 中全部配置路径须经 `resolve()` 限定在工作区内部，`deliverables_dir` 不得与源码/构建输出目录重叠；删除操作校验 `.practicum-managed` 归属标记，拒绝清空未受管目录。

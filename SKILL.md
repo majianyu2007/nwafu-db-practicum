@@ -8,6 +8,16 @@ compatibility: 需要 Python 3.10+（纯标准库即可运行检索、绘图、�
 
 课程参数单一来源为 [`config/course.yaml`](config/course.yaml)（总评 100% = 本工具可辅助的实训交付与平台任务 **90%**〔论文与实施 50%、答辩汇报 20%、超星 20%〕+ 课程考勤 **10%**）。
 
+## 最终交付协议（最高优先级）
+
+当用户要求完成实训、生成最终版本、整理提交文件、准备上传或确认全部完成时，必须执行：
+
+1. **完整构建**：运行 `python3 scripts/practicum.py build --dir <workspace> --encoding both`，严禁用 `--only` 局部构建替代全量构建。
+2. **严格发布核验**：运行 `python3 scripts/practicum.py check --dir <workspace> --profile release --strict --json`。
+3. **唯一通过条件**：仅当整体状态为 `PASS` 且所有必需检查均通过时，才能向用户声明已完成最终交付。
+4. **异常分级处置**：若出现 `FAIL`、`STALE`、`UNKNOWN`、`INCOMPLETE`、`MISSING`、`CORRUPT`、`MODIFIED`，须逐项报告具体原因并优先修复可自动解决的问题，再重跑第 1–2 步。
+5. **唯一清单依据**：最终提交文件范围、名称与完整性以本次成功构建生成的 `build_manifest.json` 为准。
+
 ## 一、核心执行规则
 
 1. **按需直答与进度提示**：完成阶段性成果或用户询问进度时，结合考核要求指出尚未完成的关键任务；单点问答、局部修改与排错直接交付结果，不附加固定模板的“下一步建议”。

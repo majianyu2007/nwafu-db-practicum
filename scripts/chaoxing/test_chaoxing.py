@@ -230,6 +230,8 @@ class ChaoxingPureHttpTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 2, msg=f"args={args} stderr={proc.stderr}")
@@ -297,6 +299,8 @@ class ChaoxingPureHttpTests(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(p_cli.returncode, 2, msg=p_cli.stderr)
@@ -319,6 +323,8 @@ class ChaoxingPureHttpTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_cop.returncode, 2, msg=f"{subcmd}: {p_cop.stderr}")
@@ -341,6 +347,8 @@ class ChaoxingPureHttpTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_send.returncode, 2, msg=f"{subcmd}: {p_send.stderr}")
@@ -365,6 +373,8 @@ class ChaoxingPureHttpTests(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertNotIn("STYLE_WARN:", p_stripped.stderr)

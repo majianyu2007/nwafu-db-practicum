@@ -1764,6 +1764,12 @@ def _load_json(path: Path, kind: str) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
     parser = argparse.ArgumentParser(
         description="Render QA-verified dd.json / relations.json into Typst three-line tables, GFM Markdown tables, and/or 5-sheet Excel (.xlsx)."
     )

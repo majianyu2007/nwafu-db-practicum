@@ -199,6 +199,8 @@ def _list_browser_processes() -> list[tuple[int | None, str]]:
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=6,
                 stdin=subprocess.DEVNULL,
             )
@@ -213,6 +215,8 @@ def _list_browser_processes() -> list[tuple[int | None, str]]:
                 ["ps", "-axo", "pid=,command="],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
                 stdin=subprocess.DEVNULL,
             )
@@ -472,6 +476,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
     parser = build_parser()
     args = parser.parse_args(argv)
 

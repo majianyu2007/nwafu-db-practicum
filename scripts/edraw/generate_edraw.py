@@ -53,6 +53,12 @@ def _build_page(
 
 
 def main(argv: list[str] | None = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
     parser = argparse.ArgumentParser(
         description="Generate native EdrawMax 7.0 (.edx) editable diagrams and SVG previews."
     )
