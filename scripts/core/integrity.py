@@ -1,0 +1,354 @@
+"""Independent artifact integrity verification for build and release gates."""
+
+from __future__ import annotations
+
+import zipfile
+import zlib
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .manifest import ManifestLoadResult, load_manifest_strict, sha256_file
+from .status import Status, aggregate_status
+from .workspace import MANAGED_MARKER, WorkspaceSecurityError, ensure_within_workspace
+
+REQUIRED_RELEASE_SUBDIRS: tuple[str, ...] = (
+    "01-需求分析",
+    "02-概念设计",
+    "03-Oracle实施",
+    "04-论文与汇报",
+)
+
+ZIP_CHECK_SUFFIXES: frozenset[str] = frozenset({".xlsx", ".pptx", ".docx"})
+_IGNORED_FILES: frozenset[str] = frozenset({MANAGED_MARKER, ".DS_Store", "Thumbs.db", "desktop.ini"})
+
+
+@dataclass(frozen=True)
+class IntegrityIssue:
+    """Single integrity finding linked to a canonical Status."""
+
+    status: Status
+    code: str
+    path: str
+    message: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "status": self.status.value,
+            "code": self.code,
+            "path": self.path,
+            "message": self.message,
+        }
+
+
+@dataclass
+class IntegrityReport:
+    """Aggregated integrity verification result."""
+
+    status: Status
+    profile: str
+    checked_count: int = 0
+    issues: list[IntegrityIssue] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.status is Status.PASS
+
+    def summary(self) -> str:
+        if self.status is Status.PASS:
+            return f"PASS: verified {self.checked_count} artifact(s) ({self.profile})"
+        if not self.issues:
+            return f"{self.status.value}: checked {self.checked_count} artifact(s) ({self.profile})"
+        first = self.issues[0]
+        return f"{self.status.value}: {len(self.issues)} issue(s) — [{first.code}] {first.path}: {first.message}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status.value,
+            "profile": self.profile,
+            "checked_count": self.checked_count,
+            "issues": [issue.to_dict() for issue in self.issues],
+        }
+
+
+def verify_zip_integrity(path: Path) -> str | None:
+    """Verify OOXML ZIP container structure (``.xlsx`` / ``.pptx`` / ``.docx``).
+
+    Returns None when valid, or an error description when corrupt.
+    """
+    try:
+        if not zipfile.is_zipfile(path):
+            return "File is not a valid ZIP archive"
+        with zipfile.ZipFile(path, "r") as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                return f"Corrupt ZIP member '{bad_member}' (CRC mismatch)"
+    except (zipfile.BadZipFile, OSError, zlib.error, ValueError) as exc:
+        return f"ZIP integrity check failed: {exc}"
+    return None
+
+
+def _collect_entries(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Merge ``artifacts`` and ``dist_files`` entries keyed by normalized POSIX path."""
+    merged: dict[str, dict[str, Any]] = {}
+
+    dist_files = data.get("dist_files")
+    if isinstance(dist_files, list):
+        for item in dist_files:
+            if not isinstance(item, dict) or not item.get("path"):
+                continue
+            rel = Path(str(item["path"])).as_posix().lstrip("./")
+            entry = dict(item)
+            entry["path"] = rel
+            merged[rel] = entry
+    elif isinstance(dist_files, dict):
+        for key, item in dist_files.items():
+            if not isinstance(item, dict):
+                continue
+            rel = Path(str(key)).as_posix().lstrip("./")
+            entry = dict(item)
+            entry["path"] = rel
+            merged[rel] = entry
+
+    artifacts = data.get("artifacts")
+    if isinstance(artifacts, list):
+        for item in artifacts:
+            if not isinstance(item, dict) or not item.get("path"):
+                continue
+            rel = Path(str(item["path"])).as_posix().lstrip("./")
+            if rel in merged:
+                merged[rel].update(item)
+                merged[rel]["path"] = rel
+            else:
+                entry = dict(item)
+                entry["path"] = rel
+                merged[rel] = entry
+
+    return list(merged.values())
+
+
+def _dir_has_real_file(directory: Path) -> bool:
+    for entry in directory.rglob("*"):
+        if entry.is_file() and entry.name not in _IGNORED_FILES:
+            return True
+    return False
+
+
+def _resolve_manifest_input(
+    manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None,
+) -> tuple[Mapping[str, Any] | None, IntegrityIssue | None]:
+    if manifest is None:
+        return None, IntegrityIssue(
+            status=Status.MISSING,
+            code="MANIFEST-MISSING",
+            path="build_manifest.json",
+            message="Build manifest was not provided or is missing",
+        )
+    if isinstance(manifest, (Path, str)):
+        res = load_manifest_strict(manifest)
+        if res.status is not Status.PASS:
+            code = "MANIFEST-MISSING" if res.status is Status.MISSING else "MANIFEST-CORRUPT"
+            return None, IntegrityIssue(
+                status=res.status,
+                code=code,
+                path=str(res.path),
+                message=res.reason or f"Manifest status is {res.status.value}",
+            )
+        return res.data, None
+    if isinstance(manifest, ManifestLoadResult):
+        if manifest.status is not Status.PASS or manifest.data is None:
+            code = "MANIFEST-MISSING" if manifest.status is Status.MISSING else "MANIFEST-CORRUPT"
+            return None, IntegrityIssue(
+                status=manifest.status if manifest.status is not Status.PASS else Status.CORRUPT,
+                code=code,
+                path=str(manifest.path),
+                message=manifest.reason or f"Manifest status is {manifest.status.value}",
+            )
+        return manifest.data, None
+    if isinstance(manifest, Mapping):
+        return manifest, None
+    return None, IntegrityIssue(
+        status=Status.CORRUPT,
+        code="MANIFEST-CORRUPT",
+        path="<manifest>",
+        message=f"Unsupported manifest object type: {type(manifest).__name__}",
+    )
+
+
+def check_artifact_integrity(
+    ws_root: str | Path,
+    manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None,
+    deliverables_dir: str | Path | None = None,
+    profile: str = "draft",
+) -> IntegrityReport:
+    """Independently verify manifest validity, deliverable files, ZIP health, SHA-256, and provenance."""
+    prof = profile.strip().lower() if isinstance(profile, str) else "draft"
+    root = Path(ws_root).expanduser().resolve()
+
+    data, manifest_issue = _resolve_manifest_input(manifest)
+    if manifest_issue is not None or data is None:
+        issue = manifest_issue or IntegrityIssue(
+            status=Status.CORRUPT,
+            code="MANIFEST-CORRUPT",
+            path="build_manifest.json",
+            message="Manifest data is unavailable",
+        )
+        return IntegrityReport(status=issue.status, profile=prof, checked_count=0, issues=[issue])
+
+    issues: list[IntegrityIssue] = []
+    statuses: list[Status] = []
+    checked_count = 0
+
+    entries = _collect_entries(data)
+    for entry in entries:
+        rel_path = str(entry["path"])
+        checked_count += 1
+
+        try:
+            fp = ensure_within_workspace(rel_path, root, allow_root=False)
+        except WorkspaceSecurityError as exc:
+            issue = IntegrityIssue(Status.CORRUPT, "ARTIFACT-PATH-ESCAPE", rel_path, str(exc))
+            issues.append(issue)
+            statuses.append(issue.status)
+            continue
+
+        if not fp.exists() or not fp.is_file():
+            issue = IntegrityIssue(Status.MISSING, "ARTIFACT-MISSING", rel_path, "Recorded artifact does not exist")
+            issues.append(issue)
+            statuses.append(issue.status)
+            continue
+
+        actual_size = fp.stat().st_size
+        if actual_size == 0:
+            issue = IntegrityIssue(Status.CORRUPT, "ARTIFACT-EMPTY", rel_path, "Artifact file is 0 bytes")
+            issues.append(issue)
+            statuses.append(issue.status)
+            continue
+
+        if fp.suffix.lower() in ZIP_CHECK_SUFFIXES:
+            zip_err = verify_zip_integrity(fp)
+            if zip_err is not None:
+                issue = IntegrityIssue(Status.CORRUPT, "ARTIFACT-BAD-ZIP", rel_path, zip_err)
+                issues.append(issue)
+                statuses.append(issue.status)
+                continue
+
+        expected_sha = entry.get("sha256")
+        if isinstance(expected_sha, str) and expected_sha.strip():
+            actual_sha = sha256_file(fp)
+            if actual_sha.lower() != expected_sha.strip().lower():
+                issue = IntegrityIssue(
+                    Status.MODIFIED,
+                    "ARTIFACT-SHA256-MISMATCH",
+                    rel_path,
+                    f"SHA-256 mismatch (expected {expected_sha[:12]}..., got {actual_sha[:12]}...)",
+                )
+                issues.append(issue)
+                statuses.append(issue.status)
+                continue
+
+        expected_size = entry.get("size")
+        if isinstance(expected_size, int) and not isinstance(expected_size, bool) and actual_size != expected_size:
+            issue = IntegrityIssue(
+                Status.MODIFIED,
+                "ARTIFACT-SIZE-MISMATCH",
+                rel_path,
+                f"File size mismatch (expected {expected_size} bytes, got {actual_size} bytes)",
+            )
+            issues.append(issue)
+            statuses.append(issue.status)
+            continue
+
+        # Provenance staleness check: generated artifact whose input source was deleted or modified.
+        producer = entry.get("producer")
+        inputs = entry.get("inputs")
+        origin = str(entry.get("origin") or "generated").strip().lower()
+        input_hashes = entry.get("input_hashes") if isinstance(entry.get("input_hashes"), Mapping) else {}
+        if producer and isinstance(inputs, list) and inputs and origin != "imported":
+            stale_found = False
+            for inp in inputs:
+                inp_rel = Path(str(inp)).as_posix().lstrip("./")
+                try:
+                    inp_fp = ensure_within_workspace(inp_rel, root, allow_root=False)
+                except WorkspaceSecurityError as exc:
+                    issue = IntegrityIssue(Status.STALE, "ARTIFACT-INPUT-INVALID", rel_path, f"Input '{inp_rel}' invalid: {exc}")
+                    issues.append(issue)
+                    statuses.append(issue.status)
+                    stale_found = True
+                    continue
+                if not inp_fp.exists() or not inp_fp.is_file():
+                    issue = IntegrityIssue(
+                        Status.STALE,
+                        "ARTIFACT-INPUT-MISSING",
+                        rel_path,
+                        f"Source input '{inp_rel}' for producer '{producer}' has been deleted",
+                    )
+                    issues.append(issue)
+                    statuses.append(issue.status)
+                    stale_found = True
+                    continue
+                exp_inp_sha = input_hashes.get(inp_rel) or input_hashes.get(str(inp))
+                if isinstance(exp_inp_sha, str) and exp_inp_sha.strip():
+                    act_inp_sha = sha256_file(inp_fp)
+                    if act_inp_sha.lower() != exp_inp_sha.strip().lower():
+                        issue = IntegrityIssue(
+                            Status.STALE,
+                            "ARTIFACT-INPUT-CHANGED",
+                            rel_path,
+                            f"Source input '{inp_rel}' changed since '{rel_path}' was generated",
+                        )
+                        issues.append(issue)
+                        statuses.append(issue.status)
+                        stale_found = True
+            if stale_found:
+                continue
+
+        statuses.append(Status.PASS)
+
+    # Release profile: verify all required deliverable subdirectories exist and contain files.
+    if prof == "release":
+        deliv_arg = deliverables_dir if deliverables_dir is not None else data.get("deliverables_dir", "交付成品")
+        try:
+            deliv_path = ensure_within_workspace(deliv_arg, root, allow_root=False)
+        except WorkspaceSecurityError as exc:
+            issue = IntegrityIssue(Status.INCOMPLETE, "DELIVERABLES-PATH-INVALID", str(deliv_arg), str(exc))
+            issues.append(issue)
+            statuses.append(issue.status)
+        else:
+            if not deliv_path.is_dir():
+                issue = IntegrityIssue(
+                    Status.INCOMPLETE,
+                    "DELIVERABLES-DIR-MISSING",
+                    str(deliv_arg),
+                    "Deliverables directory does not exist",
+                )
+                issues.append(issue)
+                statuses.append(issue.status)
+            else:
+                for sub_name in REQUIRED_RELEASE_SUBDIRS:
+                    sub_dir = deliv_path / sub_name
+                    rel_sub = f"{Path(str(deliv_arg)).as_posix().rstrip('/')}/{sub_name}"
+                    if not sub_dir.is_dir():
+                        issue = IntegrityIssue(
+                            Status.INCOMPLETE,
+                            "DELIVERABLES-SUBDIR-MISSING",
+                            rel_sub,
+                            f"Required release subdirectory '{sub_name}' is missing",
+                        )
+                        issues.append(issue)
+                        statuses.append(issue.status)
+                    elif not _dir_has_real_file(sub_dir):
+                        issue = IntegrityIssue(
+                            Status.INCOMPLETE,
+                            "DELIVERABLES-SUBDIR-EMPTY",
+                            rel_sub,
+                            f"Required release subdirectory '{sub_name}' is empty",
+                        )
+                        issues.append(issue)
+                        statuses.append(issue.status)
+                    else:
+                        statuses.append(Status.PASS)
+
+    final_status = aggregate_status(statuses) if statuses else Status.SKIPPED
+    return IntegrityReport(status=final_status, profile=prof, checked_count=checked_count, issues=issues)
