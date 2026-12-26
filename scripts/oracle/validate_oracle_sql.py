@@ -72,19 +72,181 @@ RE_DATE_LIKE_LITERAL = re.compile(
 RE_NUMERIC_LITERAL = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 MAX_UFFFD_SAMPLES = 3
 
+VALID_ENCODING_MODES = ("auto", "utf8", "utf8-bom", "gbk", "both")
 
-def read_sql_file(path: Path) -> tuple[str, str, list[Issue]]:
-    """Read a SQL file cleanly supporting UTF-8, UTF-8-BOM, and GBK fallback.
+VALID_RULE_CATEGORIES = (
+    "ORACLE_ERROR",
+    "COURSE_REQUIREMENT",
+    "PORTABILITY_WARNING",
+    "STYLE_SUGGESTION",
+)
+
+RULE_CATEGORIES: dict[str, str] = {
+    # Encoding & Windows portability
+    "ORC-E01": "ORACLE_ERROR",
+    "ORC-E02": "PORTABILITY_WARNING",
+    "ORC-E03": "PORTABILITY_WARNING",
+    "ORC-E04": "PORTABILITY_WARNING",
+    # Dialect / SQL semantics
+    "ORC-D01": "ORACLE_ERROR",
+    "ORC-D02": "ORACLE_ERROR",
+    "ORC-D03": "ORACLE_ERROR",
+    "ORC-D04": "ORACLE_ERROR",
+    "ORC-D05": "ORACLE_ERROR",
+    "ORC-D06": "ORACLE_ERROR",
+    "ORC-D07": "ORACLE_ERROR",
+    "ORC-D08": "ORACLE_ERROR",
+    "ORC-D09": "ORACLE_ERROR",
+    "ORC-D10": "ORACLE_ERROR",
+    "ORC-D11": "ORACLE_ERROR",
+    "ORC-D12": "COURSE_REQUIREMENT",
+    "ORC-D13": "STYLE_SUGGESTION",
+    "ORC-D14": "ORACLE_ERROR",
+    "ORC-D15": "ORACLE_ERROR",
+    "ORC-D16": "PORTABILITY_WARNING",
+    "ORC-D17": "ORACLE_ERROR",
+    # Execution hygiene / triggers
+    "ORC-H01": "ORACLE_ERROR",
+    "ORC-H02": "ORACLE_ERROR",
+    "ORC-H03": "COURSE_REQUIREMENT",
+    "ORC-H04": "PORTABILITY_WARNING",
+    "ORC-H05": "ORACLE_ERROR",
+    "ORC-H06": "ORACLE_ERROR",
+    "ORC-H07": "ORACLE_ERROR",
+    # Mutating table
+    "ORC-M01": "ORACLE_ERROR",
+    # Views
+    "ORC-V01": "ORACLE_ERROR",
+    "ORC-V02": "STYLE_SUGGESTION",
+    # Cross-statement integrity & ordering
+    "ORC-I01": "ORACLE_ERROR",
+    "ORC-I02": "ORACLE_ERROR",
+    "ORC-I03": "ORACLE_ERROR",
+    "ORC-I04": "ORACLE_ERROR",
+    "ORC-ORD01": "ORACLE_ERROR",
+    # Course completeness
+    "ORC-C01": "COURSE_REQUIREMENT",
+    "ORC-C02": "COURSE_REQUIREMENT",
+    "ORC-C03": "COURSE_REQUIREMENT",
+    # Quality & style
+    "ORC-Q01": "COURSE_REQUIREMENT",
+    "ORC-Q02": "STYLE_SUGGESTION",
+    "ORC-Q03": "STYLE_SUGGESTION",
+    "ORC-Q04": "ORACLE_ERROR",
+    "ORC-Q05": "STYLE_SUGGESTION",
+    # relations.json cross-check
+    "ORC-R01": "COURSE_REQUIREMENT",
+    "ORC-R02": "COURSE_REQUIREMENT",
+}
+
+
+def _normalize_expected_encoding(enc: str | None) -> str | None:
+    if not enc:
+        return None
+    low = enc.strip().lower().replace("_", "-")
+    if low in ("utf8", "utf-8", "al32utf8"):
+        return "utf-8"
+    if low in ("utf8-bom", "utf-8-bom", "utf-8-sig"):
+        return "utf-8-bom"
+    if low in ("gbk", "zhs16gbk", "cp936"):
+        return "gbk"
+    if low == "ascii":
+        return "ascii"
+    return None
+
+
+def read_sql_file(path: Path, expected_encoding: str | None = None) -> tuple[str, str, list[Issue]]:
+    """Read a SQL file cleanly supporting pure ASCII, UTF-8, UTF-8-BOM, and GBK.
+
+    When expected_encoding is provided ("utf-8", "utf-8-bom", "gbk", or "ascii"),
+    decoding strictly uses that encoding (pure ASCII is always accepted as compatible
+    with both UTF-8 and GBK).
 
     Returns:
       (decoded_text, encoding_label, issues)
-      encoding_label is one of: "utf-8", "utf-8-bom", "gbk", "invalid".
+      encoding_label is one of: "ascii", "utf-8", "utf-8-bom", "gbk", "invalid".
     """
     fname = str(path)
     raw = path.read_bytes()
     issues: list[Issue] = []
+    exp = _normalize_expected_encoding(expected_encoding)
+    has_bom = raw.startswith(codecs.BOM_UTF8)
+    is_pure_ascii = not has_bom and all(b < 128 for b in raw)
 
-    if raw.startswith(codecs.BOM_UTF8):
+    if is_pure_ascii:
+        text = raw.decode("ascii", errors="strict")
+        encoding = "ascii"
+    elif exp == "gbk":
+        if has_bom:
+            text = raw.decode("utf-8-sig", errors="replace")
+            encoding = "invalid"
+            issues.append(
+                Issue(
+                    severity="ERROR",
+                    code="ORC-E01",
+                    file=fname,
+                    line=1,
+                    message="File has UTF-8 BOM but GBK encoding was expected.",
+                    hint="Repackage with `package_sql.py --encoding gbk` or pass `--encoding auto`.",
+                )
+            )
+        else:
+            try:
+                text = raw.decode("gbk", errors="strict")
+                encoding = "gbk"
+            except UnicodeDecodeError as exc:
+                text = raw.decode("gbk", errors="replace")
+                encoding = "invalid"
+                line_no = raw[: exc.start].count(b"\n") + 1
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="ORC-E01",
+                        file=fname,
+                        line=line_no,
+                        message=f"File contains invalid GBK byte sequence at byte offset {exc.start}.",
+                        hint="Re-save cleanly as GBK (ZHS16GBK) or regenerate via `package_sql.py --encoding gbk`.",
+                    )
+                )
+    elif exp in ("utf-8", "utf-8-bom"):
+        decode_codec = "utf-8-sig" if has_bom else "utf-8"
+        if exp == "utf-8-bom" and not has_bom:
+            try:
+                text = raw.decode("utf-8", errors="strict")
+                encoding = "utf-8"
+            except UnicodeDecodeError as exc:
+                text = raw.decode("utf-8", errors="replace")
+                encoding = "invalid"
+                line_no = raw[: exc.start].count(b"\n") + 1
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="ORC-E01",
+                        file=fname,
+                        line=line_no,
+                        message=f"File contains invalid UTF-8 byte sequence at byte offset {exc.start}.",
+                        hint="Re-save cleanly as UTF-8 or regenerate via `package_sql.py --encoding utf8-bom`.",
+                    )
+                )
+        else:
+            try:
+                text = raw.decode(decode_codec, errors="strict")
+                encoding = "utf-8-bom" if has_bom else "utf-8"
+            except UnicodeDecodeError as exc:
+                text = raw.decode(decode_codec, errors="replace")
+                encoding = "invalid"
+                line_no = raw[: exc.start].count(b"\n") + 1
+                issues.append(
+                    Issue(
+                        severity="ERROR",
+                        code="ORC-E01",
+                        file=fname,
+                        line=line_no,
+                        message=f"File contains invalid UTF-8 byte sequence at byte offset {exc.start}.",
+                        hint="Re-save cleanly as UTF-8 (or regenerate via `package_sql.py --encoding utf8|gbk|both`).",
+                    )
+                )
+    elif has_bom:
         try:
             text = raw.decode("utf-8-sig", errors="strict")
             encoding = "utf-8-bom"
@@ -173,6 +335,18 @@ class Issue:
     line: int
     message: str
     hint: str = ""
+    category: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.category:
+            cat = RULE_CATEGORIES.get(self.code)
+            if cat is None:
+                raise ValueError(f"Unmapped validation rule code '{self.code}' in RULE_CATEGORIES.")
+            self.category = cat
+        elif self.category not in VALID_RULE_CATEGORIES:
+            raise ValueError(
+                f"Invalid rule category '{self.category}' for {self.code}; expected one of {VALID_RULE_CATEGORIES}."
+            )
 
 
 @dataclass
@@ -1064,7 +1238,7 @@ def _check_trigger_body(filename: str, unit: SqlUnit) -> list[Issue]:
                     file=filename,
                     line=_body_line(m.start()),
                     message=f"Possible ORA-04091 mutating table: FOR EACH ROW trigger `{unit.name}` executes {verb} on its own table `{base_table}`.",
-                    hint="To modify current row values, use a BEFORE ... FOR EACH ROW trigger and assign `:NEW.col := ...` directly; for cross-row logic, use a COMPOUND TRIGGER or package/statement trigger.",
+                    hint="Even in a BEFORE EACH ROW trigger, querying or modifying the table currently being changed can still raise ORA-04091. Assign `:NEW.col := ...` directly for current-row updates; for cross-row statistics or updates, use a COMPOUND TRIGGER.",
                 )
             )
 
@@ -1080,7 +1254,7 @@ def _check_trigger_body(filename: str, unit: SqlUnit) -> list[Issue]:
                 file=filename,
                 line=_body_line(m.start()),
                 message=f"Possible ORA-04091 mutating table: FOR EACH ROW trigger `{unit.name}` executes SELECT against its own table `{base_table}`.",
-                hint="Querying the triggering table in a row-level trigger fails on multi-row DML / INSERT...SELECT. Consider a COMPOUND TRIGGER or BEFORE trigger with :NEW/:OLD.",
+                hint="Even in a BEFORE EACH ROW trigger, querying the table currently being modified can still raise ORA-04091 (especially on multi-row DML / INSERT...SELECT). For cross-row statistics or checks, use a COMPOUND TRIGGER.",
             )
         )
 
@@ -2035,14 +2209,20 @@ def _record_insert_rows(
         summary.select_inserts[tbl] = summary.select_inserts.get(tbl, 0) + 1
 
 
-def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
+def validate_file(
+    path: Path,
+    summary: BundleSummary,
+    *,
+    expected_encoding: str | None = None,
+    suppress_gbk_warning: bool = False,
+) -> list[Issue]:
     issues: list[Issue] = []
     fname = str(path)
     summary.files.append(fname)
-    text, encoding, enc_issues = read_sql_file(path)
+    text, encoding, enc_issues = read_sql_file(path, expected_encoding=expected_encoding)
     issues.extend(enc_issues)
     summary.encodings[fname] = encoding
-    if encoding == "gbk":
+    if encoding == "gbk" and not suppress_gbk_warning:
         issues.append(
             Issue(
                 severity="WARNING",
@@ -2050,7 +2230,7 @@ def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
                 file=fname,
                 line=1,
                 message="File uses non-UTF-8 encoding (GBK). Ensure Windows runs with chcp 936 and NLS_LANG=SIMPLIFIED CHINESE_CHINA.ZHS16GBK.",
-                hint="For cross-OS workflows, keep primary scripts in UTF-8 and generate a GBK mirror via `package_sql.py --encoding both`.",
+                hint="For cross-OS workflows, keep primary scripts in UTF-8 and generate a GBK mirror via `package_sql.py --encoding both` (or declare `--encoding gbk` mode).",
             )
         )
     if RE_CJK.search(text):
@@ -2765,7 +2945,11 @@ def _check_bundle_encoding_hygiene(
     issues: list[Issue] = []
     anchor_file = summary.files[0] if summary.files else "<bundle>"
 
-    distinct_encodings = sorted({enc for enc in summary.encodings.values() if enc != "invalid"})
+    # Pure ASCII is compatible with both UTF-8 and GBK; ignore it (and invalid)
+    # when checking for mixed encodings across a bundle.
+    distinct_encodings = sorted(
+        {enc for enc in summary.encodings.values() if enc not in ("invalid", "ascii")}
+    )
     if len(distinct_encodings) > 1:
         detail = ", ".join(distinct_encodings)
         issues.append(
@@ -2775,7 +2959,7 @@ def _check_bundle_encoding_hygiene(
                 file=anchor_file,
                 line=1,
                 message=f"Mixed file encodings detected across SQL bundle: {detail}.",
-                hint="Normalize all primary .sql files to one encoding (recommended: UTF-8, plus a GBK mirror under gbk/ via `package_sql.py --encoding both`).",
+                hint="Normalize all primary .sql files to one encoding (recommended: UTF-8, plus a GBK mirror under GBK/ via `package_sql.py --encoding both`).",
             )
         )
 
@@ -2787,15 +2971,62 @@ def _check_bundle_encoding_hygiene(
                 file=anchor_file,
                 line=1,
                 message="Chinese characters detected in SQL bundle with no NLS_LANG / encoding note or Windows runner script.",
-                hint="Add an encoding/NLS_LANG comment or package with `package_sql.py --encoding both` to generate run_windows_sqlplus.bat with explicit NLS_LANG.",
+                hint="Add an encoding/NLS_LANG comment or package with `package_sql.py --encoding both` to generate run_all.bat with explicit NLS_LANG.",
             )
         )
 
     return issues
 
 
+def _discover_manifest(targets: Iterable[str]) -> tuple[Path | None, dict[str, object] | None]:
+    """Locate sql_manifest.json in any target directory or its immediate parent."""
+    candidates: list[Path] = []
+    seen_cand: set[Path] = set()
+    for raw in targets:
+        p = Path(raw).expanduser().resolve()
+        base_dir = p if p.is_dir() else p.parent
+        for d in (base_dir, base_dir.parent):
+            cand = d / "sql_manifest.json"
+            if cand not in seen_cand:
+                seen_cand.add(cand)
+                candidates.append(cand)
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return cand, data
+            except (OSError, json.JSONDecodeError):
+                continue
+    return None, None
+
+
+def _manifest_file_encoding(
+    file_path: Path,
+    manifest_root: Path | None,
+    manifest_data: dict[str, object] | None,
+) -> str | None:
+    if manifest_root is None or manifest_data is None:
+        return None
+    dist_files = manifest_data.get("dist_files")
+    if not isinstance(dist_files, dict):
+        return None
+    try:
+        rel = file_path.resolve().relative_to(manifest_root.resolve()).as_posix()
+    except ValueError:
+        return None
+    entry = dist_files.get(rel)
+    if isinstance(entry, dict):
+        enc = entry.get("encoding")
+        if isinstance(enc, str):
+            return _normalize_expected_encoding(enc)
+    elif isinstance(entry, str):
+        return _normalize_expected_encoding(entry)
+    return None
+
+
 def _collect_sql_files_split(targets: Iterable[str]) -> tuple[list[Path], list[Path]]:
-    """Collect SQL files, separating packager-generated gbk/ mirror files when primary siblings exist."""
+    """Collect SQL files, separating packager-generated GBK/ mirror files when UTF8/ or flat siblings exist."""
     files: list[Path] = []
     seen: set[Path] = set()
     for raw in targets:
@@ -2816,11 +3047,23 @@ def _collect_sql_files_split(targets: Iterable[str]) -> tuple[list[Path], list[P
         else:
             raise ValueError(f"Unsupported path: {p}")
 
+    # Build lookup of resolved files under any UTF8/ folder by (grandparent, filename)
+    utf8_siblings: set[tuple[Path, str]] = set()
+    for f in files:
+        rp = f.resolve()
+        if rp.parent.name.upper() == "UTF8":
+            utf8_siblings.add((rp.parent.parent, rp.name.lower()))
+
     primary_files: list[Path] = []
     mirror_files: list[Path] = []
     for f in files:
         rp = f.resolve()
-        if rp.parent.name.lower() == "gbk":
+        if rp.parent.name.upper() == "GBK":
+            # Case 1: paired with dist/UTF8/<name>
+            if (rp.parent.parent, rp.name.lower()) in utf8_siblings:
+                mirror_files.append(f)
+                continue
+            # Case 2: legacy paired with dist/<name>
             sibling = rp.parent.parent / rp.name
             if sibling in seen:
                 mirror_files.append(f)
@@ -2840,15 +3083,52 @@ def validate_paths(
     max_rows: int = DEFAULT_MAX_ROWS,
     check_bundle: bool = True,
     relations_path: str | Path | None = None,
+    encoding_mode: str = "auto",
 ) -> dict[str, object]:
+    if encoding_mode not in VALID_ENCODING_MODES:
+        raise ValueError(
+            f"Unsupported encoding mode '{encoding_mode}'. Choose from: {', '.join(VALID_ENCODING_MODES)}"
+        )
+
     primary_files, mirror_files = _collect_sql_files_split(targets)
     if not primary_files and not mirror_files:
         raise ValueError("No .sql files found.")
 
+    manifest_path, manifest_data = _discover_manifest(targets)
+    manifest_root = manifest_path.parent if manifest_path else None
+    manifest_mode = (
+        str(manifest_data.get("encoding_mode")).lower()
+        if manifest_data and manifest_data.get("encoding_mode")
+        else None
+    )
+
+    effective_mode = encoding_mode
+    if effective_mode == "auto" and manifest_mode in ("utf8", "utf8-bom", "gbk", "both"):
+        effective_mode = manifest_mode
+
+    suppress_gbk_warning = effective_mode == "gbk"
+
     summary = BundleSummary()
     issues: list[Issue] = []
     for f in primary_files:
-        issues.extend(validate_file(f, summary))
+        manifest_enc = _manifest_file_encoding(f, manifest_root, manifest_data)
+        exp_enc = manifest_enc
+        if exp_enc is None:
+            if effective_mode == "gbk":
+                exp_enc = "gbk"
+            elif effective_mode in ("utf8", "both"):
+                exp_enc = "utf-8"
+            elif effective_mode == "utf8-bom":
+                exp_enc = "utf-8-bom"
+        file_suppress_gbk = suppress_gbk_warning or (manifest_enc == "gbk")
+        issues.extend(
+            validate_file(
+                f,
+                summary,
+                expected_encoding=exp_enc,
+                suppress_gbk_warning=file_suppress_gbk,
+            )
+        )
 
     # Cross-statement / cross-file Oracle 19c semantic checks (always run)
     issues.extend(_check_ddl_dml_semantics(summary))
@@ -2864,11 +3144,12 @@ def validate_paths(
         issues.extend(rel_issues)
         relations_checked = True
 
-    # Still verify packager gbk/ mirror files decode cleanly without U+FFFD garble,
+    # Still verify packager GBK/ mirror files decode cleanly without U+FFFD garble,
     # without double-counting rows/objects or triggering mixed-encoding noise.
     mirror_encodings: dict[str, str] = {}
     for mf in mirror_files:
-        _text, enc, enc_issues = read_sql_file(mf)
+        m_exp = _manifest_file_encoding(mf, manifest_root, manifest_data) or "gbk"
+        _text, enc, enc_issues = read_sql_file(mf, expected_encoding=m_exp)
         mirror_encodings[str(mf)] = enc
         issues.extend(enc_issues)
 
@@ -2880,6 +3161,9 @@ def validate_paths(
 
     error_count = sum(1 for i in issues if i.severity == "ERROR")
     warning_count = sum(1 for i in issues if i.severity == "WARNING")
+    category_counts: dict[str, int] = {cat: 0 for cat in VALID_RULE_CATEGORIES}
+    for i in issues:
+        category_counts[i.category] = category_counts.get(i.category, 0) + 1
 
     all_encodings = dict(summary.encodings)
     all_encodings.update(mirror_encodings)
@@ -2889,8 +3173,11 @@ def validate_paths(
         "summary": {
             "error_count": error_count,
             "warning_count": warning_count,
+            "category_counts": category_counts,
             "min_rows": min_rows,
             "max_rows": max_rows,
+            "encoding_mode": effective_mode,
+            "manifest_path": str(manifest_path) if manifest_path else None,
             "encodings": all_encodings,
             "mirror_files": [str(mf) for mf in mirror_files],
             "relations_checked": relations_checked,
@@ -2935,12 +3222,16 @@ def _print_text_report(result: dict[str, object]) -> None:
             enc_counts[enc] = enc_counts.get(enc, 0) + 1
         enc_str = ", ".join(f"{k}={v}" for k, v in sorted(enc_counts.items()))
         mirror_cnt = len(s.get("mirror_files") or [])
-        mirror_note = f" (incl. {mirror_cnt} gbk/ mirror file(s))" if mirror_cnt else ""
-        print(f"  Encodings: {enc_str}{mirror_note}")
-    print(f"  Diagnostics: {s['error_count']} error(s), {s['warning_count']} warning(s)")
+        mirror_note = f" (incl. {mirror_cnt} GBK/ mirror file(s))" if mirror_cnt else ""
+        mode_note = f" [mode={s.get('encoding_mode', 'auto')}]"
+        print(f"  Encodings{mode_note}: {enc_str}{mirror_note}")
+    cat_counts = s.get("category_counts") or {}
+    cat_summary = ", ".join(f"{k}={v}" for k, v in cat_counts.items() if v)
+    cat_suffix = f" ({cat_summary})" if cat_summary else ""
+    print(f"  Diagnostics: {s['error_count']} error(s), {s['warning_count']} warning(s){cat_suffix}")
 
     for item in result["issues"]:
-        print(f"[{item['severity']}] {item['code']} {item['file']}:{item['line']} - {item['message']}")
+        print(f"[{item['severity']}] [{item['category']}] {item['code']} {item['file']}:{item['line']} - {item['message']}")
         if item.get("hint"):
             print(f"    hint: {item['hint']}")
 
@@ -2963,6 +3254,12 @@ def main(argv: list[str] | None = None) -> int:
         "--strict",
         action="store_true",
         help="Treat warnings as failures (exit code 2 when warnings exist and no errors).",
+    )
+    parser.add_argument(
+        "--encoding",
+        choices=VALID_ENCODING_MODES,
+        default="auto",
+        help="Encoding mode for decoding checks: auto (reads sql_manifest.json if present), utf8, utf8-bom, gbk, or both.",
     )
     parser.add_argument(
         "--min-rows",
@@ -2995,6 +3292,7 @@ def main(argv: list[str] | None = None) -> int:
             max_rows=args.max_rows,
             check_bundle=not args.no_bundle_checks,
             relations_path=args.relations,
+            encoding_mode=args.encoding,
         )
     except Exception as exc:
         if args.json:

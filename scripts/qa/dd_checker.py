@@ -10,13 +10,13 @@ Official NWAFU tables (from requirements-analysis-guide.md):
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from dfd_checker import FLOW_ID_RE, PROC_ID_RE, STORE_ID_RE, DfdSummary, Issue
+from json_schema import load_json_strict
 
 DI_ID_RE = re.compile(r"^DI-[1-9]\d*$")
 DS_ID_RE = re.compile(r"^DS-[1-9]\d*$")
@@ -246,15 +246,14 @@ def _check_process_flow_bidirectional(
 
 def check_dd(dd_path: Path, dfd: DfdSummary | None = None) -> DdSummary:
     summary = DdSummary()
-    if not dd_path.is_file():
-        summary.issues.append(Issue("error", "DD-FILE-NOT-FOUND", f"DD file not found: {dd_path}"))
+    res = load_json_strict(dd_path)
+    if res.status == "MISSING":
+        summary.issues.append(Issue("error", "DD-FILE-NOT-FOUND", res.format_error()))
         return summary
-
-    try:
-        raw = json.loads(dd_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        summary.issues.append(Issue("error", "DD-JSON-INVALID", f"Failed to parse {dd_path}: {exc}"))
+    if res.status in ("EMPTY", "INVALID"):
+        summary.issues.append(Issue("error", "DD-JSON-INVALID", res.format_error()))
         return summary
+    raw = res.data
 
     if not isinstance(raw, dict):
         summary.issues.append(Issue("error", "DD-SPEC-INVALID", "DD JSON root must be an object"))

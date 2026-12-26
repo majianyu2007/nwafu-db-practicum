@@ -53,8 +53,9 @@ NS = {
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
 }
 
-# Hard HIGH-severity blockers: internal skill/script/artifact leaks
+# Hard HIGH-severity blockers: internal skill/script/artifact & build-log leaks
 LEAK_PATTERNS = [
+    ("scripts/ 内部路径", re.compile(r"\bscripts/", re.IGNORECASE)),
     (".py 文件名", re.compile(r"\.py\b", re.IGNORECASE)),
     (".json 文件名", re.compile(r"\.json\b", re.IGNORECASE)),
     ("check_artifacts", re.compile(r"\bcheck_artifacts\b", re.IGNORECASE)),
@@ -68,8 +69,31 @@ LEAK_PATTERNS = [
     ("SSOT", re.compile(r"\bSSOT\b", re.IGNORECASE)),
     ("Typst", re.compile(r"\bTypst\b", re.IGNORECASE)),
     ("qu-ai-wei", re.compile(r"\bqu-ai-wei\b", re.IGNORECASE)),
-    ("Skill", re.compile(r"\bSkill\b", re.IGNORECASE)),
-    ("Agent", re.compile(r"\bAgent\b", re.IGNORECASE)),
+    ("nwafu-db-practicum", re.compile(r"\bnwafu-db-practicum\b", re.IGNORECASE)),
+    ("SKILL.md", re.compile(r"\bSKILL\.md\b", re.IGNORECASE)),
+    (
+        "AI Agent Skill 工具痕迹",
+        re.compile(
+            r"(?:AI\s+)?Agent\s+Skill\b"
+            r"|Skill\s+Agent\b"
+            r"|(?:本|该|这个|使用|调用|基于|借助)\s*Skill\b"
+            r"|\bSkill\s*(?:工作流|助手|技能包|规范|脚本|工具|模块)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Agent 工具痕迹",
+        re.compile(
+            r"(?:本|该|这个|使用|调用|借助|由)\s*(?:AI\s+)?Agent\b(?:\s*(?:生成|完成|编写|执行|工作流|自动))?"
+            r"|(?:AI\s+|Coding\s+)?Agent\s*(?:工作流|自动生成|辅助生成|脚本|工具)"
+            r"|Skill\s+Agent\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("构建日志 0 error(s)", re.compile(r"\b0\s+error\(s\)", re.IGNORECASE)),
+    ("构建日志 0 warning(s)", re.compile(r"\b0\s+warning\(s\)", re.IGNORECASE)),
+    ("QA 日志 Overall: PASS", re.compile(r"\bOverall\s*:\s*PASS\b", re.IGNORECASE)),
+    ("QA 日志 high=0", re.compile(r"\bhigh\s*=\s*0\b", re.IGNORECASE)),
 ]
 
 # Hard HIGH-severity blockers: presentation meta-junk & template replacement prompts
@@ -77,9 +101,24 @@ META_JUNK_PATTERNS = [
     ("建议用时", re.compile(r"建议用时")),
     ("本页要点", re.compile(r"本页要点")),
     ("待补截图", re.compile(r"待补截图")),
-    ("占位", re.compile(r"占位")),
+    (
+        "模板占位批注",
+        re.compile(
+            r"(?:此处|这里|临时|仅作|用作|待替换|图片|截图|文本|内容)\s*占位"
+            r"|占位(?:图|符|文本|内容|框|页|示例|区域)"
+            r"|[（(\[【]\s*占位\s*[）)\]】]"
+        ),
+    ),
     ("微调间距", re.compile(r"微调间距")),
-    ("TODO", re.compile(r"\bTODO\b", re.IGNORECASE)),
+    (
+        "TODO 模板标记",
+        re.compile(
+            r"\[\s*TODO\s*\]"
+            r"|\bTODO\s*[:：]"
+            r"|\bTODO\s*(?:待补|待填|待完善|待替换|替换|截图|补图)",
+            re.IGNORECASE,
+        ),
+    ),
     ("连库实跑后可换", re.compile(r"连库实跑")),
     ("可换/替换截图提示", re.compile(r"(?:可换|替换为|换成).{0,12}(?:真实)?截图")),
     ("实跑后替换提示", re.compile(r"实跑后.{0,8}(?:可换|替换|补图|换图)")),

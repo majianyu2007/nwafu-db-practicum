@@ -7,10 +7,9 @@
 - **定位**：每人独立完成一个**狭义数据库设计与 Oracle 19c 实现**（设计为主、功能实现为辅，不要求前端）；鼓励借助 AI 辅助建模与实现。
 - **环境**：**Oracle 19c（`orcl`，`AL32UTF8`，默认表空间 `USERS`）** + **PL/SQL Developer**，`exp`/`imp` 备份迁移（[`../official-docs/oracle-import-export.md`](../official-docs/oracle-import-export.md)）。
 - **选题 5 条硬规**：① 熟悉/感兴趣领域；② **中小型规模**，事务简单；③ 以**数据库设计为主**；④ **一人一题，班内不重复**；⑤ **自拟题目须经指导老师确认**。
-- **成绩权重**：
-  - **课程论文及实施成果 50% + 超星阶段成果 12%（超星 20% × 60%）= 62%**；
-  - **交流汇报 PPT 20%**（~5 分钟）；
-  - **超星任务点 4% + AI 实践 4%**；考勤 10%。
+- **成绩权重**（单一来源见 [`../../config/course.yaml`](../../config/course.yaml)，总评 **100%** = 本工具可辅助的实训交付与平台任务 **90%** + 课程考勤 **10%**）：
+  - **课程论文及实施成果 50%** + **交流汇报 PPT 20%**（~5 分钟）+ **超星 20%**（阶段成果 60% = 12%、任务点 20% = 4%、AI 实践 20% = 4%）= **90%**；
+  - **课程考勤 10%**（合计 **100%**；若教师发布最新方案，以最新通知为准）。
 
 ## 二、六大交付模块标准
 
@@ -53,14 +52,14 @@
 3. **索引与序列**：`CREATE [UNIQUE] INDEX ...`；自动生成主键/单号须用 `SEQUENCE.NEXTVAL` 或 `IDENTITY`（禁 `COUNT(*)+1`/`MAX(...)+1`）；
 4. **视图**：`CREATE OR REPLACE VIEW ... [WITH CHECK OPTION]`（`GROUP BY` 表达式与 `SELECT`/`ORDER BY` 严格一致防 `ORA-00979`，视图内勿无故写 `ORDER BY`）；
 5. **存储过程**：覆盖 `IN`/`OUT`、游标、`EXCEPTION` 与事务控制；
-6. **触发器**：改本表列值必须用 `BEFORE ... FOR EACH ROW` 赋 `:NEW`；测试脚本 `04_verify.sql` 用 `SAVEPOINT` / `ROLLBACK TO` 安全回滚测试数据。
+6. **触发器**：仅改当前行本身列值用 `BEFORE ... FOR EACH ROW` 直接赋 `:NEW`；行级触发器（含 `BEFORE`/`AFTER`）查询或更新本表仍可能触发 `ORA-04091`，跨行统计应改用 `COMPOUND TRIGGER`；测试脚本 `04_verify.sql` 用 `SAVEPOINT` / `ROLLBACK TO` 安全回滚测试数据。
 
 校验与打包见 [`../oracle/README.md`](../oracle/README.md)（`validate_oracle_sql.py` + `package_sql.py --encoding both`）；`exp`/`imp` 备份迁移见 [`../official-docs/oracle-import-export.md`](../official-docs/oracle-import-export.md)（导入时“忽略创建错误”与“导入整个导出文件”均答 `yes`），并保留纯文本 `.sql` 脚本。
 
 ### 模块五：课程论文（50%）
 - **推荐 6 章**：① 绪论/选题背景 → ② 需求分析（三层 DFD + 五表 DD）→ ③ 概念设计（分/全局 E-R 与冲突消解）→ ④ 逻辑与物理设计（关系模式、3NF 证明、表结构、视图、索引）→ ⑤ Oracle 19c 实施与测试（核心脚本、行数与样例、实测/拦截截图）→ ⑥ 总结与心得（仅写实际踩坑）。
 - **工具**：[`../workspace.md`](../workspace.md)、[`../render/README.md`](../render/README.md)、[`../typst/guide.md`](../typst/guide.md)、[`../qu-ai-wei/db-practicum-adaptation.md`](../qu-ai-wei/db-practicum-adaptation.md)。
-- **表达与截图红线**：严禁出现内部脚本/`.json`/工具名（`Typst`/`SSOT`/`qu-ai-wei`/`Skill`/`Agent`）、开发批注（`微调间距`/`待补截图`/`占位`）或黑话（`下沉库内`/`收敛`/`赋能`/`抓手`/`闭环`/`颗粒度`/`痛点 01`/`消解`/`演进`）；无法直连实机时**禁放空 `[待补截图]` 框**，须先用真实核心 SQL + 预期结果表填充，并向用户给出 3–4 张 PL/SQL Developer 截图清单及待替换页码（详见 [`db-practicum-adaptation.md` §6](../qu-ai-wei/db-practicum-adaptation.md#6-交付物零泄漏学生口吻与实机截图协议)）。
+- **表达与截图红线**：严禁出现内部脚本/`.json`/元工具术语、模板批注（`微调间距`/`待补截图`）或大厂黑话（上下文感知判定，不误伤“智能 Agent 服务管理”“学生技能 Skill 认证”“待办 TODO 状态”“图书馆座位占位预约”等正常业务选题）；无法直连实机时**禁放空 `[待补截图]` 框**，须先用真实核心 SQL + 预期结果表填充，并向用户给出 3–4 张 PL/SQL Developer 截图清单及待替换页码（详见 [`db-practicum-adaptation.md` §6](../qu-ai-wei/db-practicum-adaptation.md#6-交付物零泄漏学生口吻与实机截图协议)）。
 
 ### 模块六：交流汇报与归档（20%）
 - **~5 分钟 PPT（8–10 页）**：默认 [`../ppt/README.md`](../ppt/README.md)（`build_pptx.py` 可编辑 16:9 `.pptx` + 讲稿，双端强制过 `qu-ai-wei` 与 `audit_pptx_quality.py`）；可选 `typst_slides_starter.typ`。幻灯片**禁现 `建议用时`、`本页要点` 及小于 14pt 正文**（计时仅放讲稿），并遵守模块五的零泄漏、大学生口吻与实机截图协议。答辩后修订论文并归档全套材料（论文、`.sql`/`.dmp`、PPT、阶段文档）。
@@ -73,5 +72,5 @@
 - [ ] 逻辑与物理设计：全表标 PK/FK、通过 3NF 论证，配视图与索引表。
 - [ ] Oracle 19c 实施：PL/SQL Developer 跑通，6 类对象齐全，每表 **10–20 行真实数据**。
 - [ ] 论文与汇报：图文代码一致并去 AI 味；备好 ~5 分钟 PPT 并答辩后归档。
-- [ ] 零内部泄漏与学生口吻：论文、PPT、讲稿及超星提交物无内部脚本/`.json`/工具名（`Typst`/`SSOT`/`qu-ai-wei`/`Skill`/`Agent`）、开发批注（`微调间距`/`待补截图`/`占位`）或黑话（`下沉库内`/`收敛`/`赋能`/`抓手`/`闭环`/`颗粒度`/`痛点 01`/`消解`/`演进`）；PPT 无 `建议用时`、`本页要点` 及小于 14pt 正文。
+- [ ] 零内部泄漏与学生口吻：论文、PPT、讲稿及超星提交物无内部脚本/`.json`/元工具术语、模板批注或大厂黑话（正常业务语境词汇不误伤）；PPT 无 `建议用时`、`本页要点` 及小于 14pt 正文。
 - [ ] 实机截图规范：未接入实机前无空白 `[待补截图]` 占位框，已用真实核心 SQL + 预期结果表填实并向用户提供 3–4 张截图清单与替换页码。

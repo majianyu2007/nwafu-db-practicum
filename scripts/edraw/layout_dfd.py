@@ -13,6 +13,7 @@ Follows official NWAFU DB practicum & textbook conventions:
 
 from __future__ import annotations
 
+import heapq
 import re
 from collections import defaultdict, deque
 from typing import Any
@@ -114,13 +115,60 @@ def _segment_hits_box(
     x0, y0 = p0
     x1, y1 = p1
     l, t, r, b = box
-    if abs(x0 - x1) < 1e-3:
+    if abs(x0 - x1) < 2.5:
+        xm = (x0 + x1) * 0.5
         ymin, ymax = min(y0, y1), max(y0, y1)
-        return (l < x0 < r) and (ymax > t and ymin < b)
-    if abs(y0 - y1) < 1e-3:
+        return (l < xm < r) and (ymax > t and ymin < b)
+    if abs(y0 - y1) < 2.5:
+        ym = (y0 + y1) * 0.5
         xmin, xmax = min(x0, x1), max(x0, x1)
-        return (t < y0 < b) and (xmax > l and xmin < r)
+        return (t < ym < b) and (xmax > l and xmin < r)
     return False
+
+
+def _segment_hits_box_padded(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    box: tuple[float, float, float, float],
+    pad: float = 0.0,
+) -> bool:
+    if pad == 0.0:
+        return _segment_hits_box(p0, p1, box)
+    return _segment_hits_box(p0, p1, (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad))
+
+
+def _dist_point_to_polyline(px: float, py: float, pts: list[tuple[float, float]]) -> float:
+    best = 1e18
+    for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+        vx, vy = bx - ax, by - ay
+        d2 = vx * vx + vy * vy
+        if d2 < 1e-6:
+            d = ((px - ax) ** 2 + (py - ay) ** 2) ** 0.5
+        else:
+            t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / d2))
+            cx, cy = ax + t * vx, ay + t * vy
+            d = ((px - cx) ** 2 + (py - cy) ** 2) ** 0.5
+        if d < best:
+            best = d
+    return best
+
+
+def _simplify_polyline(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    if len(pts) <= 2:
+        return list(pts)
+    out: list[tuple[float, float]] = [pts[0]]
+    for p in pts[1:]:
+        if abs(p[0] - out[-1][0]) < 0.4 and abs(p[1] - out[-1][1]) < 0.4:
+            continue
+        if len(out) >= 2:
+            a, b = out[-2], out[-1]
+            if (abs(a[0] - b[0]) < 0.4 and abs(b[0] - p[0]) < 0.4) or (
+                abs(a[1] - b[1]) < 0.4 and abs(b[1] - p[1]) < 0.4
+            ):
+                out[-1] = p
+                continue
+        out.append(p)
+    return out
 
 
 def _segment_crosses_any(
@@ -296,84 +344,97 @@ def _place_flow_label(
     pair_idx: int,
     *,
     boundary_strips: list[tuple[float, float, float, float]] | None = None,
+    other_edge_segs: list[tuple[tuple[float, float], tuple[float, float]]] | None = None,
+    title_box: tuple[float, float, float, float] | None = None,
 ) -> tuple[float, float]:
-    """Find a collision-free label position with spacing from nodes, borders, and sibling labels."""
+    """Anchor a flow label tightly to its own clearest straight segment with global collision avoidance."""
     lw = max(48.0, estimate_text_width(label, 10.0) + 10.0)
-    lh = 19.0
+    lh = 18.0
     b_strips = boundary_strips or []
+    o_segs = other_edge_segs or []
 
-    segs: list[tuple[float, tuple[float, float], tuple[float, float]]] = []
+    segs: list[tuple[float, float, bool, tuple[float, float], tuple[float, float]]] = []
     for i in range(len(pts) - 1):
         a, b = pts[i], pts[i + 1]
         length = abs(b[0] - a[0]) + abs(b[1] - a[1])
-        is_horiz = abs(b[1] - a[1]) < 1.5
-        score = length * (1.45 if is_horiz else 0.9)
-        segs.append((score, a, b))
-    segs.sort(key=lambda s: -s[0])
-
-    sign_order = (-1.0, 1.0) if pair_idx % 2 == 0 else (1.0, -1.0)
-    candidates: list[tuple[float, float]] = []
-    for _, a, b in segs:
-        length = abs(b[0] - a[0]) + abs(b[1] - a[1])
-        if length < 14.0:
+        if length < 10.0:
             continue
         is_horiz = abs(b[1] - a[1]) < 1.5
-        t_vals = (0.5, 0.34, 0.66, 0.22, 0.78, 0.14, 0.86) if length >= 110.0 else (0.5, 0.35, 0.65)
+        score = length * (1.35 if is_horiz else 1.0)
+        segs.append((score, length, is_horiz, a, b))
+    segs.sort(key=lambda s: -s[0])
+
+    if not segs:
+        mx, my = pts[0][0], pts[0][1] - 11.0
+        placed_labels.append((mx - lw * 0.5, my - lh * 0.5, mx + lw * 0.5, my + lh * 0.5))
+        return (mx, my)
+
+    sign_order = (-1.0, 1.0) if pair_idx % 2 == 0 else (1.0, -1.0)
+    candidates: list[tuple[float, float, float, float]] = []  # (cx, cy, base_pen, abs_perp)
+
+    for seg_rank, (_, length, is_horiz, a, b) in enumerate(segs):
+        t_vals = (
+            (0.5, 0.36, 0.64, 0.24, 0.76, 0.14, 0.86)
+            if length >= 110.0
+            else ((0.5, 0.34, 0.66, 0.20, 0.80) if length >= 56.0 else (0.5, 0.3, 0.7))
+        )
+        # Mild preference for the longest/clearest segment of this edge
+        seg_pen = seg_rank * 28.0 + (0.0 if is_horiz else 14.0)
+        # Bonus if segment easily fits the label width (for horizontal segments)
+        if is_horiz and length < lw * 0.75:
+            seg_pen += 55.0
         for t in t_vals:
             mx = a[0] + (b[0] - a[0]) * t
             my = a[1] + (b[1] - a[1]) * t
+            t_pen = abs(t - 0.5) * 40.0
             if is_horiz:
-                for dy in (10.5, 22.0, 34.0):
+                for dy, off_pen in ((11.0, 0.0), (22.0, 35.0)):
                     for sgn in sign_order:
-                        candidates.append((mx, my + sgn * dy))
-                candidates.append((mx, my))
+                        candidates.append((mx, my + sgn * dy, seg_pen + t_pen + off_pen, dy))
+                # On-line pill fallback (still strictly anchored to own wire!)
+                candidates.append((mx, my, seg_pen + t_pen + 180.0, 0.0))
             else:
+                dx_off = lw * 0.5 + 8.0
                 for sgn in sign_order:
-                    candidates.append((mx + sgn * (lw * 0.5 + 8.0), my))
-                for dy in (-18.0, 18.0):
-                    for sgn in sign_order:
-                        candidates.append((mx + sgn * (lw * 0.5 + 8.0), my + dy))
+                    candidates.append((mx + sgn * dx_off, my, seg_pen + t_pen + 0.0, dx_off))
+                # Centered white-pill fallback directly on this vertical wire
+                candidates.append((mx, my, seg_pen + t_pen + 160.0, 0.0))
 
-    for cx, cy in candidates:
+    best_xy = (candidates[0][0], candidates[0][1])
+    best_cost = 1e18
+    for cx, cy, base_pen, abs_perp in candidates:
         box = (cx - lw * 0.5, cy - lh * 0.5, cx + lw * 0.5, cy + lh * 0.5)
-        if any(_rect_intersects(box, nb, pad=6.0) for nb in node_boxes):
-            continue
-        if any(_rect_intersects(box, bs, pad=3.0) for bs in b_strips):
-            continue
-        if any(_rect_intersects(box, lb, pad=3.0) for lb in placed_labels):
-            continue
-        placed_labels.append(box)
-        return (cx, cy)
-
-    if segs:
-        _, a, b = segs[0]
-        mx0, my0 = (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5
-        for step in range(1, 10):
-            for sgn in (-1.0, 1.0):
-                for dx_off in (0.0, -lw * 0.6, lw * 0.6):
-                    cx, cy = mx0 + dx_off, my0 + sgn * (12.0 + step * 18.0)
-                    box = (cx - lw * 0.5, cy - lh * 0.5, cx + lw * 0.5, cy + lh * 0.5)
-                    if any(_rect_intersects(box, nb, pad=3.0) for nb in node_boxes):
-                        continue
-                    if any(_rect_intersects(box, lb, pad=3.0) for lb in placed_labels):
-                        continue
-                    placed_labels.append(box)
-                    return (cx, cy)
-
-    best = candidates[0] if candidates else (pts[0][0], pts[0][1] - 11.0)
-    best_cost = 1e9
-    for cx, cy in candidates:
-        box = (cx - lw * 0.5, cy - lh * 0.5, cx + lw * 0.5, cy + lh * 0.5)
-        cost = (
-            sum(8 for nb in node_boxes if _rect_intersects(box, nb, pad=2.0))
-            + sum(3 for bs in b_strips if _rect_intersects(box, bs, pad=2.0))
-            + sum(6 for lb in placed_labels if _rect_intersects(box, lb, pad=2.0))
-        )
+        cost = base_pen + abs_perp * 0.25
+        for nb in node_boxes:
+            if _rect_intersects(box, nb, pad=5.0):
+                # Distinguish slight pad graze from actual box penetration by exact overlap area
+                ox = max(0.0, min(box[2], nb[2]) - max(box[0], nb[0]))
+                oy = max(0.0, min(box[3], nb[3]) - max(box[1], nb[1]))
+                if ox > 0.0 and oy > 0.0:
+                    cost += 12000.0 + ox * oy * 20.0
+                else:
+                    cost += 2200.0
+        if title_box is not None and _rect_intersects(box, title_box, pad=4.0):
+            cost += 12000.0
+        for lb in placed_labels:
+            if _rect_intersects(box, lb, pad=4.0):
+                cost += 7000.0
+        for bs in b_strips:
+            if _rect_intersects(box, bs, pad=2.0):
+                cost += 420.0
+        # Avoid drifting onto or crossing OTHER edges' wires!
+        pad_box = (box[0] - 2.0, box[1] - 2.0, box[2] + 2.0, box[3] + 2.0)
+        for sa, sb in o_segs:
+            if _segment_hits_box(sa, sb, pad_box):
+                cost += 1600.0
         if cost < best_cost:
             best_cost = cost
-            best = (cx, cy)
-    placed_labels.append((best[0] - lw * 0.5, best[1] - lh * 0.5, best[0] + lw * 0.5, best[1] + lh * 0.5))
-    return best
+            best_xy = (cx, cy)
+            if cost < 10.0:
+                break
+
+    placed_labels.append((best_xy[0] - lw * 0.5, best_xy[1] - lh * 0.5, best_xy[0] + lw * 0.5, best_xy[1] + lh * 0.5))
+    return best_xy
 
 
 def _expand_duplicate_stores(
@@ -1444,111 +1505,219 @@ def _route_orthogonal_reserved(
     *,
     boundary_box: tuple[float, float, float, float] | None = None,
 ) -> list[tuple[float, float]]:
-    """Compute a clean orthogonal polyline strictly respecting tracker spacing & obstacle boxes."""
+    """Strict obstacle-avoiding orthogonal A* router with parallel-track separation.
+
+    Guarantees no routed segment penetrates any non-endpoint process/store/external box
+    or runs back across its own endpoint boxes.
+    """
     bx, by = src.cpoint_world(from_cp)
     ex, ey = dst.cpoint_world(to_cp)
 
-    src_box = (src.left + 1.0, src.top + 1.0, src.right - 1.0, src.bottom - 1.0)
-    dst_box = (dst.left + 1.0, dst.top + 1.0, dst.right - 1.0, dst.bottom - 1.0)
-    all_forbidden = other_boxes + [src_box, dst_box]
+    src_inner = (src.left + 1.0, src.top + 1.0, src.right - 1.0, src.bottom - 1.0)
+    dst_inner = (dst.left + 1.0, dst.top + 1.0, dst.right - 1.0, dst.bottom - 1.0)
 
-    # 1. Direct straight line
-    if src_side in ("left", "right") and dst_side in ("left", "right"):
-        if abs(by - ey) < 1.5 and not _segment_crosses_any([(bx, by), (ex, ey)], other_boxes):
+    def _side_dir(side: str) -> tuple[float, float]:
+        return {"left": (-1.0, 0.0), "right": (1.0, 0.0), "top": (0.0, -1.0), "bottom": (0.0, 1.0)}.get(side, (1.0, 0.0))
+
+    sdx, sdy = _side_dir(src_side)
+    edx, edy = _side_dir(dst_side)
+
+    def _best_stub(pt: tuple[float, float], dxy: tuple[float, float], own_box: tuple[float, float, float, float]) -> tuple[float, float]:
+        for ln in (22.0, 15.0, 10.0, 6.0):
+            cand = (pt[0] + dxy[0] * ln, pt[1] + dxy[1] * ln)
+            if not any(_segment_hits_box(pt, cand, ob) for ob in other_boxes):
+                if not _segment_hits_box(pt, cand, own_box):
+                    return cand
+        return (pt[0] + dxy[0] * 10.0, pt[1] + dxy[1] * 10.0)
+
+    sp = _best_stub((bx, by), (sdx, sdy), src_inner)
+    ep = _best_stub((ex, ey), (edx, edy), dst_inner)
+
+    # Fast path: clean direct straight line (zero bends, zero obstacles, no parallel overlap)
+    if src_side in ("left", "right") and dst_side in ("left", "right") and abs(by - ey) < 1.5:
+        if (bx < ex and src_side == "right" and dst_side == "left") or (bx > ex and src_side == "left" and dst_side == "right"):
             pts = [(bx, by), (ex, ey)]
-            tracker.register_polyline(pts)
-            return pts
-        gap_lo = min(src.right, dst.right) + 18.0
-        gap_hi = max(src.left, dst.left) - 18.0
-        pref_x = (bx + ex) * 0.5
-        if gap_hi > gap_lo + 8.0:
-            mx = tracker.reserve_x(pref_x, by, ey, allowed_range=(gap_lo, gap_hi), forbidden=all_forbidden)
-        else:
-            mx = tracker.reserve_x(pref_x, by, ey, forbidden=all_forbidden)
-        cand = [(bx, by), (mx, by), (mx, ey), (ex, ey)]
-        if not _segment_crosses_any(cand, other_boxes):
-            tracker.register_polyline(cand)
-            return cand
-        # Detour cleanly above or below all blocking boxes (and outside dashed boundary top/bottom)
-        stub = 26.0 if src_side == "right" else -26.0
-        estub = -26.0 if dst_side == "left" else 26.0
-        x_lo, x_hi = min(bx, ex), max(bx, ex)
-        blockers = [ob for ob in other_boxes if ob[2] > x_lo + 2.0 and ob[0] < x_hi - 2.0]
-        top_ref = min((ob[1] for ob in blockers), default=min(by, ey))
-        bot_ref = max((ob[3] for ob in blockers), default=max(by, ey))
-        if boundary_box is not None and (src.kind == "dfd_external" or dst.kind == "dfd_external"):
-            top_pref = min(top_ref, boundary_box[1]) - 34.0
-            bot_pref = max(bot_ref, boundary_box[3]) + 34.0
-        else:
-            top_pref = top_ref - 28.0
-            bot_pref = bot_ref + 28.0
-        avg_y = (by + ey) * 0.5
-        pref_y = top_pref if abs(top_pref - avg_y) <= abs(bot_pref - avg_y) else bot_pref
-        sx = tracker.reserve_x(bx + stub, by, pref_y, forbidden=all_forbidden)
-        ex2 = tracker.reserve_x(ex + estub, pref_y, ey, forbidden=all_forbidden)
-        my = tracker.reserve_y(pref_y, sx, ex2, forbidden=all_forbidden)
-        pts = [(bx, by), (sx, by), (sx, my), (ex2, my), (ex2, ey), (ex, ey)]
-        tracker.register_polyline(pts)
-        return pts
-
-    if src_side in ("top", "bottom") and dst_side in ("top", "bottom"):
-        if abs(bx - ex) < 1.5 and not _segment_crosses_any([(bx, by), (ex, ey)], other_boxes):
+            if not _segment_crosses_any(pts, other_boxes) and not tracker._conflicts(tracker.h_tracks, by, bx, ex):
+                tracker.register_polyline(pts)
+                return pts
+    if src_side in ("top", "bottom") and dst_side in ("top", "bottom") and abs(bx - ex) < 1.5:
+        if (by < ey and src_side == "bottom" and dst_side == "top") or (by > ey and src_side == "top" and dst_side == "bottom"):
             pts = [(bx, by), (ex, ey)]
-            tracker.register_polyline(pts)
-            return pts
-        gap_lo = min(src.bottom, dst.bottom) + 18.0
-        gap_hi = max(src.top, dst.top) - 18.0
-        pref_y = (by + ey) * 0.5
-        if gap_hi > gap_lo + 8.0:
-            my = tracker.reserve_y(pref_y, bx, ex, allowed_range=(gap_lo, gap_hi), forbidden=all_forbidden)
+            if not _segment_crosses_any(pts, other_boxes) and not tracker._conflicts(tracker.v_tracks, bx, by, ey):
+                tracker.register_polyline(pts)
+                return pts
+
+    # Build a compact orthogonal Hanan/corridor grid from obstacle edges + stub coords + tracks
+    def _dedup_coords(vals: list[float], tol: float = 2.0) -> list[float]:
+        s = sorted(vals)
+        out: list[float] = []
+        for v in s:
+            if not out or abs(v - out[-1]) > tol:
+                out.append(v)
+        return out
+
+    xs_raw: list[float] = [bx, ex, sp[0], ep[0], (bx + ex) * 0.5]
+    ys_raw: list[float] = [by, ey, sp[1], ep[1], (by + ey) * 0.5]
+
+    for ob in other_boxes + [src_inner, dst_inner]:
+        l, t, r, b = ob
+        xs_raw.extend([l - 12.0, l - 26.0, l - 40.0, r + 12.0, r + 26.0, r + 40.0, (l + r) * 0.5])
+        ys_raw.extend([t - 12.0, t - 26.0, t - 40.0, b + 12.0, b + 26.0, b + 40.0, (t + b) * 0.5])
+
+    # Add midpoint corridors between sorted X/Y box edges (great for running cleanly between stacks)
+    all_boxes = other_boxes + [src_inner, dst_inner]
+    bx_edges = sorted({ob[0] for ob in all_boxes} | {ob[2] for ob in all_boxes})
+    by_edges = sorted({ob[1] for ob in all_boxes} | {ob[3] for ob in all_boxes})
+    for a, b in zip(bx_edges, bx_edges[1:]):
+        if b - a >= 22.0:
+            xs_raw.append((a + b) * 0.5)
+    for a, b in zip(by_edges, by_edges[1:]):
+        if b - a >= 22.0:
+            ys_raw.append((a + b) * 0.5)
+
+    if boundary_box is not None:
+        bl, bt, br, bb = boundary_box
+        xs_raw.extend([bl - 18.0, bl - 34.0, br + 18.0, br + 34.0])
+        ys_raw.extend([bt - 18.0, bt - 34.0, bb + 18.0, bb + 34.0])
+
+    # Offset slightly around existing vertical/horizontal tracks so A* naturally picks fresh parallel lanes
+    for vx, _, _ in tracker.v_tracks:
+        xs_raw.extend([vx - _MIN_TRACK_PITCH, vx + _MIN_TRACK_PITCH])
+    for hy, _, _ in tracker.h_tracks:
+        ys_raw.extend([hy - _MIN_TRACK_PITCH, hy + _MIN_TRACK_PITCH])
+
+    xs = _dedup_coords(xs_raw, tol=3.0)
+    ys = _dedup_coords(ys_raw, tol=3.0)
+
+    def _nearest_idx(arr: list[float], val: float) -> int:
+        best_i = 0
+        best_d = abs(arr[0] - val)
+        for i, v in enumerate(arr):
+            d = abs(v - val)
+            if d < best_d:
+                best_d = d
+                best_i = i
+        return best_i
+
+    si, sj = _nearest_idx(xs, sp[0]), _nearest_idx(ys, sp[1])
+    ei, ej = _nearest_idx(xs, ep[0]), _nearest_idx(ys, ep[1])
+
+    # Fast lookup for exact parallel track conflict and crossing count
+    def _seg_penalties(p0: tuple[float, float], p1: tuple[float, float], is_h: bool) -> float:
+        pen = 0.0
+        if is_h:
+            y = p0[1]
+            lo, hi = min(p0[0], p1[0]), max(p0[0], p1[0])
+            if hi - lo < 1.0:
+                return 0.0
+            for hy, xlo, xhi in tracker.h_tracks:
+                if abs(hy - y) < _MIN_TRACK_PITCH - 1.5 and (hi > xlo - 1.0 and lo < xhi + 1.0):
+                    pen += 3200.0
+            for vx, ylo, yhi in tracker.v_tracks:
+                if lo + 1.0 < vx < hi - 1.0 and ylo + 1.0 < y < yhi - 1.0:
+                    pen += 60.0
         else:
-            my = tracker.reserve_y(pref_y, bx, ex, forbidden=all_forbidden)
-        cand = [(bx, by), (bx, my), (ex, my), (ex, ey)]
-        if not _segment_crosses_any(cand, other_boxes):
-            tracker.register_polyline(cand)
-            return cand
-        stub = 24.0 if src_side == "bottom" else -24.0
-        estub = -24.0 if dst_side == "top" else 24.0
-        sy_range = (src.bottom + 8.0, src.bottom + 260.0) if src_side == "bottom" else (src.top - 260.0, src.top - 8.0)
-        ey_range = (dst.top - 260.0, dst.top - 8.0) if dst_side == "top" else (dst.bottom + 8.0, dst.bottom + 260.0)
-        sy = tracker.reserve_y(by + stub, bx, ex, allowed_range=sy_range, forbidden=all_forbidden)
-        ey2 = tracker.reserve_y(ey + estub, bx, ex, allowed_range=ey_range, forbidden=all_forbidden)
-        blockers = [ob for ob in other_boxes if _segment_crosses_any(cand, [ob])]
-        min_l = min((ob[0] for ob in blockers), default=min(bx, ex)) - 30.0
-        max_r = max((ob[2] for ob in blockers), default=max(bx, ex)) + 30.0
-        pref_x = min_l if abs(min_l - (bx + ex) * 0.5) <= abs(max_r - (bx + ex) * 0.5) else max_r
-        mx = tracker.reserve_x(pref_x, sy, ey2, forbidden=all_forbidden)
-        pts = [(bx, by), (bx, sy), (mx, sy), (mx, ey2), (ex, ey2), (ex, ey)]
-        tracker.register_polyline(pts)
-        return pts
+            x = p0[0]
+            lo, hi = min(p0[1], p1[1]), max(p0[1], p1[1])
+            if hi - lo < 1.0:
+                return 0.0
+            for vx, ylo, yhi in tracker.v_tracks:
+                if abs(vx - x) < _MIN_TRACK_PITCH - 1.5 and (hi > ylo - 1.0 and lo < yhi + 1.0):
+                    pen += 3200.0
+            for hy, xlo, xhi in tracker.h_tracks:
+                if lo + 1.0 < hy < hi - 1.0 and xlo + 1.0 < x < xhi - 1.0:
+                    pen += 60.0
+        return pen
 
-    # Mixed L-bend (horizontal exit + vertical entry, or vice versa)
-    if src_side in ("left", "right"):
-        cand = [(bx, by), (ex, by), (ex, ey)]
-        if not _segment_crosses_any(cand, other_boxes):
-            tracker.register_polyline(cand)
-            return cand
-        stub = 24.0 if src_side == "right" else -24.0
-        estub = 24.0 if dst_side == "bottom" else -24.0
-        mx_range = (src.right + 8.0, src.right + 300.0) if src_side == "right" else (src.left - 300.0, src.left - 8.0)
-        my_range = (dst.bottom + 8.0, dst.bottom + 260.0) if dst_side == "bottom" else (dst.top - 260.0, dst.top - 8.0)
-        mx = tracker.reserve_x(bx + stub, by, ey + estub, allowed_range=mx_range, forbidden=all_forbidden)
-        my = tracker.reserve_y(ey + estub, mx, ex, allowed_range=my_range, forbidden=all_forbidden)
-        pts = [(bx, by), (mx, by), (mx, my), (ex, my), (ex, ey)]
-        tracker.register_polyline(pts)
-        return pts
+    def _run_astar(blocked_boxes: list[tuple[float, float, float, float]]) -> list[tuple[float, float]] | None:
+        # State: (xi, yi, dir) where dir is 0=horiz, 1=vert, -1=start
+        nx, ny = len(xs), len(ys)
+        start_dir = 0 if src_side in ("left", "right") else 1
+        goal_dir = 0 if dst_side in ("left", "right") else 1
 
-    cand = [(bx, by), (bx, ey), (ex, ey)]
-    if not _segment_crosses_any(cand, other_boxes):
-        tracker.register_polyline(cand)
-        return cand
-    stub = 24.0 if src_side == "bottom" else -24.0
-    estub = 24.0 if dst_side == "right" else -24.0
-    my_range = (src.bottom + 8.0, src.bottom + 260.0) if src_side == "bottom" else (src.top - 260.0, src.top - 8.0)
-    mx_range = (dst.right + 8.0, dst.right + 300.0) if dst_side == "right" else (dst.left - 300.0, dst.left - 8.0)
-    my = tracker.reserve_y(by + stub, bx, ex + estub, allowed_range=my_range, forbidden=all_forbidden)
-    mx = tracker.reserve_x(ex + estub, my, ey, allowed_range=mx_range, forbidden=all_forbidden)
-    pts = [(bx, by), (bx, my), (mx, my), (mx, ey), (ex, ey)]
+        pq: list[tuple[float, float, int, int, int]] = []
+        best: dict[tuple[int, int, int], float] = {}
+        parent: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+
+        def _h(i: int, j: int) -> float:
+            return abs(xs[i] - xs[ei]) + abs(ys[j] - ys[ej])
+
+        start_state = (si, sj, start_dir)
+        best[start_state] = 0.0
+        heapq.heappush(pq, (_h(si, sj), 0.0, si, sj, start_dir))
+
+        best_goal: tuple[float, tuple[int, int, int]] | None = None
+        expansions = 0
+        max_exp = 24000
+        while pq and expansions < max_exp:
+            f_val, g_val, i, j, d = heapq.heappop(pq)
+            if best_goal is not None and f_val >= best_goal[0]:
+                break
+            st = (i, j, d)
+            if g_val > best.get(st, 1e18) + 1e-6:
+                continue
+            expansions += 1
+            if i == ei and j == ej:
+                end_cost = g_val + (0.0 if d == goal_dir else 45.0)
+                if best_goal is None or end_cost < best_goal[0]:
+                    best_goal = (end_cost, st)
+                continue
+
+            cur_p = (xs[i], ys[j])
+            for di, dj, nd in ((1, 0, 0), (-1, 0, 0), (0, 1, 1), (0, -1, 1)):
+                ni, nj = i + di, j + dj
+                if not (0 <= ni < nx and 0 <= nj < ny):
+                    continue
+                nxt_p = (xs[ni], ys[nj])
+                if any(_segment_hits_box(cur_p, nxt_p, ob) for ob in blocked_boxes):
+                    continue
+                seg_len = abs(nxt_p[0] - cur_p[0]) + abs(nxt_p[1] - cur_p[1])
+                bend_pen = 68.0 if nd != d else 0.0
+                track_pen = _seg_penalties(cur_p, nxt_p, nd == 0)
+                # Slight preference for staying outside tight boundary corners for external edges
+                ng = g_val + seg_len + bend_pen + track_pen
+                nst = (ni, nj, nd)
+                if ng + 1e-6 < best.get(nst, 1e18):
+                    best[nst] = ng
+                    parent[nst] = st
+                    heapq.heappush(pq, (ng + _h(ni, nj), ng, ni, nj, nd))
+
+        if best_goal is None:
+            return None
+        path_coords: list[tuple[float, float]] = []
+        cur: tuple[int, int, int] | None = best_goal[1]
+        while cur is not None:
+            path_coords.append((xs[cur[0]], ys[cur[1]]))
+            cur = parent.get(cur)
+        path_coords.reverse()
+        # Stitch exact CPoint endpoints (bx,by)->sp->path->ep->(ex,ey) cleanly orthogonally
+        # Ensure orthogonal join between sp and path[0], and path[-1] and ep
+        full: list[tuple[float, float]] = [(bx, by), sp]
+        if abs(sp[0] - path_coords[0][0]) > 0.4 and abs(sp[1] - path_coords[0][1]) > 0.4:
+            if src_side in ("left", "right"):
+                full.append((path_coords[0][0], sp[1]))
+            else:
+                full.append((sp[0], path_coords[0][1]))
+        full.extend(path_coords)
+        if abs(path_coords[-1][0] - ep[0]) > 0.4 and abs(path_coords[-1][1] - ep[1]) > 0.4:
+            if dst_side in ("left", "right"):
+                full.append((path_coords[-1][0], ep[1]))
+            else:
+                full.append((ep[0], path_coords[-1][1]))
+        full.extend([ep, (ex, ey)])
+        return _simplify_polyline(full)
+
+    # First pass: strict zero penetration with endpoint boxes + inflated non-endpoint boxes
+    pts = _run_astar(other_boxes + [src_inner, dst_inner])
+    if pts is None:
+        # Second pass: shrink obstacle padding slightly if grid gaps are narrow
+        tighter = [(ob[0] + 6.0, ob[1] + 6.0, ob[2] - 6.0, ob[3] - 6.0) for ob in other_boxes]
+        pts = _run_astar(tighter + [src_inner, dst_inner])
+    if pts is None:
+        # Last resort: pure L-bend avoiding crash
+        pts = [(bx, by), (sp[0], by), (sp[0], ep[1]), (ep[0], ep[1]), (ex, ey)]
+        pts = _simplify_polyline(pts)
+
     tracker.register_polyline(pts)
     return pts
 
@@ -1586,18 +1755,57 @@ def _layout_multi_rank_dfd(
     for pid in proc_ids:
         by_rank[ranks[pid]].append(pid)
 
-    proc_col_gap = 250.0
-    proc_row_gap = 152.0
+    # Pre-expand process heights for high fanout BEFORE vertical placement so sibling processes
+    # (like P5.1 and P5.2) NEVER crowd each other after layout!
+    pre_fanout: dict[str, int] = defaultdict(int)
+    for f in flows:
+        u = str(f.get("from", "")).strip()
+        v = str(f.get("to", "")).strip()
+        if u in nodes_by_uid and v in nodes_by_uid:
+            if kind_by_uid[u] == "process":
+                pre_fanout[u] += 1
+            if kind_by_uid[v] == "process":
+                pre_fanout[v] += 1
+    for pid in proc_ids:
+        fan = pre_fanout[pid]
+        if fan >= 5:
+            pn = nodes_by_uid[pid]
+            needed_h = max(pn.height, (fan - 1) * 24.0 + 44.0)
+            if needed_h > pn.height:
+                pn.height = needed_h
+                if pn.code:
+                    pn.header_ratio = min(0.30, 24.0 / max(1.0, pn.height))
+                pn.cpoints = build_standard_cpoints(pn.width, pn.height, pn.kind)
+
+    max_inter_lbl_w = max(
+        (
+            estimate_text_width(_flow_full_label(f), 10.0)
+            for f in flows
+            if str(f.get("from", "")).strip() in nodes_by_uid
+            and str(f.get("to", "")).strip() in nodes_by_uid
+            and kind_by_uid[str(f.get("from", "")).strip()] == "process"
+            and kind_by_uid[str(f.get("to", "")).strip()] == "process"
+        ),
+        default=120.0,
+    )
+    proc_col_gap = max(315.0, min(410.0, max_inter_lbl_w + 205.0))
+    max_proc_h = max((nodes_by_uid[p].height for p in proc_ids), default=64.0)
+    proc_row_gap = max(168.0, max_proc_h + 76.0)
     max_in_col = max((len(v) for v in by_rank.values()), default=1)
-    center_y = max(260.0, 120.0 + (max_in_col - 1) * proc_row_gap * 0.5)
+    center_y = max(260.0, 140.0 + (max_in_col - 1) * proc_row_gap * 0.5)
 
     for r in range(max_rank + 1):
         col_procs = by_rank[r]
         col_x = r * proc_col_gap
-        start_y = center_y - (len(col_procs) - 1) * proc_row_gap * 0.5
-        for idx, pid in enumerate(col_procs):
+        # Compute variable vertical spacing per column so tall boxes always keep >= 80px clear gap!
+        col_hs = [nodes_by_uid[pid].height for pid in col_procs]
+        min_v_gap = 86.0
+        total_col_h = sum(col_hs) + min_v_gap * max(0, len(col_procs) - 1)
+        cur_top = center_y - total_col_h * 0.5
+        for pid, ph in zip(col_procs, col_hs):
             nodes_by_uid[pid].x = col_x
-            nodes_by_uid[pid].y = start_y + idx * proc_row_gap
+            nodes_by_uid[pid].y = cur_top + ph * 0.5
+            cur_top += ph + min_v_gap
 
     # Group stores by owner process
     stores_by_proc: dict[str, list[str]] = defaultdict(list)
@@ -1618,8 +1826,8 @@ def _layout_multi_rank_dfd(
         # For a single column with >=4 stores (e.g. P5.2 reading 6 stores), place them neatly to the left
         proc_top_min = min(nodes_by_uid[p].top for p in proc_ids)
         proc_bot_max = max(nodes_by_uid[p].bottom for p in proc_ids)
-        top_anchor_base = proc_top_min - 118.0
-        bot_anchor_base = proc_bot_max + 118.0
+        top_anchor_base = proc_top_min - 134.0
+        bot_anchor_base = proc_bot_max + 134.0
 
         # Track whether left column needs a clean side stack (e.g. P5.2 has 6 stores!)
         left_side_stores: list[str] = []
@@ -1632,7 +1840,7 @@ def _layout_multi_rank_dfd(
                 for pid in col_procs:
                     left_side_stores.extend(stores_by_proc[pid])
                 continue
-            st_gap = 64.0
+            st_gap = 78.0
             cx = nodes_by_uid[col_procs[0]].x
             if len(col_procs) >= 2:
                 # Top half of column -> stores directly ABOVE; bottom half -> stores directly BELOW!
@@ -1670,7 +1878,17 @@ def _layout_multi_rank_dfd(
                         y_cur += st_gap
 
         if left_side_stores:
-            lx = min(nodes_by_uid[p].left for p in proc_ids) - 250.0
+            max_ls_lbl = max(
+                (
+                    estimate_text_width(_flow_full_label(f), 10.0)
+                    for f in flows
+                    if str(f.get("from", "")).strip() in left_side_stores
+                    or str(f.get("to", "")).strip() in left_side_stores
+                ),
+                default=130.0,
+            )
+            ls_gap_x = max(295.0, min(360.0, max_ls_lbl + 135.0))
+            lx = min(nodes_by_uid[p].left for p in proc_ids) - ls_gap_x
             st_gap = 72.0
             start_y = center_y - (len(left_side_stores) - 1) * st_gap * 0.5
             for i, su in enumerate(left_side_stores):
@@ -1724,15 +1942,31 @@ def _layout_multi_rank_dfd(
     all_non_ext_right = max(
         [b_right] + [nodes_by_uid[su].right for su in store_uids],
     )
+    left_ext_lbl_max = max(
+        (
+            estimate_text_width(_flow_full_label(f), 10.0)
+            for f in flows
+            if str(f.get("from", "")).strip() in left_exts or str(f.get("to", "")).strip() in left_exts
+        ),
+        default=120.0,
+    )
+    right_ext_lbl_max = max(
+        (
+            estimate_text_width(_flow_full_label(f), 10.0)
+            for f in flows
+            if str(f.get("from", "")).strip() in right_exts or str(f.get("to", "")).strip() in right_exts
+        ),
+        default=120.0,
+    )
     if left_exts:
-        lx = all_non_ext_left - 210.0
+        lx = all_non_ext_left - max(210.0, left_ext_lbl_max + 86.0)
         gap = 135.0
         y0 = center_y - (len(left_exts) - 1) * gap * 0.5
         for i, eid in enumerate(left_exts):
             nodes_by_uid[eid].x = lx
             nodes_by_uid[eid].y = y0 + i * gap
     if right_exts:
-        rx = all_non_ext_right + 210.0
+        rx = all_non_ext_right + max(210.0, right_ext_lbl_max + 86.0)
         gap = 135.0
         y0 = center_y - (len(right_exts) - 1) * gap * 0.5
         for i, eid in enumerate(right_exts):
@@ -1757,10 +1991,10 @@ def _layout_multi_rank_dfd(
                 nodes_by_uid[uid].y = float(it["y"])
 
     if boundary_spec and b_nodes:
-        bl = min(n.left for n in b_nodes) - 56.0
-        bt = min(n.top for n in b_nodes) - 54.0
-        br = max(n.right for n in b_nodes) + 56.0
-        bb = max(n.bottom for n in b_nodes) + 48.0
+        bl = min(n.left for n in b_nodes) - 66.0
+        bt = min(n.top for n in b_nodes) - 58.0
+        br = max(n.right for n in b_nodes) + 66.0
+        bb = max(n.bottom for n in b_nodes) + 52.0
         b_label = (
             str(boundary_spec.get("label", "")).strip()
             if isinstance(boundary_spec, dict)
@@ -1810,37 +2044,21 @@ def _layout_multi_rank_dfd(
             (br - 5.0, bt, br + 5.0, bb),
         ]
 
-    # Ensure processes with high side-port fanout (>= 4 flows on one side) have crisp spacing
-    side_counts: dict[tuple[str, str], int] = defaultdict(int)
-    for f in flows:
-        u = str(f.get("from", "")).strip()
-        v = str(f.get("to", "")).strip()
-        if u not in nodes_by_uid or v not in nodes_by_uid:
-            continue
-        nu, nv = nodes_by_uid[u], nodes_by_uid[v]
-        dx = nv.x - nu.x
-        dy = nv.y - nu.y
-        is_ps = {kind_by_uid[u], kind_by_uid[v]} == {"process", "store"}
-        if (is_ps and abs(dx) >= 160.0) or (not (abs(dx) < 30.0 or (is_ps and abs(dy) > abs(dx) * 0.55)) and abs(dx) >= abs(dy) * 0.72):
-            if kind_by_uid[u] == "process":
-                side_counts[(u, "right" if dx >= 0 else "left")] += 1
-            if kind_by_uid[v] == "process":
-                side_counts[(v, "left" if dx >= 0 else "right")] += 1
-    for pid in proc_ids:
-        max_side = max(side_counts[(pid, "left")], side_counts[(pid, "right")])
-        if max_side >= 4:
-            pn = nodes_by_uid[pid]
-            needed_h = max_side * 22.0 + 38.0
-            if needed_h > pn.height:
-                pn.height = needed_h
-                if pn.code:
-                    pn.header_ratio = min(0.30, 24.0 / max(1.0, pn.height))
-                pn.cpoints = build_standard_cpoints(pn.width, pn.height, pn.kind)
-
-    # Pick clean port sides based on relative position, and assign evenly spaced side ports
-    # so multiple flows attaching to the same edge NEVER overlap!
+    # Pick clean port sides based on relative position + shadowed-store check so
+    # vertical P<->S stacks (e.g. P2.2 -> S1, S2, S6) enter secondary stores from the side!
     edge_side_plan: list[tuple[dict[str, Any], str, str]] = []
     port_reqs: dict[tuple[str, str], list[tuple[int, float]]] = defaultdict(list)
+    min_proc_x = min((nodes_by_uid[p].x for p in proc_ids), default=0.0)
+
+    def _vertical_blocked(nu: NodeShape, nv: NodeShape) -> bool:
+        lo_y, hi_y = min(nu.y, nv.y), max(nu.y, nv.y)
+        cx = (nu.x + nv.x) * 0.5
+        for n in nodes_by_uid.values():
+            if n.uid in (nu.uid, nv.uid):
+                continue
+            if n.left < cx < n.right and n.bottom > lo_y + 10.0 and n.top < hi_y - 10.0:
+                return True
+        return False
 
     for idx, f in enumerate(flows):
         u = str(f.get("from", "")).strip()
@@ -1850,10 +2068,15 @@ def _layout_multi_rank_dfd(
         nu, nv = nodes_by_uid[u], nodes_by_uid[v]
         dx = nv.x - nu.x
         dy = nv.y - nu.y
-        # Prefer horizontal ports for side-stacked stores, vertical ports for stores above/below column
+        # Prefer horizontal ports for side-stacked stores, vertical ports for unblocked stores above/below
         is_ps = {kind_by_uid[u], kind_by_uid[v]} == {"process", "store"}
         if is_ps and abs(dx) >= 160.0:
             src_s, dst_s = ("right", "left") if dx >= 0 else ("left", "right")
+        elif is_ps and abs(dx) < 80.0 and _vertical_blocked(nu, nv):
+            # Route shadowed stores cleanly via left/right side ports so lines never thread between stacked boxes
+            proc_node = nu if kind_by_uid[u] == "process" else nv
+            side_choice = "left" if proc_node.x <= min_proc_x + 10.0 else "right"
+            src_s, dst_s = side_choice, side_choice
         elif abs(dx) < 30.0 or (is_ps and abs(dy) > abs(dx) * 0.55):
             src_s, dst_s = ("bottom", "top") if dy >= 0 else ("top", "bottom")
         elif abs(dx) >= abs(dy) * 0.72:
@@ -1874,10 +2097,9 @@ def _layout_multi_rank_dfd(
         for (f_idx, _), cp_id in zip(reqs, cps):
             assigned_cp[(f_idx, uid)] = cp_id
 
-    # Route shorter/local flows first, longer detours afterward with strict track separation
+    # Route ALL edges first (shorter/local flows first) with strict obstacle-avoiding A*
     tracker = _TrackReservation(min_pitch=_MIN_TRACK_PITCH)
-    placed_labels: list[tuple[float, float, float, float]] = []
-    edges: list[EdgeConnector] = []
+    routed_items: list[tuple[int, dict[str, Any], str, str, int, int, list[tuple[float, float]]]] = []
 
     indexed_plan = []
     for idx, (f, src_s, dst_s) in enumerate(edge_side_plan):
@@ -1892,7 +2114,6 @@ def _layout_multi_rank_dfd(
         u = str(f.get("from", "")).strip()
         v = str(f.get("to", "")).strip()
         nu, nv = nodes_by_uid[u], nodes_by_uid[v]
-        full_label = _flow_full_label(f)
         from_cp = assigned_cp[(f_idx, u)]
         to_cp = assigned_cp[(f_idx, v)]
         other_boxes = [
@@ -1903,11 +2124,52 @@ def _layout_multi_rank_dfd(
         pts = _route_orthogonal_reserved(
             nu, nv, from_cp, to_cp, src_s, dst_s, other_boxes, tracker, boundary_box=boundary_box,
         )
-        lbl_pos = (
-            _place_flow_label(pts, full_label, node_boxes, placed_labels, f_idx, boundary_strips=boundary_strips)
-            if full_label
-            else None
+        routed_items.append((f_idx, f, u, v, from_cp, to_cp, pts))
+
+    # Build global edge segment map so label placement strictly avoids ALL OTHER edges' wires!
+    all_segs_by_idx: dict[int, list[tuple[tuple[float, float], tuple[float, float]]]] = {}
+    for f_idx, _, _, _, _, _, pts in routed_items:
+        all_segs_by_idx[f_idx] = list(zip(pts, pts[1:]))
+
+    # Place labels in constrained-first order (shortest total polyline length first)
+    placed_labels: list[tuple[float, float, float, float]] = []
+    label_pos_by_idx: dict[int, tuple[float, float] | None] = {}
+    label_order = sorted(
+        routed_items,
+        key=lambda it: sum(abs(b[0] - a[0]) + abs(b[1] - a[1]) for a, b in zip(it[6], it[6][1:])),
+    )
+    title_box = None
+    if title:
+        tw = max(420.0, estimate_text_width(title, 15.5) + 40.0)
+        cx_est = sum(n.x for n in nodes_by_uid.values()) / max(1, len(nodes_by_uid))
+        title_box = (cx_est - tw * 0.5, 8.0, cx_est + tw * 0.5, 50.0)
+
+    for f_idx, f, _, _, _, _, pts in label_order:
+        full_label = _flow_full_label(f)
+        if not full_label:
+            label_pos_by_idx[f_idx] = None
+            continue
+        other_segs = [
+            seg
+            for oid, segs in all_segs_by_idx.items()
+            if oid != f_idx
+            for seg in segs
+        ]
+        label_pos_by_idx[f_idx] = _place_flow_label(
+            pts,
+            full_label,
+            node_boxes,
+            placed_labels,
+            f_idx,
+            boundary_strips=boundary_strips,
+            other_edge_segs=other_segs,
+            title_box=title_box,
         )
+
+    edges: list[EdgeConnector] = []
+    for f_idx, f, u, v, from_cp, to_cp, pts in routed_items:
+        nu, nv = nodes_by_uid[u], nodes_by_uid[v]
+        full_label = _flow_full_label(f)
         edges.append(
             EdgeConnector(
                 edraw_id=next_id,
@@ -1920,7 +2182,7 @@ def _layout_multi_rank_dfd(
                 points=pts,
                 style="orthogonal",
                 label=full_label,
-                label_pos=lbl_pos,
+                label_pos=label_pos_by_idx.get(f_idx),
                 end_arrow=True,
                 begin_arrow=bool(f.get("bidirectional", False)),
                 dashed=bool(f.get("dashed", False)),

@@ -34,6 +34,33 @@ for _p in (SCRIPT_DIR, CHAOXING_DIR):
 
 import cdp_client  # noqa: E402
 from client import lint_student_chat_text, strip_markdown_for_chat  # noqa: E402
+from redact import redact_obj, redact_text  # noqa: E402
+
+DRAFT_NOTICE = (
+    "[草稿级操作 / DRAFT ONLY] 仅执行本地输入预填或草稿暂存，绝不发送消息或最终提交。"
+)
+
+
+def _emit_json(payload: Any, *, extra_secrets: list[str] | None = None) -> None:
+    print(json.dumps(redact_obj(payload, extra_secrets=extra_secrets), ensure_ascii=False, indent=2))
+
+
+def _emit_text(text: str, *, extra_secrets: list[str] | None = None) -> None:
+    print(redact_text(text, extra_secrets=extra_secrets))
+
+
+def _require_draft_confirm(args: argparse.Namespace, cmd_name: str, extra_notice: str = "") -> bool:
+    if getattr(args, "confirm_draft", False):
+        return True
+    msg = (
+        f"REFUSED: {cmd_name} requires --confirm-draft "
+        "(explicit draft-only confirmation; never sends or final submits).\n"
+        + DRAFT_NOTICE
+    )
+    if extra_notice:
+        msg += "\n" + extra_notice
+    print(msg, file=sys.stderr)
+    return False
 
 RISK_NOTICE = (
     "[风险提示 / RISK NOTICE] 即将以全自动模式向超星学习通 AI 界面发送消息。\n"
@@ -681,7 +708,7 @@ def _prepare_chat_text(args: argparse.Namespace) -> tuple[str, list[str], bool]:
         text = strip_markdown_for_chat(text)
     warnings = lint_student_chat_text(text)
     for w in warnings:
-        print(f"STYLE_WARN: {w}", file=sys.stderr)
+        print(f"STYLE_WARN: {redact_text(w)}", file=sys.stderr)
     blocked = bool(getattr(args, "strict_style", False) and warnings)
     if blocked:
         print(
@@ -757,11 +784,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         "pages": [{"id": t.get("id"), "title": t.get("title"), "url": t.get("url")} for t in tabs],
     }
     if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        _emit_json(payload)
     else:
-        print(f"Browser: {payload['browser']} ({payload['cdp_http']})")
+        _emit_text(f"Browser: {payload['browser']} ({payload['cdp_http']})")
         for idx, p in enumerate(payload["pages"], 1):
-            print(f"  [{idx}] {p['id'][:8]}  {p['title']!r} -> {p['url']}")
+            _emit_text(f"  [{idx}] {p['id'][:8]}  {p['title']!r} -> {p['url']}")
     return 0
 
 
@@ -776,7 +803,7 @@ def cmd_open_module(args: argparse.Namespace) -> int:
     )
     time.sleep(1.5)
     payload = {"ok": True, "course": course_meta, "module": args.tab, **opened}
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0
 
 
@@ -808,7 +835,7 @@ def cmd_ai_open(args: argparse.Namespace) -> int:
     tab = cdp_client.select_tab(port, target_id=opened["id"])
     info = _eval_json(tab["webSocketDebuggerUrl"], JS_INSPECT_SURFACE)
     payload = {"ok": True, "course": course_meta, "tab_id": tab["id"], "surface_info": info}
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0
 
 
@@ -817,11 +844,13 @@ def cmd_ai_inspect(args: argparse.Namespace) -> int:
     tab = _select_ai_tab(port, target_id=args.target, match=args.match)
     info = _eval_json(tab["webSocketDebuggerUrl"], JS_INSPECT_SURFACE)
     payload = {"tab_id": tab["id"], **(info or {})}
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0
 
 
 def cmd_ai_prefill(args: argparse.Namespace) -> int:
+    if not _require_draft_confirm(args, "ai-prefill"):
+        return 2
     text, style_warnings, blocked = _prepare_chat_text(args)
     if blocked:
         return 2
@@ -835,7 +864,7 @@ def cmd_ai_prefill(args: argparse.Namespace) -> int:
         "style_warnings": style_warnings,
         **result,
     }
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0 if result.get("ok") else 1
 
 
@@ -848,16 +877,16 @@ def cmd_ai_read(args: argparse.Namespace) -> int:
         msgs = msgs[-args.limit:]
         snap["messages"] = msgs
     if args.json:
-        print(json.dumps({"tab_id": tab["id"], **snap}, ensure_ascii=False, indent=2))
+        _emit_json({"tab_id": tab["id"], **snap})
     else:
-        print(f"Title: {snap.get('title', '')}")
-        print(f"Generating: {snap.get('is_generating', False)} | Turns: {snap.get('message_count', 0)}")
+        _emit_text(f"Title: {snap.get('title', '')}")
+        _emit_text(f"Generating: {snap.get('is_generating', False)} | Turns: {snap.get('message_count', 0)}")
         if snap.get("quota_hint"):
-            print(f"Quota: {snap['quota_hint']}")
+            _emit_text(f"Quota: {snap['quota_hint']}")
         print("---")
         for m in msgs:
             role = "USER" if m.get("role") == "user" else "AI"
-            print(f"[{role}] {m.get('text', '')}\n")
+            _emit_text(f"[{role}] {m.get('text', '')}\n")
     return 0
 
 
@@ -872,11 +901,11 @@ def cmd_ai_wait_reply(args: argparse.Namespace) -> int:
         prev_text=args.prev_text,
     )
     if args.json:
-        print(json.dumps({"tab_id": tab["id"], **res}, ensure_ascii=False, indent=2))
+        _emit_json({"tab_id": tab["id"], **res})
     else:
         status = "DONE" if res.get("ok") else "TIMEOUT"
-        print(f"[{status}] elapsed={res.get('elapsed_seconds')}s generating={res.get('is_generating')}")
-        print(res.get("last_reply", ""))
+        _emit_text(f"[{status}] elapsed={res.get('elapsed_seconds')}s generating={res.get('is_generating')}")
+        _emit_text(res.get("last_reply", ""))
     return 0 if res.get("ok") else 1
 
 
@@ -905,31 +934,21 @@ def cmd_ai_send(args: argparse.Namespace) -> int:
 
     prefill = _eval_json(ws_url, _build_prefill_js(text, args.surface)) or {}
     if not prefill.get("ok"):
-        print(
-            json.dumps(
-                {"ok": False, "stage": "prefill", "style_warnings": style_warnings, **prefill},
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _emit_json({"ok": False, "stage": "prefill", "style_warnings": style_warnings, **prefill})
         return 1
 
     # Give reactive UI bindings a moment to enable the Send button.
     time.sleep(0.35)
     click_res = _eval_json(ws_url, _build_click_send_js(str(prefill.get("surface", "")))) or {}
     if not click_res.get("ok"):
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "stage": "send",
-                    "style_warnings": style_warnings,
-                    "prefill": prefill,
-                    "click": click_res,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
+        _emit_json(
+            {
+                "ok": False,
+                "stage": "send",
+                "style_warnings": style_warnings,
+                "prefill": prefill,
+                "click": click_res,
+            }
         )
         return 1
 
@@ -953,7 +972,7 @@ def cmd_ai_send(args: argparse.Namespace) -> int:
         payload["reply"] = reply_res
         payload["ok"] = bool(reply_res.get("ok"))
 
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0 if payload["ok"] else 1
 
 
@@ -1202,21 +1221,25 @@ def cmd_work_inspect(args: argparse.Namespace) -> int:
     port = cdp_client.resolve_port(args.port)
     tab = _select_tab_prefer(port, ("/work/dowork", "chaoxing.com"), target_id=args.target, match=args.match)
     info = _eval_json(tab["webSocketDebuggerUrl"], JS_WORK_INSPECT) or {}
-    print(json.dumps({"tab_id": tab["id"], **info}, ensure_ascii=False, indent=2))
+    _emit_json({"tab_id": tab["id"], **info})
     return 0
 
 
 def cmd_work_prefill(args: argparse.Namespace) -> int:
+    if not _require_draft_confirm(args, "work-prefill"):
+        return 2
     port = cdp_client.resolve_port(args.port)
     text = _load_prompt_text(args)
     tab = _select_tab_prefer(port, ("/work/dowork",), target_id=args.target, match=args.match)
     res = _eval_json(tab["webSocketDebuggerUrl"], _build_work_prefill_js(args.qid, text, args.html)) or {}
     payload = {"mode": "half_auto_prefill_only", "saved": False, "submitted": False, "tab_id": tab["id"], **res}
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0 if res.get("ok") else 1
 
 
 def cmd_work_attach(args: argparse.Namespace) -> int:
+    if not _require_draft_confirm(args, "work-attach"):
+        return 2
     file_path = Path(args.file).expanduser().resolve()
     if not file_path.is_file():
         raise ValueError(f"Attachment file not found: {file_path}")
@@ -1315,13 +1338,12 @@ def cmd_work_attach(args: argparse.Namespace) -> int:
         "file": str(file_path),
         **ins_res,
     }
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0 if ins_res.get("ok") else 1
 
 
 def cmd_work_save_draft(args: argparse.Namespace) -> int:
-    if not args.ack_risk:
-        print("REFUSED: work-save-draft requires --ack-risk.\n" + WORK_SAVE_RISK_NOTICE, file=sys.stderr)
+    if not _require_draft_confirm(args, "work-save-draft", WORK_SAVE_RISK_NOTICE):
         return 2
     print(WORK_SAVE_RISK_NOTICE, file=sys.stderr)
     port = cdp_client.resolve_port(args.port)
@@ -1342,7 +1364,7 @@ def cmd_work_save_draft(args: argparse.Namespace) -> int:
             "(() => ({ toast: ((document.querySelector('#dialogToast') || {}).innerText || '').replace(/\\s+/g,' ').trim() }))()",
         ) or {}
         res["toast_after_save"] = toast.get("toast", "")
-    print(json.dumps({"tab_id": tab["id"], **res}, ensure_ascii=False, indent=2))
+    _emit_json({"tab_id": tab["id"], **res})
     return 0 if res.get("ok") else 1
 
 
@@ -1471,30 +1493,28 @@ def cmd_dialogue_info(args: argparse.Namespace) -> int:
                 f"used={meta.get('score_count')}, remain={meta.get('remain_score_count')}"
             )
         except Exception as exc:
-            payload["metadata_error"] = str(exc)
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+            payload["metadata_error"] = redact_text(str(exc))
+    _emit_json(payload)
     return 0
 
 
 def cmd_dialogue_prefill(args: argparse.Namespace) -> int:
+    if not _require_draft_confirm(args, "dialogue-prefill"):
+        return 2
     text, style_warnings, blocked = _prepare_chat_text(args)
     if blocked:
         return 2
     port = cdp_client.resolve_port(args.port)
     tab = _select_tab_prefer(port, ("situationaldialogue",), target_id=args.target, match=args.match)
     res = _dialogue_insert_text_via_cdp(tab["webSocketDebuggerUrl"], text)
-    print(
-        json.dumps(
-            {
-                "mode": "half_auto_cdp_insert_text",
-                "sent": False,
-                "tab_id": tab["id"],
-                "style_warnings": style_warnings,
-                **res,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
+    _emit_json(
+        {
+            "mode": "half_auto_cdp_insert_text",
+            "sent": False,
+            "tab_id": tab["id"],
+            "style_warnings": style_warnings,
+            **res,
+        }
     )
     return 0 if res.get("ok") else 1
 
@@ -1508,12 +1528,12 @@ def cmd_dialogue_read(args: argparse.Namespace) -> int:
         msgs = msgs[-args.limit:]
         snap["messages"] = msgs
     if args.json:
-        print(json.dumps({"tab_id": tab["id"], **snap}, ensure_ascii=False, indent=2))
+        _emit_json({"tab_id": tab["id"], **snap})
     else:
-        print(f"Title: {snap.get('title', '')} | Generating: {snap.get('is_generating', False)} | Turns: {snap.get('message_count', 0)}")
+        _emit_text(f"Title: {snap.get('title', '')} | Generating: {snap.get('is_generating', False)} | Turns: {snap.get('message_count', 0)}")
         for m in msgs:
             role = "USER" if m.get("role") == "user" else "AI"
-            print(f"[{role}] {m.get('text', '')}\n")
+            _emit_text(f"[{role}] {m.get('text', '')}\n")
     return 0
 
 
@@ -1528,10 +1548,10 @@ def cmd_dialogue_wait_reply(args: argparse.Namespace) -> int:
         prev_text=args.prev_text,
     )
     if args.json:
-        print(json.dumps({"tab_id": tab["id"], **res}, ensure_ascii=False, indent=2))
+        _emit_json({"tab_id": tab["id"], **res})
     else:
-        print(f"[{'DONE' if res.get('ok') else 'TIMEOUT'}] elapsed={res.get('elapsed_seconds')}s")
-        print(res.get("last_reply", ""))
+        _emit_text(f"[{'DONE' if res.get('ok') else 'TIMEOUT'}] elapsed={res.get('elapsed_seconds')}s")
+        _emit_text(res.get("last_reply", ""))
     return 0 if res.get("ok") else 1
 
 
@@ -1557,13 +1577,7 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
 
     prefill = _dialogue_insert_text_via_cdp(ws_url, text)
     if not prefill.get("ok"):
-        print(
-            json.dumps(
-                {"ok": False, "stage": "prefill", "style_warnings": style_warnings, **prefill},
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _emit_json({"ok": False, "stage": "prefill", "style_warnings": style_warnings, **prefill})
         return 1
     time.sleep(0.3)
     click_res = _eval_json(
@@ -1577,18 +1591,14 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
         })()""",
     ) or {}
     if not click_res.get("ok"):
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "stage": "send",
-                    "style_warnings": style_warnings,
-                    "prefill": prefill,
-                    "click": click_res,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
+        _emit_json(
+            {
+                "ok": False,
+                "stage": "send",
+                "style_warnings": style_warnings,
+                "prefill": prefill,
+                "click": click_res,
+            }
         )
         return 1
     payload: dict[str, Any] = {
@@ -1605,7 +1615,7 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
         reply_res = _dialogue_wait_for_reply(ws_url, timeout=args.timeout, poll=args.poll, prev_count=prev_count, prev_text=prev_text)
         payload["reply"] = reply_res
         payload["ok"] = bool(reply_res.get("ok"))
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    _emit_json(payload)
     return 0 if payload["ok"] else 1
 
 
@@ -1644,12 +1654,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--match", help="Tab title/URL substring")
     p_ins.set_defaults(func=cmd_ai_inspect)
 
-    p_pre = sub.add_parser("ai-prefill", help="[Half-auto default] Prefill prompt WITHOUT clicking Send")
+    p_pre = sub.add_parser("ai-prefill", help="[Draft-gated half-auto] Prefill prompt WITHOUT clicking Send (requires --confirm-draft)")
     p_pre.add_argument("--text", help="Prompt text to prefill")
     p_pre.add_argument("--file", help="UTF-8 file containing prompt text")
     p_pre.add_argument("--surface", choices=("auto", "practice", "practice-chat", "search"), default="auto")
     p_pre.add_argument("--target", help="Target ID prefix")
     p_pre.add_argument("--match", help="Tab title/URL substring")
+    p_pre.add_argument("--confirm-draft", action="store_true", help="Explicitly confirm draft-only prefill (never sends)")
     p_pre.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/prefilling")
     p_pre.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_pre.set_defaults(func=cmd_ai_prefill)
@@ -1692,24 +1703,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_wi.add_argument("--match", help="Tab title/URL substring (e.g. dowork)")
     p_wi.set_defaults(func=cmd_work_inspect)
 
-    p_wp = sub.add_parser("work-prefill", help="[Half-auto] Prefill a dowork UEditor answer WITHOUT saving or submitting")
+    p_wp = sub.add_parser("work-prefill", help="[Draft-gated] Prefill a dowork UEditor answer WITHOUT saving or submitting (requires --confirm-draft)")
     p_wp.add_argument("--qid", required=True, help="Question ID (from work-inspect)")
     p_wp.add_argument("--text", help="Plain text or HTML content")
     p_wp.add_argument("--file", help="UTF-8 file containing answer text or HTML")
     p_wp.add_argument("--html", action="store_true", help="Treat input as raw HTML instead of plain text")
+    p_wp.add_argument("--confirm-draft", action="store_true", help="Explicitly confirm draft-only prefill (never saves or submits)")
     p_wp.add_argument("--target", help="Target ID prefix")
     p_wp.add_argument("--match", help="Tab title/URL substring")
     p_wp.set_defaults(func=cmd_work_prefill)
 
-    p_wa = sub.add_parser("work-attach", help="[Half-auto] Upload local file (.edx/.eddx/.xlsx/etc.) and insert into dowork UEditor")
+    p_wa = sub.add_parser("work-attach", help="[Draft-gated] Upload local file and insert into dowork UEditor (requires --confirm-draft)")
     p_wa.add_argument("--qid", required=True, help="Question ID (from work-inspect)")
     p_wa.add_argument("--file", required=True, help="Path to local file to upload (max 500MB; .html/.gif blocked)")
+    p_wa.add_argument("--confirm-draft", action="store_true", help="Explicitly confirm draft-only attachment upload (never submits)")
     p_wa.add_argument("--target", help="Target ID prefix")
     p_wa.add_argument("--match", help="Tab title/URL substring")
     p_wa.set_defaults(func=cmd_work_attach)
 
-    p_ws = sub.add_parser("work-save-draft", help="[Gated] Trigger dowork 「暂时保存」 draft save only (NEVER submits)")
-    p_ws.add_argument("--ack-risk", action="store_true", help="Acknowledge overwriting draft in browser")
+    p_ws = sub.add_parser("work-save-draft", help="[Draft-gated] Trigger dowork 「暂时保存」 draft save only (requires --confirm-draft; NEVER submits)")
+    p_ws.add_argument("--confirm-draft", action="store_true", help="Explicitly confirm draft-only save (never final submits)")
+    p_ws.add_argument("--ack-risk", action="store_true", help="Optional risk acknowledgment flag (also requires --confirm-draft)")
     p_ws.add_argument("--target", help="Target ID prefix")
     p_ws.add_argument("--match", help="Tab title/URL substring")
     p_ws.set_defaults(func=cmd_work_save_draft)
@@ -1720,9 +1734,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_di.add_argument("--match", help="Tab title/URL substring")
     p_di.set_defaults(func=cmd_dialogue_info)
 
-    p_dp = sub.add_parser("dialogue-prefill", help="[Half-auto] Type message via CDP Input.insertText (works with notAllowPaste=1)")
+    p_dp = sub.add_parser("dialogue-prefill", help="[Draft-gated half-auto] Type message via CDP Input.insertText (requires --confirm-draft)")
     p_dp.add_argument("--text", help="Message text to insert")
     p_dp.add_argument("--file", help="UTF-8 file containing message text")
+    p_dp.add_argument("--confirm-draft", action="store_true", help="Explicitly confirm draft-only prefill (never sends)")
     p_dp.add_argument("--target", help="Target ID prefix")
     p_dp.add_argument("--match", help="Tab title/URL substring")
     p_dp.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/prefilling")
@@ -1768,8 +1783,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (cdp_client.CDPError, RuntimeError, ValueError, OSError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+    except (cdp_client.CDPError, RuntimeError, ValueError, OSError, Exception) as exc:
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
         return 1
 
 

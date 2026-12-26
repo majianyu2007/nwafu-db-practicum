@@ -15,9 +15,10 @@ if str(EDRAW_DIR) not in sys.path:
     sys.path.insert(0, str(EDRAW_DIR))
 
 from edx_writer import build_edx_xml
-from layout_dfd import build_dfd_page
-from layout_er import build_er_page
+from layout_dfd import _rect_intersects, _segment_hits_box, build_dfd_page
+from layout_er import _seg_parallel_conflict, _segment_hits_ellipse, _segment_hits_rect_any, build_er_page
 from layout_tfd import build_tfd_page
+from model import estimate_text_width
 from svg_writer import build_svg
 
 
@@ -311,6 +312,208 @@ class TestEdrawRound2Fixes(unittest.TestCase):
             self.assertEqual(page.errors, [], f"Errors in {name}: {page.errors}")
             ET.fromstring(build_svg(page))
             ET.fromstring(build_edx_xml([page]))
+
+    def test_dfd_l2_zero_pierce_and_zero_label_node_overlap(self) -> None:
+        # Topology stressing high-fanout process + stacked external stores + bidirectional store (mirrors P2/P4/P5)
+        l2_specs = [
+            {
+                "title": "L2 P5 压力测试",
+                "page_name": "L2-P5",
+                "boundary": {"id": "P5", "label": "P5 提醒与统计"},
+                "externals": [{"id": "E1", "name": "会员", "side": "right"}, {"id": "E5", "name": "管理层", "side": "right"}],
+                "processes": [{"id": "P5.1", "name": "生成到期提醒"}, {"id": "P5.2", "name": "汇总每日数据"}, {"id": "P5.3", "name": "分析留存报表"}],
+                "stores": [
+                    {"id": "S1", "name": "会员档案", "inside_boundary": False},
+                    {"id": "S2", "name": "消费流水", "inside_boundary": False},
+                    {"id": "S3", "name": "访客体验", "inside_boundary": False},
+                    {"id": "S4", "name": "签到记录", "inside_boundary": False},
+                    {"id": "S6", "name": "购课记录", "inside_boundary": False},
+                    {"id": "S7", "name": "预约消课", "inside_boundary": False},
+                    {"id": "S9", "name": "设备档案", "inside_boundary": False},
+                    {"id": "S10", "name": "提醒统计汇总", "inside_boundary": False},
+                ],
+                "flows": [
+                    {"id": "F39", "from": "S1", "to": "P5.1", "label": "到期数据"},
+                    {"id": "F6", "from": "P5.1", "to": "E1", "label": "到期自动提醒"},
+                    {"id": "F56", "from": "P5.1", "to": "P5.3", "label": "临期会员名单"},
+                    {"id": "F40", "from": "S3", "to": "P5.2", "label": "访客体验源"},
+                    {"id": "F41", "from": "S4", "to": "P5.2", "label": "每日签到源"},
+                    {"id": "F42", "from": "S6", "to": "P5.2", "label": "课程售卖源"},
+                    {"id": "F43", "from": "S2", "to": "P5.2", "label": "消费流水源"},
+                    {"id": "F44", "from": "S7", "to": "P5.2", "label": "上课消课源"},
+                    {"id": "F45", "from": "S9", "to": "P5.2", "label": "设备状态源"},
+                    {"id": "F57", "from": "P5.2", "to": "P5.3", "label": "日度指标结果"},
+                    {"id": "F14", "from": "E5", "to": "P5.3", "label": "查询请求"},
+                    {"id": "F47", "from": "S10", "to": "P5.3", "label": "历史统计读取"},
+                    {"id": "F46", "from": "P5.3", "to": "S10", "label": "统计快照写入"},
+                    {"id": "F15", "from": "P5.3", "to": "E5", "label": "运营统计报表"},
+                ],
+            },
+            {
+                "title": "L2 P2 叠放存储测试",
+                "page_name": "L2-P2",
+                "boundary": {"id": "P2", "label": "P2 课程与预约"},
+                "externals": [{"id": "E1", "name": "会员", "side": "left"}, {"id": "E2", "name": "教练", "side": "right"}],
+                "processes": [
+                    {"id": "P2.1", "name": "发布排课"},
+                    {"id": "P2.2", "name": "办理售卖"},
+                    {"id": "P2.3", "name": "线上预约"},
+                    {"id": "P2.4", "name": "签到消课"},
+                ],
+                "stores": [
+                    {"id": "S1", "name": "会员档案", "inside_boundary": False},
+                    {"id": "S2", "name": "消费流水", "inside_boundary": False},
+                    {"id": "S5", "name": "排课档案", "inside_boundary": False},
+                    {"id": "S6", "name": "购课记录", "inside_boundary": False},
+                    {"id": "S7", "name": "预约记录", "inside_boundary": False},
+                    {"id": "S8", "name": "教练排班", "inside_boundary": False},
+                ],
+                "flows": [
+                    {"id": "F9", "from": "E2", "to": "P2.1", "label": "排课申请"},
+                    {"id": "F27", "from": "S8", "to": "P2.1", "label": "可用排班"},
+                    {"id": "F28", "from": "P2.1", "to": "S5", "label": "排课写入"},
+                    {"id": "F49", "from": "P2.1", "to": "P2.4", "label": "签到通知"},
+                    {"id": "F5", "from": "E1", "to": "P2.2", "label": "购课请求"},
+                    {"id": "F24", "from": "S1", "to": "P2.2", "label": "余额核验"},
+                    {"id": "F25", "from": "P2.2", "to": "S1", "label": "扣款更新"},
+                    {"id": "F26", "from": "P2.2", "to": "S2", "label": "购课流水"},
+                    {"id": "F30", "from": "P2.2", "to": "S6", "label": "订单写入"},
+                    {"id": "F50", "from": "P2.2", "to": "P2.3", "label": "资格转发"},
+                    {"id": "F29", "from": "S5", "to": "P2.3", "label": "余量查询"},
+                    {"id": "F31", "from": "S6", "to": "P2.3", "label": "课时核验"},
+                    {"id": "F16", "from": "P2.3", "to": "E1", "label": "预约回执"},
+                    {"id": "F51", "from": "P2.3", "to": "P2.4", "label": "签到清单"},
+                    {"id": "F33", "from": "S7", "to": "P2.4", "label": "预约核验"},
+                    {"id": "F32", "from": "P2.4", "to": "S7", "label": "消课写入"},
+                    {"id": "F17", "from": "P2.4", "to": "E2", "label": "消课回执"},
+                ],
+            },
+        ]
+        for spec in l2_specs:
+            page = build_dfd_page(spec)
+            self.assertEqual(page.errors, [])
+            shape_nodes = [n for n in page.nodes if n.kind not in ("label", "dfd_boundary")]
+            # 1. Zero non-endpoint box penetrations
+            for e in page.edges:
+                for p0, p1 in zip(e.points, e.points[1:]):
+                    for n in shape_nodes:
+                        if n.uid in (e.from_uid, e.to_uid):
+                            continue
+                        self.assertFalse(
+                            _segment_hits_box(p0, p1, (n.left, n.top, n.right, n.bottom)),
+                            f"{spec['page_name']}: edge {e.label} pierces node {n.uid}",
+                        )
+            # 2. Zero edge-label overlaps with any shape node or sibling label
+            lbl_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+            for e in page.edges:
+                if not e.label or e.label_pos is None:
+                    continue
+                lx, ly = e.label_pos
+                lw = max(48.0, estimate_text_width(e.label, 10.0) + 10.0)
+                box = (lx - lw * 0.5, ly - 9.0, lx + lw * 0.5, ly + 9.0)
+                for n in shape_nodes:
+                    self.assertFalse(
+                        _rect_intersects(box, (n.left, n.top, n.right, n.bottom), pad=0.5),
+                        f"{spec['page_name']}: label '{e.label}' overlaps node {n.uid}",
+                    )
+                lbl_boxes.append((e.label, box))
+            for i in range(len(lbl_boxes)):
+                for j in range(i + 1, len(lbl_boxes)):
+                    self.assertFalse(
+                        _rect_intersects(lbl_boxes[i][1], lbl_boxes[j][1], pad=1.0),
+                        f"{spec['page_name']}: labels '{lbl_boxes[i][0]}' and '{lbl_boxes[j][0]}' overlap",
+                    )
+
+    def test_er_zero_spoke_ellipse_piercing_and_no_false_double_line(self) -> None:
+        hub_member_spec = {
+            "title": "会员与卡务分 E-R 校验",
+            "page_name": "HubMember",
+            "show_attributes": True,
+            "entities": [
+                {"id": "member", "name": "会员", "attributes": [{"name": "会员编号", "pk": True}, {"name": "姓名"}, {"name": "性别"}, {"name": "手机号"}]},
+                {"id": "card_type", "name": "卡种", "attributes": [{"name": "卡种编码", "pk": True}, {"name": "卡种名称"}, {"name": "有效天数"}]},
+                {
+                    "id": "member_card",
+                    "name": "会员卡",
+                    "attributes": [
+                        {"name": "卡号", "pk": True},
+                        {"name": "开卡时间"},
+                        {"name": "到期时间"},
+                        {"name": "剩余次数"},
+                        {"name": "储值余额"},
+                        {"name": "卡状态"},
+                    ],
+                },
+                {"id": "trans_log", "name": "消费充值流水", "attributes": [{"name": "流水号", "pk": True}, {"name": "交易类型"}, {"name": "交易金额"}]},
+                {"id": "checkin", "name": "到店签到", "attributes": [{"name": "签到编号", "pk": True}, {"name": "签到时间"}, {"name": "核验结果"}]},
+                {"id": "reminder", "name": "到期提醒", "attributes": [{"name": "提醒编号", "pk": True}, {"name": "提醒日期"}, {"name": "发送状态"}]},
+            ],
+            "relationships": [
+                {"id": "r1", "name": "持有", "ends": [{"entity": "member", "card": "1"}, {"entity": "member_card", "card": "n"}]},
+                {"id": "r2", "name": "属于", "ends": [{"entity": "card_type", "card": "1"}, {"entity": "member_card", "card": "n"}]},
+                {"id": "r3", "name": "产生流水", "ends": [{"entity": "member_card", "card": "1"}, {"entity": "trans_log", "card": "n"}]},
+                {"id": "r4", "name": "刷卡签到", "ends": [{"entity": "member_card", "card": "1"}, {"entity": "checkin", "card": "n"}]},
+                {"id": "r5", "name": "生成提醒", "ends": [{"entity": "member_card", "card": "1"}, {"entity": "reminder", "card": "n"}]},
+            ],
+        }
+        ops_spec = {
+            "title": "设备报修分 E-R 校验",
+            "page_name": "OpsER",
+            "show_attributes": True,
+            "entities": [
+                {"id": "equipment", "name": "健身设备", "attributes": [{"name": "设备编号", "pk": True}, {"name": "设备名称"}, {"name": "设备状态"}]},
+                {"id": "repair", "name": "故障报修单", "attributes": [{"name": "报修单号", "pk": True}, {"name": "故障描述"}, {"name": "维修状态"}]},
+                {"id": "coach", "name": "教练", "attributes": [{"name": "教练编号", "pk": True}, {"name": "教练姓名"}]},
+            ],
+            "relationships": [
+                {"id": "r_rep", "name": "报修", "ends": [{"entity": "equipment", "card": "1"}, {"entity": "repair", "card": "n"}]},
+                {"id": "r_sub", "name": "报修提交", "ends": [{"entity": "coach", "card": "1"}, {"entity": "repair", "card": "n"}]},
+            ],
+        }
+
+        for spec in (_sample_er_global_rich(), hub_member_spec, _sample_er_local_course(), ops_spec):
+            page = build_er_page(spec)
+            self.assertEqual(page.errors, [])
+            attrs = [n for n in page.nodes if n.kind == "er_attribute"]
+            attr_by_uid = {n.uid: n for n in attrs}
+            # 1. Zero attribute spoke rays piercing any other attribute ellipse
+            for e in page.edges:
+                if e.style == "straight" and e.to_uid in attr_by_uid:
+                    p0, p1 = e.points[0], e.points[-1]
+                    for other in attrs:
+                        if other.uid == e.to_uid:
+                            continue
+                        self.assertFalse(
+                            _segment_hits_ellipse(p0, p1, other.x, other.y, other.width * 0.5, other.height * 0.5, pad=2.0),
+                            f"{spec['page_name']}: spoke to '{attr_by_uid[e.to_uid].label}' pierces '{other.label}'",
+                        )
+            # 2. Zero tight parallel edge hugs (< 14px) that mimic double-line total participation
+            er_edges = [e for e in page.edges if e.style == "orthogonal"]
+            for i in range(len(er_edges)):
+                s1 = list(zip(er_edges[i].points, er_edges[i].points[1:]))
+                for j in range(i + 1, len(er_edges)):
+                    s2 = list(zip(er_edges[j].points, er_edges[j].points[1:]))
+                    for seg in s1:
+                        ph, _ = _seg_parallel_conflict(seg[0], seg[1], s2, min_pitch=14.0)
+                        self.assertEqual(
+                            ph, 0,
+                            f"{spec['page_name']}: parallel hug between {er_edges[i].from_uid}-{er_edges[i].to_uid} and {er_edges[j].from_uid}-{er_edges[j].to_uid}",
+                        )
+            # 3. Zero cardinality labels intersecting other E-R edges
+            for i, e in enumerate(er_edges):
+                if not e.begin_label or e.begin_label_pos is None:
+                    continue
+                cx, cy = e.begin_label_pos
+                lw = max(16.0, estimate_text_width(e.begin_label, 10.5) + 4.0)
+                box = (cx - lw * 0.5, cy - 7.0, cx + lw * 0.5, cy + 7.0)
+                for j, o in enumerate(er_edges):
+                    if i == j:
+                        continue
+                    for p0, p1 in zip(o.points, o.points[1:]):
+                        self.assertFalse(
+                            _segment_hits_rect_any(p0, p1, box, pad=1.0),
+                            f"{spec['page_name']}: card '{e.begin_label}' on {e.from_uid}-{e.to_uid} clipped by {o.from_uid}-{o.to_uid}",
+                        )
 
 
 if __name__ == "__main__":

@@ -627,6 +627,51 @@ class TestRenderTables(unittest.TestCase):
             wrapper.write_text(TYPST_WRAPPER_TEMPLATE, encoding="utf-8")
             _assert_typst_compiles_cleanly(self, wrapper, out_dir / "regression.pdf")
 
+    def test_dd_typst_column_widths_prevent_length_wrap(self) -> None:
+        if str(RENDER_DIR) not in sys.path:
+            sys.path.insert(0, str(RENDER_DIR))
+        import render_tables as rt  # noqa: PLC0415
+
+        by_key = {spec["key"]: spec for spec in rt.DD_TABLE_DEFS}
+
+        def _fr(val: str) -> float:
+            self.assertTrue(val.endswith("fr"), f"Expected fr unit, got {val}")
+            return float(val[:-2])
+
+        di_cols = dict(zip(by_key["data_items"]["headers"], (_fr(c) for c in by_key["data_items"]["typst_columns"])))
+        self.assertGreaterEqual(di_cols["长度"], 0.90, "长度 column must be >= 0.90fr so '20 CHAR' stays single-line")
+        self.assertGreaterEqual(di_cols["数据项编号"], 0.80, "数据项编号 header must not orphan-wrap")
+        self.assertGreaterEqual(di_cols["类型"], 0.90, "类型 column must keep VARCHAR2 single-line")
+
+        df_cols = dict(zip(by_key["data_flows"]["headers"], (_fr(c) for c in by_key["data_flows"]["typst_columns"])))
+        for hdr in ("数据流编号", "数据流来源", "数据流去向"):
+            self.assertGreaterEqual(df_cols[hdr], 0.72, f"{hdr} header must fit without single-char orphan")
+        self.assertGreaterEqual(df_cols["数据流名称"], 1.45, "数据流名称 column must prevent narrow single-char wraps")
+        self.assertGreaterEqual(df_cols["简述"], 1.50, "简述 column must remain balanced")
+
+        # Verify generated dd_tables.typ embeds the widened column spec cleanly
+        dd = {
+            "data_items": [
+                {"id": "DI-1", "name": "MemberName", "meaning": "会员姓名", "relation": "—", "type": "VARCHAR2", "length": "20 CHAR", "range": "非空"},
+                {"id": "DI-2", "name": "Remark", "meaning": "业务备注", "relation": "—", "type": "VARCHAR2", "length": "120 CHAR", "range": "可空"},
+                {"id": "DI-3", "name": "CardPrice", "meaning": "标准售价", "relation": "—", "type": "NUMBER(10,2)", "length": "10, 2", "range": ">=0"},
+            ],
+            "data_structures": [],
+            "data_flows": [
+                {"id": "F9", "name": "课表发布申请与考勤确认", "description": "教练提交排课申请并确认考勤", "source": "E2", "target": "P2.1", "composition": ["DI-1"], "volume": "50次/日", "peak_volume": "150次/日"},
+            ],
+            "processes": [],
+            "data_stores": [],
+        }
+        typ_src = rt.render_dd_typst(dd, standalone=True)
+        self.assertIn("0.98fr", typ_src)
+        self.assertIn("20 CHAR", typ_src)
+        self.assertIn("120 CHAR", typ_src)
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp) / "dd_widths.typ"
+            tpath.write_text(typ_src, encoding="utf-8")
+            _assert_typst_compiles_cleanly(self, tpath, Path(tmp) / "dd_widths.pdf")
+
 
 if __name__ == "__main__":
     unittest.main()

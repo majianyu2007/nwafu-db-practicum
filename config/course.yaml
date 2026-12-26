@@ -1,0 +1,68 @@
+# 西北农林科技大学《数据库综合实践》课程配置（单一来源）
+# 若任课教师发布最新通知，以最新通知为准并可按需覆盖本文件。
+
+schema_version: 1
+
+course:
+  name: "数据库综合实践"
+  university: "西北农林科技大学"
+  semester: "2026秋"
+  delivery_mode: "狭义数据库设计与 Oracle 19c 实现（不要求前端界面）"
+  topic_rules:
+    - "熟悉或感兴趣领域，便于开展需求分析"
+    - "中小型规模，事务处理相对简单"
+    - "以数据库设计为主、功能实现为辅"
+    - "一人一题，班内不重复"
+    - "自拟题目须经指导老师确认"
+
+database:
+  engine: "Oracle 19c"
+  client: "PL/SQL Developer"
+  service_name: "orcl"
+  charset: "AL32UTF8"
+  tablespace: "USERS"
+  backup_tools:
+    - "exp"
+    - "imp"
+
+requirements:
+  rows_per_table:
+    min: 10
+    max: 20
+  dfd_levels: 3
+  normal_form: "3NF"
+  defense_minutes: 5
+  required_object_categories:
+    - "table"
+    - "constraint"
+    - "index"
+    - "view"
+    - "procedure"
+    - "trigger"
+
+assessment:
+  total_percent: 100
+  tool_assisted_percent: 90
+  non_tool_percent: 10
+  weights:
+    report_and_implementation: 50
+    presentation: 20
+    chaoxing: 20
+    attendance: 10
+  chaoxing_breakdown:
+    stage_deliverables:
+      ratio_within_chaoxing: 60
+      weighted_percent: 12
+    task_points:
+      ratio_within_chaoxing: 20
+      weighted_percent: 4
+    ai_practice:
+      ratio_within_chaoxing: 20
+      weighted_percent: 4
+  note: "课程总评 100% 中，90% 为本工具可辅助的实训交付与平台任务（论文及实施成果 50% + 交流汇报 20% + 超星 20%），另 10% 为课程考勤。"
+
+authority_order:
+  - "teacher_latest_notice"
+  - "course_config_and_official_requirements"
+  - "course_notes"
+  - "textbook"

@@ -261,6 +261,57 @@ def test_r2_qa_cheatsheet_template_prompt_and_number_mismatch(tmp: Path) -> None
     assert not s2_align, f"false-positive alignment_near_miss on inset card text: {s2_align}"
 
 
+def test_context_aware_dev_trace_vs_domain_topics(tmp: Path) -> None:
+    # Legitimate business topics MUST NOT trigger false-positive leaks or meta_junk
+    domain_slide = make_slide_xml(
+        make_text_shape(500000, 400000, 10000000, 800000, "智能 Agent 服务管理系统", sz_pt=26.0)
+        + make_text_shape(500000, 1400000, 10000000, 600000, "模块一：高校学生技能 Skill 认证与能力评价", sz_pt=18.0)
+        + make_text_shape(500000, 2200000, 10000000, 600000, "模块二：任务管理系统 TODO 状态与图书馆座位占位预约", sz_pt=18.0)
+        + make_pic_shape(500000, 3100000, 6800000, 3000000)
+        + make_text_shape(10200000, 6440000, 1400000, 290000, "1 / 1", name="FooterPageNum", sz_pt=12.0)
+    )
+    domain_note = make_notes_xml(
+        "本课题是智能 Agent 服务管理系统，同时支持学生技能 Skill 认证、任务 TODO 状态流转和图书馆座位占位预约超时释放。",
+        1,
+    )
+    domain_pptx = tmp / "domain_clean.pptx"
+    build_pptx(domain_pptx, [domain_slide], [domain_note])
+    rc, data = run_audit(domain_pptx, None, fail_on="high")
+    assert rc == 0, f"False positive on legitimate domain topics: {data['findings']}"
+    assert data["finding_counts"]["high"] == 0, data["findings"]
+
+    # Explicit dev/template traces MUST still be blocked at high severity
+    leak_slide = make_slide_xml(
+        make_text_shape(500000, 400000, 10000000, 600000, "运行 scripts/check_artifacts.py 输出 0 error(s) 0 warning(s)", sz_pt=16.0)
+        + make_text_shape(500000, 1100000, 10000000, 600000, "QA Overall: PASS high=0，基于本 Skill 与 AI Agent Skill", sz_pt=16.0)
+        + make_text_shape(500000, 1800000, 10000000, 600000, "此处占位 占位图 [TODO] TODO: 替换为真实截图", sz_pt=16.0)
+        + make_text_shape(500000, 2500000, 10000000, 600000, "使用 Typst 编译并由 nwafu-db-practicum SKILL.md 驱动", sz_pt=16.0)
+    )
+    leak_note = make_notes_xml("讲稿测试", 1)
+    leak_pptx = tmp / "real_leaks.pptx"
+    build_pptx(leak_pptx, [leak_slide], [leak_note])
+    rc2, data2 = run_audit(leak_pptx, None, fail_on="high")
+    assert rc2 == 1, f"Expected rc=1 on real leaks, got {rc2}"
+    msgs = [f["message"] for f in data2["findings"] if f["severity"] == "high"]
+    for needle in (
+        "scripts/",
+        ".py",
+        "check_artifacts",
+        "0 error(s)",
+        "0 warning(s)",
+        "Overall: PASS",
+        "high=0",
+        "AI Agent Skill",
+        "模板占位批注",
+        "TODO 模板标记",
+        "可换/替换截图提示",
+        "Typst",
+        "nwafu-db-practicum",
+        "SKILL.md",
+    ):
+        assert any(needle in m for m in msgs), f"Missing expected leak detection {needle!r} in {msgs}"
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nwafu-ppt-audit-") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -269,7 +320,8 @@ def main() -> int:
         test_high_blockers_leaks_meta_buzzwords_fonts(tmp)
         test_meta_craft_brag_blocker(tmp)
         test_r2_qa_cheatsheet_template_prompt_and_number_mismatch(tmp)
-    print("OK: clean, defective, anti-leak, meta-junk, meta-craft-brag, buzzword, font-size, Q/A, and consistency audit self-tests passed.")
+        test_context_aware_dev_trace_vs_domain_topics(tmp)
+    print("OK: clean, defective, anti-leak, meta-junk, meta-craft-brag, buzzword, font-size, Q/A, consistency, and context-aware audit self-tests passed.")
     return 0
 
 

@@ -27,7 +27,8 @@
 ## 2. 认证与 Cookie
 
 - **CDP 同步**：托管浏览器手动登录后跑 `python3 scripts/chaoxing/cli.py sync-cookies`（`0600` 存 `$HOME/.nwafu-db-practicum/chaoxing-cookies.json`）。
-- **手动导入**：`cli.py import-cookies --from-file <path|-> [--format netscape]` 或 `--cookie-header "<header>"`。
+- **手动导入**：推荐 `cli.py import-cookies --cookie-file <path> [--format netscape]` 或 `cli.py import-cookies --cookie-stdin`（从标准输入读取，避免把 Cookie 原文写入 shell 历史或进程参数；旧参数仅作兼容并会发出安全警告且绝不回显原文）。
+- **脱敏承诺**：所有普通输出、JSON 输出与异常日志均经统一脱敏模块处理，默认只打印登录状态、凭证有效性与课程数/课程名，**绝不打印裸 `UID`、`cpi`、姓名、学校或 Cookie 值**。
 - **密码登录（仅无 SSO/风控）**：`GET /login` → `POST /fanyalogin`（AES-128-CBC，Key = IV = `u2oh6Vu^HWe4_AES`；环境变量 `CHAOXING_PHONE`/`CHAOXING_PASSWORD`，优先 `pycryptodome`，回退 `openssl` CLI）。
 
 ## 3. 只读接口
@@ -63,7 +64,12 @@
 
 ## 5. 作业作答页与 AI 实践情景对话
 
-> 写操作须经门控（`--ack-risk`），**严禁自动最终提交作业或结束对话评分**。
+> **四级授权口径（浏览器与 HTTP CLI 双端一致）**：
+> - `READ`（`whoami`/`tasks`/`list`/`inspect`/`ai-practice-info`/`dialogue-history`）：只读免风险参数；
+> - `DRAFT`（`dowork-upload`/`dowork-save-draft`/`work-save-draft`/`ai-prefill`/`dialogue-prefill`/`work-prefill`/`work-attach`）：统一必须传 **`--confirm-draft`**（缺省退出码 `2`，仅暂存不发送/不提交）；
+> - `SEND`（`ai-send` 与 **`dialogue-send`**）：双端统一必须同时传 `--auto-send --ack-risk`；
+> - `SUBMIT`（`dialogue-submit`）：必须同时传 `--confirm-submit --ack-risk`。
+> **严禁无人值守自动提交作业/考试/签到或结束对话评分。**
 
 ### 5.1 未提交作业作答页（`mooc2/work/dowork`）
 - **DOM**：题块 `.questionLi.singleQuesId[typename][data="<qid>"]`（勿用 `.TiMu`）；题型 `#answertype<qid>`（`4`=简答）；编辑器 `UE.getEditor("answer<qid>")`（iframe `#ueditor_0`）。

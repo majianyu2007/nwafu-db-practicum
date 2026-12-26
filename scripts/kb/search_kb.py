@@ -21,11 +21,20 @@ import tempfile
 import time
 from typing import Any, Iterable
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 DEFAULT_TOP = 5
 DEFAULT_MAX_CHARS = 700
 TARGET_MIN_CHARS = 300
 TARGET_MAX_CHARS = 900
+
+AUTHORITY_NOTICE = "如教师有最新变更通知，以最新通知为准（冲突优先级：最新教师通知 > config/course.yaml 与 p0 > p1 > p2）。"
+
+AUTHORITY_TIER_LABELS = {
+    "p0": "p0_official",
+    "p1": "p1_course_note",
+    "p2": "p2_textbook",
+    "ops": "ops_tool",
+}
 
 TIER_WEIGHTS = {
     "p0": 1.45,
@@ -509,6 +518,60 @@ def format_citation(
     return f"操作参考[{area}] · {short_h} {loc}" if short_h else f"操作参考[{area}] {loc}"
 
 
+RE_NOTE_DATE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
+
+
+def infer_source_metadata(tier: str, rel: str, meta: dict[str, str]) -> dict[str, str]:
+    """Infer authority metadata fields for conflict resolution and citations."""
+    authority_tier = AUTHORITY_TIER_LABELS.get(tier, tier)
+    if tier == "p0":
+        if rel == "references/practicum-requirements/README.md":
+            source_type = "practicum_requirement"
+            scope = "course_deliverables_and_rubric"
+            updated_or_edition = meta.get("updated") or meta.get("date") or "2026秋"
+        elif Path(rel).name == "practicum-videos.md":
+            source_type = "official_video"
+            scope = "practicum_modeling_and_workflow"
+            updated_or_edition = meta.get("updated") or meta.get("date") or "2026秋"
+        elif Path(rel).name == "practicum-briefing.md":
+            source_type = "official_briefing"
+            scope = "course_rules_and_assessment"
+            updated_or_edition = meta.get("updated") or meta.get("date") or "2026秋"
+        elif Path(rel).name == "oracle-import-export.md":
+            source_type = "official_doc"
+            scope = "oracle_19c_exp_imp"
+            updated_or_edition = meta.get("updated") or meta.get("date") or "Oracle 19c"
+        else:
+            source_type = "official_doc"
+            scope = "practicum_design_guide"
+            updated_or_edition = meta.get("updated") or meta.get("date") or "2026秋"
+    elif tier == "p1":
+        if rel == "references/course-notes/README.md":
+            source_type = "course_note_ssot"
+            scope = "oracle_19c_syntax_and_classroom_rules"
+            updated_or_edition = meta.get("updated") or meta.get("date") or "2026秋 (第1–11周)"
+        else:
+            source_type = "course_note"
+            scope = "classroom_theory_and_oracle_19c"
+            m_date = RE_NOTE_DATE.search(Path(rel).name)
+            updated_or_edition = meta.get("date") or (m_date.group(1) if m_date else "2026秋")
+    elif tier == "p2":
+        source_type = "textbook"
+        scope = "database_theory"
+        updated_or_edition = "第6版"
+    else:
+        source_type = "ops_reference"
+        scope = "tool_usage_and_workflow"
+        updated_or_edition = meta.get("updated") or meta.get("date") or "repo-current"
+
+    return {
+        "source_type": source_type,
+        "authority_tier": authority_tier,
+        "scope": scope,
+        "updated_or_edition": updated_or_edition,
+    }
+
+
 def _make_chunk_record(
     chunk_id: str,
     tier: str,
@@ -545,9 +608,14 @@ def _make_chunk_record(
         book_page=book_page,
         meta=meta,
     )
+    auth_meta = infer_source_metadata(tier, rel, meta)
     return {
         "id": chunk_id,
         "tier": tier,
+        "source_type": auth_meta["source_type"],
+        "authority_tier": auth_meta["authority_tier"],
+        "scope": auth_meta["scope"],
+        "updated_or_edition": auth_meta["updated_or_edition"],
         "w": round(weight, 3),
         "path": rel,
         "title": doc_title,
@@ -1097,6 +1165,10 @@ def search(
             {
                 "chunk_id": ch["id"],
                 "tier": ch["tier"],
+                "source_type": ch.get("source_type", ""),
+                "authority_tier": ch.get("authority_tier", AUTHORITY_TIER_LABELS.get(ch["tier"], ch["tier"])),
+                "scope": ch.get("scope", ""),
+                "updated_or_edition": ch.get("updated_or_edition", ""),
                 "score": round(sc, 2),
                 "title": ch["title"],
                 "heading": ch["heading"],
@@ -1134,6 +1206,10 @@ def expand_chunk(data: dict[str, Any], root: Path, chunk_id: str, max_chars: int
     return {
         "chunk_id": target["id"],
         "tier": target["tier"],
+        "source_type": target.get("source_type", ""),
+        "authority_tier": target.get("authority_tier", AUTHORITY_TIER_LABELS.get(target["tier"], target["tier"])),
+        "scope": target.get("scope", ""),
+        "updated_or_edition": target.get("updated_or_edition", ""),
         "title": target["title"],
         "heading": target["heading"],
         "source_path": target["path"],
@@ -1184,18 +1260,25 @@ def read_line_range(root: Path, spec: str, max_chars: int = 3000) -> dict[str, A
 def print_results_text(query: str, results: list[dict[str, Any]], max_chars: int) -> None:
     if not results:
         print(f"No matches for: {query}")
+        print(f"提示: {AUTHORITY_NOTICE}")
         return
     print(f"Query: {query} | hits={len(results)} | max_chars={max_chars}")
     for idx, hit in enumerate(results, 1):
-        print(f"[{idx}] {hit['tier']} · score={hit['score']} · chunk={hit['chunk_id']}")
+        print(
+            f"[{idx}] {hit['tier']} ({hit.get('authority_tier', '')}) · "
+            f"type={hit.get('source_type', '')} · ver={hit.get('updated_or_edition', '')} · "
+            f"score={hit['score']} · chunk={hit['chunk_id']}"
+        )
         print(f"    引用: {hit['citation']}")
         snip = hit["snippet"].replace("\n", "\n          ")
         print(f"    摘录: {snip}")
+    print(f"提示: {AUTHORITY_NOTICE}")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Low-context BM25 knowledge search & citation engine for nwafu-db-practicum.",
+        epilog=AUTHORITY_NOTICE,
     )
     parser.add_argument("query", nargs="?", help="Search query (Chinese/English/SQL).")
     parser.add_argument(
@@ -1307,6 +1390,7 @@ def main(argv: list[str] | None = None) -> int:
                     "include_ops": args.include_ops,
                     "max_chars": args.max_chars,
                     "cache_hit": cache_hit,
+                    "notice": AUTHORITY_NOTICE,
                     "hits": hits,
                 },
                 ensure_ascii=False,

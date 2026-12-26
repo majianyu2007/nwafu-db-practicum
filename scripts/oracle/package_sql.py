@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 """Zero-dependency Oracle 19c + PL/SQL Developer step-by-step SQL packager.
 
-Produces a clean, Command Window / SQL*Plus ready bundle:
+Produces a clean, Command Window / SQL*Plus ready bundle with manifest:
+  <out-dir>/sql_manifest.json (encoding_mode, src_hashes, dist_files, generated_at)
+  <out-dir>/UTF8/             (when --encoding utf8|utf8-bom|both)
+  <out-dir>/GBK/              (when --encoding gbk|both)
+
+Each variant folder contains:
   - 01_schema.sql          (tables & named integrity constraints)
   - 02_data.sql            (seed data with SET DEFINE OFF, TO_DATE, explicit COMMIT)
   - 03_objects.sql         (indexes, views, procedures, functions, triggers, packages)
   - 04_verify.sql          (row-count, object-status, query, procedure & constraint checks)
-  - run_all.sql            (master runner with SET DEFINE OFF, SERVEROUTPUT ON, SPOOL, SHOW ERRORS)
-  - run_windows_sqlplus.bat (pure ASCII/CRLF Windows runner setting chcp + NLS_LANG)
-  - exp_backup.bat         (exp template with chcp + NLS_LANG matching oracle-import-export.md)
-  - imp_restore.bat        (imp template with chcp + NLS_LANG matching oracle-import-export.md)
+  - run_all.sql            (master runner with WHENEVER OSERROR/SQLERROR, SPOOL, summary queries)
+  - run_all.bat            (pure ASCII/CRLF safe interactive Windows SQL*Plus runner)
+  - run_windows_sqlplus.bat (alias copy of run_all.bat for backwards compatibility)
+  - exp_backup.bat         (safe interactive exp template with chcp + NLS_LANG)
+  - imp_restore.bat        (safe interactive imp template with chcp + NLS_LANG)
 
 Encoding modes (--encoding):
-  utf8      UTF-8 SQL files (LF) + AL32UTF8 Windows .bat runners (default).
-  utf8-bom  UTF-8 with BOM SQL files (LF) + AL32UTF8 Windows .bat runners.
-  gbk       Strict lossless GBK SQL files (CRLF) + ZHS16GBK Windows .bat runners.
-  both      Primary UTF-8 bundle in <out-dir> + verified lossless GBK/CRLF mirror in <out-dir>/gbk/.
+  utf8      Only <out-dir>/UTF8/ (LF, AL32UTF8); removes stale GBK/. (default)
+  utf8-bom  Only <out-dir>/UTF8/ (UTF-8-BOM, LF, AL32UTF8); removes stale GBK/.
+  gbk       Only <out-dir>/GBK/ (strict lossless GBK, CRLF, ZHS16GBK); removes stale UTF8/.
+  both      Both <out-dir>/UTF8/ and <out-dir>/GBK/.
 
 Modes:
   --init --out-dir DIR       Generate a ready-to-run skeleton bundle passing --strict validation.
@@ -25,8 +31,11 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import datetime
+import hashlib
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -34,13 +43,38 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from validate_oracle_sql import _scan_sql, read_sql_file, validate_paths
+from validate_oracle_sql import (
+    IDENT_PART,
+    QUAL_IDENT,
+    Issue,
+    _norm_ident,
+    _parse_units,
+    _scan_sql,
+    read_sql_file,
+    validate_paths,
+)
 
 VALID_ENCODINGS = ("utf8", "utf8-bom", "gbk", "both")
+VALID_ON_ERROR = ("exit", "continue")
+STAGE_FILES = ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql")
+STAGE_MAP = {
+    "schema": "01_schema.sql",
+    "data": "02_data.sql",
+    "objects": "03_objects.sql",
+    "verify": "04_verify.sql",
+}
+PREFIX_MAP = {
+    "01_": "01_schema.sql",
+    "02_": "02_data.sql",
+    "03_": "03_objects.sql",
+    "04_": "04_verify.sql",
+}
 
 ENCODING_SPECS = {
     "utf8": {
         "python_encoding": "utf-8",
+        "manifest_encoding": "utf-8",
+        "dir_name": "UTF8",
         "newline": "\n",
         "chcp": "65001",
         "nls_lang": "SIMPLIFIED CHINESE_CHINA.AL32UTF8",
@@ -48,6 +82,8 @@ ENCODING_SPECS = {
     },
     "utf8-bom": {
         "python_encoding": "utf-8-sig",
+        "manifest_encoding": "utf-8-bom",
+        "dir_name": "UTF8",
         "newline": "\n",
         "chcp": "65001",
         "nls_lang": "SIMPLIFIED CHINESE_CHINA.AL32UTF8",
@@ -55,6 +91,8 @@ ENCODING_SPECS = {
     },
     "gbk": {
         "python_encoding": "gbk",
+        "manifest_encoding": "gbk",
+        "dir_name": "GBK",
         "newline": "\r\n",
         "chcp": "936",
         "nls_lang": "SIMPLIFIED CHINESE_CHINA.ZHS16GBK",
@@ -62,7 +100,11 @@ ENCODING_SPECS = {
     },
 }
 
-SKELETON_01_SCHEMA = """-- =====================================================================
+RE_STAGE_HEADER = re.compile(r"@stage\s*:\s*([A-Za-z0-9_-]+)", flags=re.IGNORECASE)
+RE_PREFIX = re.compile(r"^(0[1-4]_)")
+
+SKELETON_01_SCHEMA = """-- @stage: schema
+-- =====================================================================
 -- 01_schema.sql : Tables & Integrity Constraints (Oracle 19c)
 -- Run in PL/SQL Developer Command Window or via @run_all.sql
 -- =====================================================================
@@ -108,7 +150,8 @@ COMMENT ON COLUMN lab_loan.equip_id IS 'Borrowed equipment ID';
 COMMENT ON COLUMN lab_loan.return_state IS 'Loan state: OPEN/RETURNED';
 """
 
-SKELETON_02_DATA = """-- =====================================================================
+SKELETON_02_DATA = """-- @stage: data
+-- =====================================================================
 -- 02_data.sql : Sample Domain Seed Data (10 rows/table, Oracle 19c)
 -- Replace with your own collected real-world records (10-20 rows/table).
 -- =====================================================================
@@ -161,7 +204,8 @@ VALUES ('EQ0001', '2024011010', TO_DATE('2026-08-20', 'YYYY-MM-DD'), TO_DATE('20
 COMMIT;
 """
 
-SKELETON_03_OBJECTS = """-- =====================================================================
+SKELETON_03_OBJECTS = """-- @stage: objects
+-- =====================================================================
 -- 03_objects.sql : Indexes, Views, Procedures & Triggers (Oracle 19c)
 -- Every PL/SQL unit ends with a standalone '/' line.
 -- =====================================================================
@@ -200,7 +244,7 @@ EXCEPTION
 END sp_count_open_loans;
 /
 
--- BEFORE row-level trigger (avoids ORA-04091 mutating table error)
+-- BEFORE row-level trigger (assigns :NEW directly without querying the same table, avoiding ORA-04091)
 CREATE OR REPLACE TRIGGER trg_lab_loan_defaults
 BEFORE INSERT OR UPDATE ON lab_loan
 FOR EACH ROW
@@ -213,7 +257,8 @@ END trg_lab_loan_defaults;
 /
 """
 
-SKELETON_04_VERIFY = """-- =====================================================================
+SKELETON_04_VERIFY = """-- @stage: verify
+-- =====================================================================
 -- 04_verify.sql : Post-Load Verification Queries & PL/SQL Test Block
 -- =====================================================================
 SET DEFINE OFF;
@@ -251,13 +296,21 @@ END;
 """
 
 
-def _render_run_all(variant: str = "utf8") -> str:
+def _render_run_all(variant: str = "utf8", on_error: str = "exit") -> str:
     spec = ENCODING_SPECS[variant]
+    sqlerror_clause = (
+        "WHENEVER SQLERROR EXIT SQL.SQLCODE"
+        if on_error == "exit"
+        else "WHENEVER SQLERROR CONTINUE"
+    )
     return f"""-- =====================================================================
 -- run_all.sql : PL/SQL Developer Command Window / SQL*Plus Master Script
 -- Encoding: {spec['label']} | Windows: chcp {spec['chcp']} & set NLS_LANG={spec['nls_lang']}
+-- Error policy: {on_error}
 -- Usage in Command Window: @run_all.sql
 -- =====================================================================
+WHENEVER OSERROR EXIT FAILURE
+{sqlerror_clause}
 SET DEFINE OFF;
 SET SERVEROUTPUT ON SIZE UNLIMITED;
 SET FEEDBACK ON;
@@ -280,71 +333,145 @@ SHOW ERRORS;
 PROMPT === [4/4] Running 04_verify.sql ===
 @04_verify.sql
 
+PROMPT === Summary: Invalid Objects (should return 0 rows) ===
+SELECT object_type, object_name, status
+  FROM user_objects
+ WHERE status <> 'VALID'
+ ORDER BY object_type, object_name;
+
+PROMPT === Summary: Compiler Errors (should return 0 rows) ===
+SELECT name, type, line, text
+  FROM user_errors
+ ORDER BY name, sequence;
+
 SPOOL OFF;
 PROMPT === Done. Inspect run_all.log for full execution output. ===
 """
 
 
-def _render_run_windows_bat(service: str, variant: str = "utf8") -> str:
+def _render_run_all_bat(service: str, variant: str = "utf8") -> str:
     spec = ENCODING_SPECS[variant]
     return f"""@echo off
+setlocal
 chcp {spec['chcp']} >nul
-set NLS_LANG={spec['nls_lang']}
+set "NLS_LANG={spec['nls_lang']}"
+set "DEFAULT_CONN={service}"
 REM Oracle 19c SQL*Plus Windows runner ({spec['label']})
-REM Replace <user>/<pass>@{service} with your own credentials before running. Never commit real passwords!
+REM Passwords are entered interactively in SQL*Plus and are never stored on disk.
+
+set "DB_USER="
+set /p DB_USER="Oracle Username: "
+if "%DB_USER%"=="" (
+    echo ERROR: Username cannot be empty.
+    exit /b 1
+)
+
+set "DB_CONN="
+set /p DB_CONN="Oracle Service/Connect String [%DEFAULT_CONN%]: "
+if "%DB_CONN%"=="" set "DB_CONN=%DEFAULT_CONN%"
 
 pushd "%~dp0"
-sqlplus <user>/<pass>@{service} @run_all.sql
+set "TEMP_SQL=%TEMP%\\oracle_run_%RANDOM%_%RANDOM%.sql"
+> "%TEMP_SQL%" echo CONNECT %DB_USER%@%DB_CONN%
+>> "%TEMP_SQL%" echo @run_all.sql
+>> "%TEMP_SQL%" echo EXIT
+sqlplus /nolog @"%TEMP_SQL%"
+set "RC=%ERRORLEVEL%"
+del /q "%TEMP_SQL%" >nul 2>&1
 popd
 echo.
+if not "%RC%"=="0" (
+    echo Execution failed with exit code %RC%. Inspect run_all.log for details.
+    exit /b %RC%
+)
 echo Done. Inspect run_all.log for full execution output.
-pause
+exit /b %RC%
 """
 
 
 def _render_exp_bat(service: str, dmp_name: str, variant: str = "utf8") -> str:
     spec = ENCODING_SPECS[variant]
     return f"""@echo off
+setlocal
 chcp {spec['chcp']} >nul
-set NLS_LANG={spec['nls_lang']}
+set "NLS_LANG={spec['nls_lang']}"
+set "DEFAULT_CONN={service}"
 REM Oracle 19c user-mode backup script (matches references/official-docs/oracle-import-export.md)
-REM Replace <user>/<pass>@{service} with your own credentials before running. Never commit real passwords!
+REM Passwords are entered interactively and are never stored on disk.
+
+set "DB_USER="
+set /p DB_USER="Oracle Username to export: "
+if "%DB_USER%"=="" (
+    echo ERROR: Username cannot be empty.
+    exit /b 1
+)
+
+set "DB_CONN="
+set /p DB_CONN="Oracle Service/Connect String [%DEFAULT_CONN%]: "
+if "%DB_CONN%"=="" set "DB_CONN=%DEFAULT_CONN%"
 
 set "BACKUP_DIR=%~dp0backup"
 set "BACKUP_FILE=%BACKUP_DIR%\\{dmp_name}"
 
 if not exist "%BACKUP_DIR%" mkdir "%BACKUP_DIR%"
 
-exp <user>/<pass>@{service} file="%BACKUP_FILE%" owner=<user>
+exp "%DB_USER%@%DB_CONN%" file="%BACKUP_FILE%" owner="%DB_USER%"
+set "RC=%ERRORLEVEL%"
 echo.
+if not "%RC%"=="0" (
+    echo Export failed with exit code %RC%.
+    exit /b %RC%
+)
 echo Verify output ends with "Export terminated successfully without warnings."
-pause
+exit /b %RC%
 """
 
 
 def _render_imp_bat(service: str, dmp_name: str, variant: str = "utf8") -> str:
     spec = ENCODING_SPECS[variant]
     return f"""@echo off
+setlocal
 chcp {spec['chcp']} >nul
-set NLS_LANG={spec['nls_lang']}
+set "NLS_LANG={spec['nls_lang']}"
+set "DEFAULT_CONN={service}"
 REM Oracle 19c cross-user restore script (matches references/official-docs/oracle-import-export.md)
-REM Replace <user>/<pass>@{service} with the target schema credentials before running.
+REM Passwords are entered interactively and are never stored on disk.
 REM Equivalent to answering "yes" at interactive step 6 (ignore=y) and step 9 (full=y).
+
+set "DB_USER="
+set /p DB_USER="Target Oracle Username: "
+if "%DB_USER%"=="" (
+    echo ERROR: Username cannot be empty.
+    exit /b 1
+)
+
+set "DB_CONN="
+set /p DB_CONN="Oracle Service/Connect String [%DEFAULT_CONN%]: "
+if "%DB_CONN%"=="" set "DB_CONN=%DEFAULT_CONN%"
 
 set "BACKUP_DIR=%~dp0backup"
 set "BACKUP_FILE=%BACKUP_DIR%\\{dmp_name}"
 
 if not exist "%BACKUP_DIR%" mkdir "%BACKUP_DIR%"
 
-imp <user>/<pass>@{service} file="%BACKUP_FILE%" full=y ignore=y
+imp "%DB_USER%@%DB_CONN%" file="%BACKUP_FILE%" full=y ignore=y
+set "RC=%ERRORLEVEL%"
 echo.
-echo Note: "exported by <source_user>" and charset conversion warnings are normal on cross-user import.
-pause
+if not "%RC%"=="0" (
+    echo Import failed with exit code %RC%.
+    exit /b %RC%
+)
+echo Note: "exported by source user" and charset conversion warnings are normal on cross-user import.
+exit /b %RC%
 """
 
 
 def _normalize_lf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def _find_gbk_unencodable(text: str, label: str, limit: int = 20) -> list[str]:
@@ -395,31 +522,279 @@ def _encode_bat_bytes(text: str, label: str) -> bytes:
         ) from exc
 
 
-def _classify_file(path: Path) -> str:
-    """Classify a source .sql file into one of the 4 standard step files."""
-    low = path.name.lower()
-    if any(k in low for k in ("verify", "test", "query", "queries", "check", "demo")):
-        return "04_verify.sql"
-    if any(k in low for k in ("index", "view", "proc", "func", "trig", "object", "plsql", "pkg", "package")):
+def _extract_stage_header(text: str, path: Path) -> str | None:
+    """Extract `-- @stage: schema|data|objects|verify` from leading header comments."""
+    in_block_comment = False
+    for raw_line in _normalize_lf(text).split("\n"):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if in_block_comment:
+            m = RE_STAGE_HEADER.search(stripped)
+            if m:
+                stage = m.group(1).lower()
+                if stage not in STAGE_MAP:
+                    raise ValueError(
+                        f"Invalid @stage declaration '{stage}' in {path.name}; "
+                        f"expected one of: {', '.join(STAGE_MAP)}."
+                    )
+                return STAGE_MAP[stage]
+            if "*/" in stripped:
+                in_block_comment = False
+            continue
+        if stripped.startswith("--"):
+            m = RE_STAGE_HEADER.search(stripped)
+            if m:
+                stage = m.group(1).lower()
+                if stage not in STAGE_MAP:
+                    raise ValueError(
+                        f"Invalid @stage declaration '{stage}' in {path.name}; "
+                        f"expected one of: {', '.join(STAGE_MAP)}."
+                    )
+                return STAGE_MAP[stage]
+            continue
+        if stripped.startswith("/*"):
+            m = RE_STAGE_HEADER.search(stripped)
+            if m:
+                stage = m.group(1).lower()
+                if stage not in STAGE_MAP:
+                    raise ValueError(
+                        f"Invalid @stage declaration '{stage}' in {path.name}; "
+                        f"expected one of: {', '.join(STAGE_MAP)}."
+                    )
+                return STAGE_MAP[stage]
+            if "*/" not in stripped:
+                in_block_comment = True
+            continue
+        # Stop scanning once the first real SQL statement/directive starts.
+        break
+    return None
+
+
+def _classify_unit_stage(kind: str, object_type: str, masked_text: str) -> str | None:
+    """Map one parsed SQL unit to a stage file, or None for neutral directives/tx control."""
+    if kind == "PLSQL_DDL":
         return "03_objects.sql"
-    if any(k in low for k in ("data", "seed", "insert", "load")):
-        return "02_data.sql"
-    if any(k in low for k in ("schema", "table", "ddl", "create")):
+    if kind == "ANON_BLOCK":
+        return "04_verify.sql"
+    if object_type == "DIRECTIVE":
+        return None
+
+    sm = masked_text.strip()
+    if not sm:
+        return None
+    if re.match(r"^(?:COMMIT|ROLLBACK|SAVEPOINT)\b", sm, flags=re.IGNORECASE):
+        return None
+
+    if re.match(
+        r"^(?:CREATE\s+(?:GLOBAL\s+TEMPORARY\s+|PRIVATE\s+TEMPORARY\s+)?TABLE|"
+        r"ALTER\s+TABLE|DROP\s+TABLE|TRUNCATE\s+TABLE|COMMENT\s+ON\s+(?:TABLE|COLUMN))\b",
+        sm,
+        flags=re.IGNORECASE,
+    ):
         return "01_schema.sql"
 
-    # Fallback: inspect SQL content
-    text, _enc, _issues = read_sql_file(path)
-    masked, _raw_nc, _lits = _scan_sql(text)
-    scores = {
-        "01_schema.sql": len(re.findall(r"\b(?:CREATE\s+(?:GLOBAL\s+TEMPORARY\s+)?TABLE|ALTER\s+TABLE|DROP\s+TABLE)\b", masked, flags=re.IGNORECASE)),
-        "02_data.sql": len(re.findall(r"\bINSERT\s+(?:INTO|ALL|FIRST)\b", masked, flags=re.IGNORECASE)),
-        "03_objects.sql": len(re.findall(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:UNIQUE\s+|BITMAP\s+)?(?:INDEX|VIEW|PROCEDURE|FUNCTION|TRIGGER|PACKAGE)\b", masked, flags=re.IGNORECASE)),
-        "04_verify.sql": len(re.findall(r"^\s*SELECT\b|\bDBMS_OUTPUT\b", masked, flags=re.IGNORECASE | re.MULTILINE)),
-    }
-    best = max(scores, key=lambda k: scores[k])
-    if scores[best] == 0:
+    if re.match(
+        r"^(?:INSERT\s+(?:INTO|ALL|FIRST)|UPDATE|DELETE|MERGE)\b",
+        sm,
+        flags=re.IGNORECASE,
+    ):
+        return "02_data.sql"
+
+    if re.match(
+        r"^(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:UNIQUE\s+|BITMAP\s+)?(?:VIEW|TRIGGER|PROCEDURE|FUNCTION|PACKAGE|SEQUENCE|INDEX|SYNONYM|TYPE)|"
+        r"DROP\s+(?:VIEW|TRIGGER|PROCEDURE|FUNCTION|PACKAGE|SEQUENCE|INDEX|SYNONYM|TYPE)|"
+        r"ALTER\s+(?:VIEW|TRIGGER|PROCEDURE|FUNCTION|PACKAGE|SEQUENCE|INDEX|SYNONYM|TYPE))\b",
+        sm,
+        flags=re.IGNORECASE,
+    ):
+        return "03_objects.sql"
+
+    if re.match(r"^(?:SELECT|WITH|EXPLAIN|EXEC|EXECUTE)\b", sm, flags=re.IGNORECASE):
         return "04_verify.sql"
-    return best
+
+    return "__UNKNOWN__"
+
+
+def _classify_file(path: Path, text: str | None = None) -> str:
+    """Classify a source .sql file into one of the 4 standard step files.
+
+    Priority:
+      1) Explicit leading header comment `-- @stage: schema|data|objects|verify`
+      2) Standardized numeric prefix `^0[1-4]_`
+      3) Static SQL statement-type analysis (stripping comments & string literals).
+         Mixed or ambiguous files raise ValueError rather than guessing by filename substring.
+    """
+    if text is None:
+        text, _enc, _issues = read_sql_file(path)
+
+    # Priority 1: explicit -- @stage: ... header comment
+    declared = _extract_stage_header(text, path)
+    if declared is not None:
+        return declared
+
+    # Priority 2: standardized 01_ / 02_ / 03_ / 04_ prefix
+    m_prefix = RE_PREFIX.match(path.name)
+    if m_prefix:
+        return PREFIX_MAP[m_prefix.group(1)]
+
+    # Priority 3: static SQL statement-type analysis
+    masked, raw_nc, _lits = _scan_sql(text)
+    units = _parse_units(text, masked, raw_nc)
+    detected_stages: set[str] = set()
+    unknown_types: list[str] = []
+
+    for unit in units:
+        stage = _classify_unit_stage(unit.kind, unit.object_type, unit.masked_text)
+        if stage is None:
+            continue
+        if stage == "__UNKNOWN__":
+            unknown_types.append(unit.object_type or "<STMT>")
+        else:
+            detected_stages.add(stage)
+
+    if len(detected_stages) == 1 and not unknown_types:
+        return next(iter(detected_stages))
+
+    if len(detected_stages) > 1:
+        stages_list = ", ".join(sorted(detected_stages))
+        raise ValueError(
+            f"Cannot unambiguously classify '{path.name}': mixes statements from multiple stages ({stages_list}). "
+            "Split the file or add a header comment `-- @stage: schema|data|objects|verify` (or rename with prefix 01_-04_)."
+        )
+
+    if unknown_types:
+        uniq = ", ".join(sorted(set(unknown_types)))
+        raise ValueError(
+            f"Cannot classify '{path.name}': contains unrecognized SQL statement type(s) ({uniq}). "
+            "Add a header comment `-- @stage: schema|data|objects|verify` or rename with prefix 01_-04_."
+        )
+
+    raise ValueError(
+        f"Cannot classify '{path.name}': no classifiable SQL DDL/DML/query statements found. "
+        "Add a header comment `-- @stage: schema|data|objects|verify` or rename with prefix 01_-04_."
+    )
+
+
+def _extract_insert_targets(stmt_masked: str) -> list[str]:
+    """Return normalized table names targeted by INSERT INTO / INSERT ALL|FIRST."""
+    targets: list[str] = []
+    if re.match(r"^\s*INSERT\s+(?:ALL|FIRST)\b", stmt_masked, flags=re.IGNORECASE):
+        depth = 0
+        sel_pos = len(stmt_masked)
+        for m in re.finditer(r"[()]|\bSELECT\b", stmt_masked, flags=re.IGNORECASE):
+            tok = m.group(0).upper()
+            if tok == "(":
+                depth += 1
+            elif tok == ")" and depth > 0:
+                depth -= 1
+            elif tok == "SELECT" and depth == 0:
+                sel_pos = m.start()
+                break
+        prefix = stmt_masked[:sel_pos]
+        for m in re.finditer(rf"\bINTO\s+{QUAL_IDENT}\b", prefix, flags=re.IGNORECASE):
+            targets.append(_norm_ident(m.group(2)))
+        return targets
+
+    m_single = re.match(rf"^\s*INSERT\s+INTO\s+{QUAL_IDENT}\b", stmt_masked, flags=re.IGNORECASE)
+    if m_single:
+        targets.append(_norm_ident(m_single.group(2)))
+    return targets
+
+
+def _check_execution_order(contents: dict[str, str]) -> list[Issue]:
+    """ORC-ORD01: verify INSERT/ALTER TABLE/CREATE TRIGGER targets exist earlier in execution order."""
+    parsed_stages: list[tuple[str, list[object]]] = []
+    project_tables: set[str] = set()
+
+    re_create_tbl = re.compile(
+        rf"^\s*CREATE\s+(?:GLOBAL\s+TEMPORARY\s+|PRIVATE\s+TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{QUAL_IDENT}\b",
+        flags=re.IGNORECASE,
+    )
+    re_alter_tbl = re.compile(rf"^\s*ALTER\s+TABLE\s+{QUAL_IDENT}\b", flags=re.IGNORECASE)
+    re_trg_on = re.compile(rf"\bON\s+{QUAL_IDENT}\b", flags=re.IGNORECASE)
+
+    # Pass 1: discover all tables created within this bundle
+    for stage_name in STAGE_FILES:
+        text = _normalize_lf(contents.get(stage_name, ""))
+        masked, raw_nc, _lits = _scan_sql(text)
+        units = _parse_units(text, masked, raw_nc)
+        parsed_stages.append((stage_name, units))
+        for unit in units:
+            if unit.kind == "SQL_STMT":
+                m_ct = re_create_tbl.match(unit.masked_text)
+                if m_ct:
+                    project_tables.add(_norm_ident(m_ct.group(2)))
+
+    # Pass 2: verify execution order across 01_schema -> 02_data -> 03_objects -> 04_verify
+    created_tables: set[str] = set()
+    issues: list[Issue] = []
+
+    for stage_name, units in parsed_stages:
+        for unit in units:
+            if unit.kind == "SQL_STMT":
+                sm = unit.masked_text
+                m_ct = re_create_tbl.match(sm)
+                if m_ct:
+                    created_tables.add(_norm_ident(m_ct.group(2)))
+                    continue
+
+                m_alt = re_alter_tbl.match(sm)
+                if m_alt:
+                    tbl = _norm_ident(m_alt.group(2))
+                    if tbl in project_tables and tbl not in created_tables:
+                        issues.append(
+                            Issue(
+                                severity="ERROR",
+                                code="ORC-ORD01",
+                                file=stage_name,
+                                line=unit.start_line,
+                                message=(
+                                    f"Execution order error: `ALTER TABLE {tbl}` runs before `CREATE TABLE {tbl}`."
+                                ),
+                                hint="Place CREATE TABLE in 01_schema.sql (or earlier in the same file) before ALTER TABLE.",
+                            )
+                        )
+                    continue
+
+                if re.match(r"^\s*INSERT\b", sm, flags=re.IGNORECASE):
+                    for tbl in _extract_insert_targets(sm):
+                        if tbl in project_tables and tbl not in created_tables:
+                            issues.append(
+                                Issue(
+                                    severity="ERROR",
+                                    code="ORC-ORD01",
+                                    file=stage_name,
+                                    line=unit.start_line,
+                                    message=(
+                                        f"Execution order error: `INSERT INTO {tbl}` runs before `CREATE TABLE {tbl}`."
+                                    ),
+                                    hint="Ensure the table's CREATE TABLE script is classified into 01_schema.sql (not 02_data.sql) and executes before INSERT.",
+                                )
+                            )
+                    continue
+
+            elif unit.kind == "PLSQL_DDL" and unit.object_type == "TRIGGER":
+                if re.search(r"\bINSTEAD\s+OF\b", unit.header_text, flags=re.IGNORECASE):
+                    continue
+                m_on = re_trg_on.search(unit.header_text)
+                if m_on:
+                    tbl = _norm_ident(m_on.group(2))
+                    if tbl in project_tables and tbl not in created_tables:
+                        issues.append(
+                            Issue(
+                                severity="ERROR",
+                                code="ORC-ORD01",
+                                file=stage_name,
+                                line=unit.start_line,
+                                message=(
+                                    f"Execution order error: `CREATE TRIGGER {unit.name} ... ON {tbl}` runs before `CREATE TABLE {tbl}`."
+                                ),
+                                hint="Ensure CREATE TABLE executes in 01_schema.sql before triggers are created in 03_objects.sql.",
+                            )
+                        )
+
+    return issues
 
 
 def _prepare_variant_payload(
@@ -427,21 +802,57 @@ def _prepare_variant_payload(
     service: str,
     dmp_name: str,
     variant: str,
+    on_error: str = "exit",
     prefix: str = "",
-) -> dict[str, bytes]:
-    """Encode all SQL and BAT files in memory before touching disk (atomic failure on GBK errors)."""
-    encoded: dict[str, bytes] = {}
-    for name in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql"):
-        encoded[name] = _encode_sql_bytes(contents[name], variant, f"{prefix}{name}")
+) -> dict[str, tuple[bytes, str]]:
+    """Encode all SQL and BAT files in memory before touching disk (atomic failure on GBK errors).
 
-    encoded["run_all.sql"] = _encode_sql_bytes(_render_run_all(variant), variant, f"{prefix}run_all.sql")
+    Returns mapping: filename -> (raw_bytes, manifest_encoding_label).
+    """
+    spec = ENCODING_SPECS[variant]
+    sql_enc_label = spec["manifest_encoding"]
+    encoded: dict[str, tuple[bytes, str]] = {}
+    for name in STAGE_FILES:
+        encoded[name] = (_encode_sql_bytes(contents[name], variant, f"{prefix}{name}"), sql_enc_label)
+
+    encoded["run_all.sql"] = (
+        _encode_sql_bytes(_render_run_all(variant, on_error=on_error), variant, f"{prefix}run_all.sql"),
+        sql_enc_label,
+    )
+    run_all_bat_body = _render_run_all_bat(service, variant)
     for name, body in (
-        ("run_windows_sqlplus.bat", _render_run_windows_bat(service, variant)),
+        ("run_all.bat", run_all_bat_body),
+        ("run_windows_sqlplus.bat", run_all_bat_body),
         ("exp_backup.bat", _render_exp_bat(service, dmp_name, variant)),
         ("imp_restore.bat", _render_imp_bat(service, dmp_name, variant)),
     ):
-        encoded[name] = _encode_bat_bytes(body, f"{prefix}{name}")
+        encoded[name] = (_encode_bat_bytes(body, f"{prefix}{name}"), "ascii")
     return encoded
+
+
+def _cleanup_stale_variant_dirs(out_dir: Path, keep_upper_names: set[str]) -> None:
+    """Remove stale UTF8/GBK variant subdirectories not part of the active encoding mode."""
+    if not out_dir.is_dir():
+        return
+    all_variants = {"UTF8", "GBK"}
+    to_remove = all_variants - keep_upper_names
+    for entry in list(out_dir.iterdir()):
+        if entry.is_dir() and entry.name.upper() in to_remove:
+            shutil.rmtree(entry)
+
+
+def _ensure_exact_dir_casing(out_dir: Path, desired_name: str) -> Path:
+    """Ensure exact directory casing (UTF8 / GBK) even on case-insensitive filesystems (macOS APFS)."""
+    target = out_dir / desired_name
+    if out_dir.is_dir():
+        for entry in list(out_dir.iterdir()):
+            if entry.is_dir() and entry.name.upper() == desired_name.upper() and entry.name != desired_name:
+                tmp = out_dir / f".__rename_{desired_name}_{id(entry)}"
+                entry.rename(tmp)
+                tmp.rename(target)
+                break
+    target.mkdir(parents=True, exist_ok=True)
+    return target
 
 
 def _write_bundle(
@@ -450,39 +861,86 @@ def _write_bundle(
     service: str,
     dmp_name: str,
     encoding: str = "utf8",
+    on_error: str = "exit",
+    src_hashes: dict[str, str] | None = None,
 ) -> list[str]:
     if encoding not in VALID_ENCODINGS:
         raise ValueError(f"Unsupported encoding '{encoding}'. Choose from: {', '.join(VALID_ENCODINGS)}")
+    if on_error not in VALID_ON_ERROR:
+        raise ValueError(f"Unsupported on_error policy '{on_error}'. Choose from: {', '.join(VALID_ON_ERROR)}")
 
-    # Prepare and validate ALL output bytes before creating/writing files
+    # Prepare and validate ALL output bytes in memory before touching disk (atomic failure on GBK errors)
     if encoding == "both":
-        targets: list[tuple[Path, dict[str, bytes]]] = [
-            (out_dir, _prepare_variant_payload(contents, service, dmp_name, "utf8", prefix="")),
-            (out_dir / "gbk", _prepare_variant_payload(contents, service, dmp_name, "gbk", prefix="gbk/")),
+        targets: list[tuple[str, dict[str, tuple[bytes, str]]]] = [
+            ("UTF8", _prepare_variant_payload(contents, service, dmp_name, "utf8", on_error=on_error, prefix="UTF8/")),
+            ("GBK", _prepare_variant_payload(contents, service, dmp_name, "gbk", on_error=on_error, prefix="GBK/")),
         ]
     else:
+        dir_name = ENCODING_SPECS[encoding]["dir_name"]
         targets = [
-            (out_dir, _prepare_variant_payload(contents, service, dmp_name, encoding, prefix="")),
+            (dir_name, _prepare_variant_payload(contents, service, dmp_name, encoding, on_error=on_error, prefix=f"{dir_name}/")),
         ]
 
+    keep_dirs = {d.upper() for d, _ in targets}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_variant_dirs(out_dir, keep_dirs)
+
     written: list[str] = []
-    for target_dir, payload in targets:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for name, raw in payload.items():
+    dist_files: dict[str, dict[str, object]] = {}
+    for dir_name, payload in targets:
+        target_dir = _ensure_exact_dir_casing(out_dir, dir_name)
+        for name, (raw, enc_label) in payload.items():
             p = target_dir / name
             p.write_bytes(raw)
+            rel_key = f"{dir_name}/{name}"
+            dist_files[rel_key] = {
+                "encoding": enc_label,
+                "sha256": _sha256_bytes(raw),
+                "size": len(raw),
+            }
             written.append(str(p))
+
+    manifest = {
+        "manifest_version": 1,
+        "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "encoding_mode": encoding,
+        "on_error": on_error,
+        "service": service,
+        "dmp_file": dmp_name,
+        "src_hashes": dict(sorted((src_hashes or {}).items())),
+        "dist_files": dist_files,
+    }
+    manifest_path = out_dir / "sql_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    written.append(str(manifest_path))
     return written
 
 
-def init_bundle(out_dir: Path, service: str, dmp_name: str, encoding: str = "utf8") -> list[str]:
+def init_bundle(
+    out_dir: Path,
+    service: str,
+    dmp_name: str,
+    encoding: str = "utf8",
+    on_error: str = "exit",
+) -> list[str]:
     contents = {
         "01_schema.sql": SKELETON_01_SCHEMA,
         "02_data.sql": SKELETON_02_DATA,
         "03_objects.sql": SKELETON_03_OBJECTS,
         "04_verify.sql": SKELETON_04_VERIFY,
     }
-    return _write_bundle(out_dir, contents, service, dmp_name, encoding=encoding)
+    order_issues = _check_execution_order(contents)
+    if order_issues:
+        raise ValueError(f"Skeleton execution order check failed: {order_issues[0].message}")
+    return _write_bundle(
+        out_dir,
+        contents,
+        service,
+        dmp_name,
+        encoding=encoding,
+        on_error=on_error,
+        src_hashes={},
+    )
 
 
 def _leading_directives(text: str) -> tuple[bool, bool]:
@@ -500,10 +958,18 @@ def _leading_directives(text: str) -> tuple[bool, bool]:
         if re.match(r"^SET\s+SERVEROUTPUT\s+ON\b", s, flags=re.IGNORECASE):
             has_serveroutput = True
             continue
-        if re.match(r"^(?:SET|REM|PROMPT)\b", s, flags=re.IGNORECASE):
+        if re.match(r"^(?:SET|REM|PROMPT|WHENEVER)\b", s, flags=re.IGNORECASE):
             continue
         break
     return has_define_off, has_serveroutput
+
+
+def _is_under_dir(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 def package_from_dir(
@@ -515,16 +981,19 @@ def package_from_dir(
     force: bool = False,
     skip_validate: bool = False,
     encoding: str = "utf8",
+    on_error: str = "exit",
 ) -> tuple[list[str], dict[str, object] | None, int]:
     if encoding not in VALID_ENCODINGS:
         raise ValueError(f"Unsupported encoding '{encoding}'. Choose from: {', '.join(VALID_ENCODINGS)}")
+    if on_error not in VALID_ON_ERROR:
+        raise ValueError(f"Unsupported on_error policy '{on_error}'. Choose from: {', '.join(VALID_ON_ERROR)}")
     if not src_dir.is_dir():
         raise FileNotFoundError(f"Source directory not found: {src_dir}")
 
     sql_files = [
         p
         for p in sorted(src_dir.rglob("*.sql"))
-        if p.name.lower() != "run_all.sql" and p.resolve().parent != out_dir.resolve()
+        if p.name.lower() != "run_all.sql" and not _is_under_dir(p, out_dir)
     ]
     if not sql_files:
         raise ValueError(f"No .sql files found in {src_dir}")
@@ -545,18 +1014,15 @@ def package_from_dir(
         if strict and warn_cnt > 0 and not force:
             return [], report, 2
 
-    buckets: dict[str, list[str]] = {
-        "01_schema.sql": [],
-        "02_data.sql": [],
-        "03_objects.sql": [],
-        "04_verify.sql": [],
-    }
+    buckets: dict[str, list[str]] = {name: [] for name in STAGE_FILES}
+    src_hashes: dict[str, str] = {}
     for p in sql_files:
-        target = _classify_file(p)
         rel = p.relative_to(src_dir)
+        src_hashes[rel.as_posix()] = _sha256_bytes(p.read_bytes())
         text, _enc, _issues = read_sql_file(p)
+        target = _classify_file(p, text=text)
         text = _normalize_lf(text).rstrip()
-        buckets[target].append(f"-- Source: {rel}\n{text}\n")
+        buckets[target].append(f"-- Source: {rel.as_posix()}\n{text}\n")
 
     contents: dict[str, str] = {}
     titles = {
@@ -565,7 +1031,7 @@ def package_from_dir(
         "03_objects.sql": "-- 03_objects.sql : Indexes, Views, Procedures, Functions & Triggers",
         "04_verify.sql": "-- 04_verify.sql : Verification Queries & Tests",
     }
-    for name in buckets:
+    for name in STAGE_FILES:
         if buckets[name]:
             has_def_off, has_srv_out = _leading_directives(buckets[name][0])
             header_lines = [titles[name]]
@@ -583,7 +1049,42 @@ def package_from_dir(
             header = "\n".join(header_lines) + "\n"
             contents[name] = f"{header}\n-- (No source statements assigned to this step.)\n"
 
-    written = _write_bundle(out_dir, contents, service, dmp_name, encoding=encoding)
+    # Cross-stage execution order validation (ORC-ORD01): ALWAYS blocks packaging on violation.
+    order_issues = _check_execution_order(contents)
+    if order_issues:
+        from dataclasses import asdict
+
+        order_dicts = [asdict(i) for i in order_issues]
+        if report is None:
+            report = {
+                "files": [str(p) for p in sql_files],
+                "summary": {
+                    "error_count": len(order_dicts),
+                    "warning_count": 0,
+                    "category_counts": {"ORACLE_ERROR": len(order_dicts)},
+                },
+                "issues": order_dicts,
+            }
+        else:
+            merged = list(report.get("issues", [])) + order_dicts
+            report["issues"] = merged
+            summary = dict(report.get("summary", {}))
+            summary["error_count"] = int(summary.get("error_count", 0)) + len(order_dicts)
+            cats = dict(summary.get("category_counts", {}))
+            cats["ORACLE_ERROR"] = int(cats.get("ORACLE_ERROR", 0)) + len(order_dicts)
+            summary["category_counts"] = cats
+            report["summary"] = summary
+        return [], report, 1
+
+    written = _write_bundle(
+        out_dir,
+        contents,
+        service,
+        dmp_name,
+        encoding=encoding,
+        on_error=on_error,
+        src_hashes=src_hashes,
+    )
     return written, report, 0
 
 
@@ -620,7 +1121,13 @@ def main(argv: list[str] | None = None) -> int:
         "--encoding",
         choices=VALID_ENCODINGS,
         default="utf8",
-        help="Output SQL encoding mode: utf8 (default), utf8-bom, gbk (CRLF), or both (UTF-8 + gbk/ mirror).",
+        help="Output SQL encoding mode: utf8 (default, UTF8/), utf8-bom (UTF8/), gbk (GBK/, CRLF), or both (UTF8/ + GBK/).",
+    )
+    parser.add_argument(
+        "--on-error",
+        choices=VALID_ON_ERROR,
+        default="exit",
+        help="SQL*Plus WHENEVER SQLERROR policy in run_all.sql: exit (default) or continue.",
     )
     parser.add_argument(
         "--strict",
@@ -630,7 +1137,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Package even if validation reports errors or warnings.",
+        help="Package even if validation reports errors or warnings (still blocks ORC-ORD01 ordering errors).",
     )
     parser.add_argument(
         "--skip-validate",
@@ -647,11 +1154,19 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.out_dir).expanduser()
     try:
         if args.init:
-            written = init_bundle(out_dir, args.service, args.dmp_file, encoding=args.encoding)
+            written = init_bundle(
+                out_dir,
+                args.service,
+                args.dmp_file,
+                encoding=args.encoding,
+                on_error=args.on_error,
+            )
             payload = {
                 "mode": "init",
                 "out_dir": str(out_dir),
                 "encoding": args.encoding,
+                "on_error": args.on_error,
+                "manifest": str(out_dir / "sql_manifest.json"),
                 "files": written,
             }
             if args.json:
@@ -672,12 +1187,15 @@ def main(argv: list[str] | None = None) -> int:
             force=args.force,
             skip_validate=args.skip_validate,
             encoding=args.encoding,
+            on_error=args.on_error,
         )
         payload = {
             "mode": "from-dir",
             "src_dir": str(src_dir),
             "out_dir": str(out_dir),
             "encoding": args.encoding,
+            "on_error": args.on_error,
+            "manifest": str(out_dir / "sql_manifest.json") if code == 0 else None,
             "files": written,
             "validation": report,
         }
@@ -687,13 +1205,15 @@ def main(argv: list[str] | None = None) -> int:
             if code != 0:
                 print(
                     f"Packaging aborted (exit {code}): validation found issues in {src_dir}. "
-                    "Pass --force to package anyway.",
+                    "Fix errors (ORC-ORD01 ordering errors are always blocking) or pass --force for non-ordering issues.",
                     file=sys.stderr,
                 )
                 if report:
                     for item in report["issues"]:
+                        cat = item.get("category", "")
+                        cat_prefix = f"[{cat}] " if cat else ""
                         print(
-                            f"[{item['severity']}] {item['code']} {item['file']}:{item['line']} - {item['message']}",
+                            f"[{item['severity']}] {cat_prefix}{item['code']} {item['file']}:{item['line']} - {item['message']}",
                             file=sys.stderr,
                         )
             else:

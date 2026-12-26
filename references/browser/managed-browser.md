@@ -41,13 +41,16 @@ python3 scripts/browser/cdp_client.py stop
 python3 scripts/browser/chaoxing_copilot.py open-module --course <classId或班级名> --tab homeworks|chapters|materials|ai|ai-practice|ai-search|ai-read|ai-writing|discussions|exams|activities
 python3 scripts/browser/chaoxing_copilot.py ai-open --course <classId或班级名> --surface practice --new-tab
 python3 scripts/browser/chaoxing_copilot.py ai-inspect --match aiPracticeAssistant
-python3 scripts/browser/chaoxing_copilot.py ai-prefill --match aiPracticeAssistant --text "<提示词>"
+python3 scripts/browser/chaoxing_copilot.py ai-prefill --match aiPracticeAssistant --text "<提示词>" --confirm-draft
 python3 scripts/browser/chaoxing_copilot.py ai-wait-reply --match aiPracticeAssistant --timeout 90 --json
 python3 scripts/browser/chaoxing_copilot.py ai-read --match aiPracticeAssistant --json
 ```
 
-### 3.2 全自动模式（显式门控）
-`ai-send` 须同时传 `--auto-send` 与 `--ack-risk`，缺一退出码 `2`：
+### 3.2 四级授权模型（浏览器与 HTTP CLI 双端一致）
+- **`READ`**：只读查询与检查（免风险参数）；
+- **`DRAFT`**：`ai-prefill`、`dialogue-prefill`、`work-prefill`、`work-attach`、`work-save-draft` 及 HTTP CLI `dowork-upload`/`dowork-save-draft` 统一须传 **`--confirm-draft`**（缺省退出码 `2`，声明仅暂存不发送/不提交）；
+- **`SEND`**：`ai-send` 与 **`dialogue-send`** 双端统一须同时传 `--auto-send --ack-risk`（缺一退出码 `2`）；
+- **`SUBMIT`**：`dialogue-submit` 须同时传 `--confirm-submit --ack-risk`（仅人工确认后触发）。
 
 ```bash
 python3 scripts/browser/chaoxing_copilot.py ai-send \
@@ -55,20 +58,20 @@ python3 scripts/browser/chaoxing_copilot.py ai-send \
   --auto-send --ack-risk --wait-reply --timeout 90
 ```
 
-**红线**：严禁对考试、测验、作业最终提交或考勤签到提供无人值守自动提交。
+**脱敏与红线**：输出、JSON 与异常日志统一脱敏（绝不打印裸 `UID`、`cpi`、姓名、学校或 Cookie 值）。严禁对考试、测验、作业最终提交或考勤签到提供无人值守自动提交。
 
 ### 3.3 作业暂存与 AI 实践情景对话
 
 ```bash
-# 未提交作业（work-save-draft 仅调用 saveWork() 存草稿，缺 --ack-risk 退出码 2）
+# 未提交作业（全部 DRAFT 写入/暂存操作须传 --confirm-draft，仅存草稿不提交）
 python3 scripts/browser/chaoxing_copilot.py work-inspect --match dowork
-python3 scripts/browser/chaoxing_copilot.py work-prefill --match dowork --qid <qid> --text "<说明文字>"
-python3 scripts/browser/chaoxing_copilot.py work-attach --match dowork --qid <qid> --file ./out/dfd.edx
-python3 scripts/browser/chaoxing_copilot.py work-save-draft --match dowork --ack-risk
+python3 scripts/browser/chaoxing_copilot.py work-prefill --match dowork --qid <qid> --text "<说明文字>" --confirm-draft
+python3 scripts/browser/chaoxing_copilot.py work-attach --match dowork --qid <qid> --file ./out/dfd.edx --confirm-draft
+python3 scripts/browser/chaoxing_copilot.py work-save-draft --match dowork --confirm-draft
 
-# 情景对话（CDP Input.insertText 兼容 notAllowPaste=1；dialogue-send 缺 --auto-send/--ack-risk 退出码 2；不点「结束对话」）
+# 情景对话（CDP Input.insertText 兼容 notAllowPaste=1；dialogue-prefill 须 --confirm-draft；dialogue-send 缺 --auto-send/--ack-risk 退出码 2；不点「结束对话」）
 python3 scripts/browser/chaoxing_copilot.py dialogue-info --match situationalDialogue
-python3 scripts/browser/chaoxing_copilot.py dialogue-prefill --match situationalDialogue --text "<单轮发言>"
+python3 scripts/browser/chaoxing_copilot.py dialogue-prefill --match situationalDialogue --text "<单轮发言>" --confirm-draft
 python3 scripts/browser/chaoxing_copilot.py dialogue-read --match situationalDialogue --json
 python3 scripts/browser/chaoxing_copilot.py dialogue-wait-reply --match situationalDialogue --timeout 90 --json
 python3 scripts/browser/chaoxing_copilot.py dialogue-send --match situationalDialogue --text "<单轮发言>" --auto-send --ack-risk --wait-reply
@@ -85,7 +88,7 @@ python3 scripts/browser/chaoxing_copilot.py dialogue-send --match situationalDia
 | 层级 | 适用环境 | 切换方式 |
 |---|---|---|
 | Tier 1（默认） | Chrome / Edge / Chromium / Brave | `launch_managed_browser.py --nwafu` + `sync-cookies` / `chaoxing_copilot.py` |
-| Tier 2 | 无 Chromium / SSH / Safari / Firefox / CDP 受阻 | 查询改走 `cli.py import-cookies --cookie-header "..."` 或 `--from-file`（非 SSO 可用 `login`）；AI 陪练走**文本接力**（起草 → 用户发送并贴回回复） |
+| Tier 2 | 无 Chromium / SSH / Safari / Firefox / CDP 受阻 | 查询改走 `cli.py import-cookies --cookie-file <path>` 或 `--cookie-stdin`（避免把 Cookie 暴露在 shell 历史或进程参数中；非 SSO 可用 `login`）；AI 陪练走**文本接力**（起草 → 用户发送并贴回回复） |
 | Tier 3 | 全离线 | `search_kb.py`、Edraw、QA、SSOT 渲染、Oracle 校验/打包、`qu-ai-wei`、Typst、`.pptx` 构建器及 `practicum.py` 均可离线运行 |
 
 ## 5. 排障

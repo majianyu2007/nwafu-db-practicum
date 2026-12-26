@@ -2,6 +2,7 @@
 set -euo pipefail
 
 SKILL_NAME="nwafu-db-practicum"
+MANAGED_MARKER=".nwafu-db-practicum-managed"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 
@@ -144,6 +145,42 @@ is_verified_skill_dir() {
   grep -Eq '^name:[[:space:]]*nwafu-db-practicum[[:space:]]*$' "$dir/SKILL.md"
 }
 
+is_managed_skill_dir() {
+  local dir="$1"
+  local marker="$dir/$MANAGED_MARKER"
+  is_verified_skill_dir "$dir" || return 1
+  [[ -f "$marker" && ! -L "$marker" ]] || return 1
+  grep -Eq '^skill=nwafu-db-practicum$' "$marker"
+}
+
+detect_skill_version() {
+  if [[ -d "$REPO_ROOT/.git" ]] && command -v git >/dev/null 2>&1; then
+    local rev
+    rev="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || true)"
+    if [[ -n "$rev" ]]; then
+      printf '%s' "$rev"
+      return 0
+    fi
+  fi
+  printf 'unknown'
+}
+
+write_managed_marker() {
+  local dir="$1"
+  local mode="${2:-copy}"
+  local ver
+  ver="$(detect_skill_version)"
+  local ts
+  ts="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  cat > "$dir/$MANAGED_MARKER" <<EOF
+skill=$SKILL_NAME
+managed_by=install.sh
+install_mode=$mode
+version=$ver
+installed_at=$ts
+EOF
+}
+
 resolve_real_path() {
   local p="$1"
   if [[ -d "$p" ]]; then
@@ -249,6 +286,7 @@ EXCLUDE_FILE_PATTERNS = (
     "*.bak",
     "*.swp",
     "*.swo",
+    ".nwafu-db-practicum-managed",
 )
 
 def ignore_fn(_dirpath: str, names: list[str]) -> set[str]:
@@ -333,6 +371,10 @@ install_one() {
       log "Already linked: $display_dest -> $(redact_home "$REPO_ROOT")"
       return 0
     fi
+    if [[ "$link_target" != "$REPO_ROOT" ]]; then
+      warn "Existing symlink at $display_dest does not point to this repository ($(redact_home "$REPO_ROOT")); refusing to overwrite. Please inspect and remove it manually."
+      return 1
+    fi
     if [[ "$DRY_RUN" -eq 1 ]]; then
       log "[dry-run] Would replace existing symlink: $display_dest"
     else
@@ -341,8 +383,12 @@ install_one() {
   elif [[ -d "$dest" ]]; then
     if is_verified_skill_dir "$dest"; then
       if [[ "$COPY_MODE" -eq 1 ]]; then
+        if ! is_managed_skill_dir "$dest"; then
+          warn "Refusing to overwrite $display_dest: missing ownership marker '$MANAGED_MARKER'. Please verify local changes manually and remove or back up the directory before re-running --copy."
+          return 1
+        fi
         if [[ "$DRY_RUN" -eq 1 ]]; then
-          log "[dry-run] Would refresh existing copy: $display_dest"
+          log "[dry-run] Would refresh existing managed copy: $display_dest"
           return 0
         fi
         rm -rf "$dest"
@@ -352,16 +398,16 @@ install_one() {
       fi
     else
       warn "Non-matching directory exists at $display_dest; refusing to overwrite."
-      return 0
+      return 1
     fi
   elif [[ -e "$dest" ]]; then
     warn "Existing file conflicts with $display_dest; refusing to overwrite."
-    return 0
+    return 1
   fi
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     if [[ "$COPY_MODE" -eq 1 ]]; then
-      log "[dry-run] Would copy $(redact_home "$REPO_ROOT") -> $display_dest"
+      log "[dry-run] Would copy $(redact_home "$REPO_ROOT") -> $display_dest (with $MANAGED_MARKER)"
     else
       log "[dry-run] Would symlink $display_dest -> $(redact_home "$REPO_ROOT")"
     fi
@@ -371,7 +417,8 @@ install_one() {
   mkdir -p "$dest_parent"
   if [[ "$COPY_MODE" -eq 1 ]]; then
     copy_skill_tree "$REPO_ROOT" "$dest"
-    log "Copied: $(redact_home "$REPO_ROOT") -> $display_dest"
+    write_managed_marker "$dest" "copy"
+    log "Copied: $(redact_home "$REPO_ROOT") -> $display_dest (marker: $MANAGED_MARKER)"
   else
     ln -s "$REPO_ROOT" "$dest"
     log "Linked: $display_dest -> $(redact_home "$REPO_ROOT")"
@@ -387,10 +434,16 @@ uninstall_one() {
 
   if [[ "$resolved_dest" == "$REPO_ROOT" && ! -L "$dest" ]]; then
     warn "Refusing to uninstall repository root itself: $display_dest"
-    return 0
+    return 1
   fi
 
   if [[ -L "$dest" ]]; then
+    local link_target
+    link_target="$(resolve_real_path "$dest")"
+    if [[ "$link_target" != "$REPO_ROOT" ]]; then
+      warn "Refusing to remove symlink $display_dest: target does not match this repository ($(redact_home "$REPO_ROOT")). Please inspect manually."
+      return 1
+    fi
     if [[ "$DRY_RUN" -eq 1 ]]; then
       log "[dry-run] Would remove symlink: $display_dest"
     else
@@ -398,28 +451,37 @@ uninstall_one() {
       log "Removed symlink: $display_dest"
     fi
   elif [[ -d "$dest" ]]; then
-    if is_verified_skill_dir "$dest"; then
+    if is_managed_skill_dir "$dest"; then
       if [[ "$DRY_RUN" -eq 1 ]]; then
-        log "[dry-run] Would remove copied skill directory: $display_dest"
+        log "[dry-run] Would remove managed copied skill directory: $display_dest"
       else
         rm -rf "$dest"
         log "Removed directory: $display_dest"
       fi
+    elif is_verified_skill_dir "$dest"; then
+      warn "Refusing to remove $display_dest: missing ownership marker '$MANAGED_MARKER'. Please verify any local modifications manually before deleting."
+      return 1
     else
       warn "Directory at $display_dest does not appear to be $SKILL_NAME; skipping."
+      return 1
     fi
   else
     log "Not installed: $display_dest"
   fi
 }
 
+FAILED=0
 for target in "${TARGETS[@]}"; do
   if [[ "$UNINSTALL" -eq 1 ]]; then
-    uninstall_one "$target"
+    uninstall_one "$target" || FAILED=1
   else
-    install_one "$target"
+    install_one "$target" || FAILED=1
   fi
 done
+
+if [[ "$FAILED" -ne 0 ]]; then
+  exit 1
+fi
 
 if [[ "$UNINSTALL" -eq 0 && "$SKIP_DOCTOR" -eq 0 ]]; then
   if [[ "$DRY_RUN" -eq 1 ]]; then

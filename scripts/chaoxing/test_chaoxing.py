@@ -215,10 +215,14 @@ class ChaoxingPureHttpTests(unittest.TestCase):
         cases = [
             ["dialogue-init", "--url", "https://example.com/s"],
             ["dialogue-send", "--url", "https://example.com/s", "--record-uuid", "r1", "--text", "hi"],
+            ["dialogue-send", "--url", "https://example.com/s", "--record-uuid", "r1", "--text", "hi", "--ack-risk"],
+            ["dialogue-send", "--url", "https://example.com/s", "--record-uuid", "r1", "--text", "hi", "--auto-send"],
             ["dialogue-submit", "--url", "https://example.com/s", "--record-uuid", "r1"],
             ["dialogue-submit", "--url", "https://example.com/s", "--record-uuid", "r1", "--confirm-submit"],
             ["dowork-upload", "--url", "https://example.com/d", "--file", "a.xlsx"],
+            ["dowork-upload", "--url", "https://example.com/d", "--file", "a.xlsx", "--ack-risk"],
             ["dowork-save-draft", "--url", "https://example.com/d", "--qid", "1"],
+            ["dowork-save-draft", "--url", "https://example.com/d", "--qid", "1", "--ack-risk"],
         ]
         for args in cases:
             proc = subprocess.run(
@@ -286,6 +290,7 @@ class ChaoxingPureHttpTests(unittest.TestCase):
                 "r1",
                 "--text",
                 bad_text,
+                "--auto-send",
                 "--ack-risk",
                 "--strict-style",
             ],
@@ -301,7 +306,16 @@ class ChaoxingPureHttpTests(unittest.TestCase):
         # 2) chaoxing_copilot.py dialogue-prefill & ai-prefill --strict-style reject with rc=2
         for subcmd in ("dialogue-prefill", "ai-prefill"):
             p_cop = subprocess.run(
-                [sys.executable, "-B", copilot, subcmd, "--text", bad_text, "--strict-style"],
+                [
+                    sys.executable,
+                    "-B",
+                    copilot,
+                    subcmd,
+                    "--text",
+                    bad_text,
+                    "--confirm-draft",
+                    "--strict-style",
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -344,6 +358,7 @@ class ChaoxingPureHttpTests(unittest.TestCase):
                 "dialogue-prefill",
                 "--text",
                 bad_text,
+                "--confirm-draft",
                 "--strip-markdown",
                 "--strict-style",
             ],

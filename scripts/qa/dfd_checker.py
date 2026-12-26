@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from json_schema import load_json_strict
+
 EXT_ID_RE = re.compile(r"^E[1-9]\d*$")
 PROC_ID_RE = re.compile(r"^P(0|[1-9]\d*(\.[1-9]\d*)*)$")
 FLOW_ID_RE = re.compile(r"^F[1-9]\d*$")
@@ -71,6 +73,7 @@ class DfdSummary:
     all_processes: dict[str, dict[str, Any]] = field(default_factory=dict)
     leaf_processes: dict[str, dict[str, Any]] = field(default_factory=dict)
     parent_processes: set[str] = field(default_factory=set)
+    levels_present: list[int] = field(default_factory=list)
     issues: list[Issue] = field(default_factory=list)
 
 
@@ -114,15 +117,20 @@ def load_dfd_specs(paths: list[Path]) -> tuple[list[tuple[str, dict[str, Any]]],
     specs: list[tuple[str, dict[str, Any]]] = []
     issues: list[Issue] = []
     for path in paths:
-        if not path.is_file():
-            issues.append(Issue("error", "DFD-FILE-NOT-FOUND", f"DFD file not found: {path}"))
+        res = load_json_strict(path)
+        if res.status == "MISSING":
+            issues.append(Issue("error", "DFD-FILE-NOT-FOUND", res.format_error()))
             continue
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            issues.append(Issue("error", "DFD-JSON-INVALID", f"Failed to parse {path}: {exc}"))
+        if res.status in ("EMPTY", "INVALID"):
+            issues.append(Issue("error", "DFD-JSON-INVALID", res.format_error()))
             continue
+        raw = res.data
         if isinstance(raw, dict) and isinstance(raw.get("pages"), list):
+            if len(raw["pages"]) == 0:
+                issues.append(
+                    Issue("error", "DFD-EMPTY-PAGE", f"DFD bundle '{path.name}' contains an empty 'pages' array", path.name)
+                )
+                continue
             for idx, page in enumerate(raw["pages"], start=1):
                 if isinstance(page, dict):
                     specs.append((f"{path.name}#p{idx}", page))
@@ -339,6 +347,22 @@ def _parse_page(source_file: str, spec: dict[str, Any], issues: list[Issue]) -> 
         out_deg[src] += 1
         model.flows.append(FlowInfo(fid=fid, label=label, src=src, dst=dst, page=page_name))
 
+    # Empty DFD page check (must have >=1 valid process and >=1 valid flow)
+    if not model.processes or not model.flows:
+        reasons: list[str] = []
+        if not model.processes:
+            reasons.append("processes is empty")
+        if not model.flows:
+            reasons.append("0 valid business flows")
+        issues.append(
+            Issue(
+                "error",
+                "DFD-EMPTY-PAGE",
+                f"DFD page '{page_name}' is empty or has no valid connections ({'; '.join(reasons)})",
+                page_name,
+            )
+        )
+
     # Redline 3: Data conservation (no black holes / miracle processes / isolated processes)
     for pid in model.processes:
         ind = in_deg[pid]
@@ -510,7 +534,7 @@ def _check_parent_child_balance(pages: list[DfdPageModel], issues: list[Issue]) 
                 )
 
 
-def check_dfd(paths: list[Path]) -> DfdSummary:
+def check_dfd(paths: list[Path], *, profile: str = "draft") -> DfdSummary:
     summary = DfdSummary()
     specs, load_issues = load_dfd_specs(paths)
     summary.issues.extend(load_issues)
@@ -520,6 +544,25 @@ def check_dfd(paths: list[Path]) -> DfdSummary:
     for source_file, spec in specs:
         page = _parse_page(source_file, spec, summary.issues)
         summary.pages.append(page)
+
+    summary.levels_present = sorted({pg.level for pg in summary.pages})
+    if profile == "release":
+        present_set = set(summary.levels_present)
+        missing_levels: list[str] = []
+        if 0 not in present_set:
+            missing_levels.append("L0 (top-level context P0)")
+        if 1 not in present_set:
+            missing_levels.append("L1 (first-level decomposition of P0)")
+        if not any(lv >= 2 for lv in present_set):
+            missing_levels.append("L2 (second-level decomposition of at least one L1 process)")
+        if missing_levels:
+            summary.issues.append(
+                Issue(
+                    "error",
+                    "DFD-INCOMPLETE-LEVELS",
+                    f"Release profile requires complete 3-layer DFD (L0 + L1 + >=1 L2 page); missing: {', '.join(missing_levels)} (present levels: {summary.levels_present})",
+                )
+            )
 
     _check_parent_child_balance(summary.pages, summary.issues)
 

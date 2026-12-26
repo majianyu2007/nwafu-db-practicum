@@ -52,6 +52,6 @@
 5. **视图、索引与事务**：视图 `CREATE OR REPLACE VIEW ... AS SELECT ... [WITH CHECK OPTION]`；索引 `CREATE [UNIQUE] INDEX idx_xxx ON tbl(col)`（PK/UNIQUE 已自动建唯一索引，勿重复）；DML 默认不自动提交，批量插数后**须显式 `COMMIT;`**。
 6. **存储过程与触发器**：
    - 每个 `CREATE OR REPLACE PROCEDURE/FUNCTION/TRIGGER` 及匿名 `DECLARE ... BEGIN ... END;` 块末尾**必须独占一行写 `/`**。
-   - **防 `ORA-04091`（变异表）**：修改触发器本表列值必须用 `BEFORE INSERT OR UPDATE ON tbl FOR EACH ROW` 赋 `:NEW.列名`，严禁在 `AFTER` 触发器中 `UPDATE` 本表（第 10 周笔记 §1）。
+   - **防 `ORA-04091`（变异表）**：仅修改触发器当前行本身列值时，使用 `BEFORE INSERT OR UPDATE ON tbl FOR EACH ROW` 直接赋 `:NEW.列名`，严禁在触发体中 `UPDATE` 本表（第 10 周笔记 §1）。注意：在 Oracle 19c 中，**即使是 `BEFORE EACH ROW` 查询正在变更的同一张表也仍可能触发 `ORA-04091`**；需要跨行聚合或统计本表其他行时，应改用 **`COMPOUND TRIGGER`**（行级收集键，语句级统一校验）。
    - 主动拦截非法操作用 `RAISE_APPLICATION_ERROR(-20001, '业务提示')`。
 7. **范式口径**：遵循“一事一地”；3NF 须同时满足 2NF 且无非主属性对候选码的传递依赖，分解须同时证明**无损连接性**与**保持函数依赖**（教材 [`../textbook/chapters/ch06-关系数据理论.md`](../textbook/chapters/ch06-关系数据理论.md)）。

@@ -5,12 +5,15 @@ Pure Python 3 stdlib CLI that checks consistency and official NWAFU rules across
   1. 3-Layer DFD specs (directly reusing `scripts/edraw/` JSON format)
   2. 5-Table Data Dictionary (DI-n, DS-n, Fn, Pn.m leaf-only, Sn) <-> DFD
   3. Global E-R spec -> Relation Schemas (PK/FK, exact Armstrong closure X+,
-     candidate keys, 2NF partial dependencies, 3NF transitive dependencies)
+     budgeted candidate keys, 2NF/3NF verification with INCONCLUSIVE safeguards)
+  4. Formal JSON Schema checks (Draft 2020-12 subset via `schemas/*.schema.json`)
+  5. Cross-artifact SSOT consistency (topic/title, ER->relation->SQL, columns/NOT NULL,
+     claimed object counts & names vs SQL)
 
 Usage:
   python3 scripts/qa/check_artifacts.py --dfd-dir <dir> --dd dd.json --er er_global.json --relations relations.json
-  python3 scripts/qa/check_artifacts.py --dfd page0.json --dfd page1.json --json
-  python3 scripts/qa/check_artifacts.py --relations relations.json --strict
+  python3 scripts/qa/check_artifacts.py --dfd dfd_bundle.json --profile release --strict
+  python3 scripts/qa/check_artifacts.py --er er_global.json --relations relations.json --sql-dir sql/src --deck ppt/deck.json
 """
 
 from __future__ import annotations
@@ -25,8 +28,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from cross_checker import CrossSummary, check_cross_consistency
 from dd_checker import DdSummary, check_dd
 from dfd_checker import DfdSummary, Issue, check_dfd, collect_dfd_paths
+from json_schema import load_json_strict, validate_against_schema
 from schema_checker import SchemaSummary, check_er_and_relations
 
 
@@ -35,14 +40,14 @@ def _check_tfd_paths(tfd_paths: list[Path]) -> tuple[int, list[Issue]]:
     issues: list[Issue] = []
     page_count = 0
     for path in tfd_paths:
-        if not path.is_file():
-            issues.append(Issue("error", "TFD-FILE-NOT-FOUND", f"TFD file not found: {path}"))
+        res = load_json_strict(path)
+        if res.status == "MISSING":
+            issues.append(Issue("error", "TFD-FILE-NOT-FOUND", res.format_error()))
             continue
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            issues.append(Issue("error", "TFD-JSON-INVALID", f"Failed to parse {path}: {exc}"))
+        if res.status in ("EMPTY", "INVALID"):
+            issues.append(Issue("error", "TFD-JSON-INVALID", res.format_error()))
             continue
+        raw = res.data
         specs = raw.get("pages") if isinstance(raw, dict) and isinstance(raw.get("pages"), list) else [raw]
         for idx, spec in enumerate(specs, start=1):
             if not isinstance(spec, dict):
@@ -90,10 +95,11 @@ def _collect_tfd_paths(tfd_files: list[str], tfd_dirs: list[str]) -> list[Path]:
         for p in sorted(dp.glob("*.json")):
             if not p.is_file():
                 continue
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            res = load_json_strict(p)
+            if res.status != "READY":
+                paths.append(p)
                 continue
+            raw = res.data
             if isinstance(raw, dict) and (
                 ("roles" in raw and "nodes" in raw)
                 or (isinstance(raw.get("pages"), list) and any(isinstance(pg, dict) and "roles" in pg and "nodes" in pg for pg in raw["pages"]))
@@ -102,6 +108,28 @@ def _collect_tfd_paths(tfd_files: list[str], tfd_dirs: list[str]) -> list[Path]:
     for f in tfd_files:
         paths.append(Path(f).expanduser())
     return paths
+
+
+def _run_schema_checks(items: list[tuple[Path, str]]) -> tuple[int, list[Issue]]:
+    """Validate existing readable JSON files against their formal JSON Schemas."""
+    issues: list[Issue] = []
+    checked = 0
+    for path, schema_name in items:
+        res = load_json_strict(path)
+        if res.status != "READY":
+            continue  # Specific loaders already emit MISSING/EMPTY/INVALID with lineno/colno
+        checked += 1
+        diags = validate_against_schema(res.data, schema_name)
+        for d in diags:
+            issues.append(
+                Issue(
+                    d.severity,
+                    d.code,
+                    f"{path.name} ({d.schema}) {d.path}: {d.message}",
+                    path.name,
+                )
+            )
+    return checked, issues
 
 
 def run_qa(
@@ -113,48 +141,107 @@ def run_qa(
     dd_file: str | None = None,
     er_file: str | None = None,
     relations_file: str | None = None,
+    sql_dir: str | None = None,
+    deck_file: str | None = None,
+    practicum_file: str | None = None,
+    facts_file: str | None = None,
+    profile: str = "draft",
+    validate_schemas: bool = False,
 ) -> dict[str, Any]:
     """Run requested QA checks and return a structured report dictionary."""
     all_issues: list[Issue] = []
     dfd_summary: DfdSummary | None = None
     dd_summary: DdSummary | None = None
     schema_summary: SchemaSummary | None = None
+    cross_summary: CrossSummary | None = None
     tfd_pages = 0
+    schema_items: list[tuple[Path, str]] = []
 
     if dfd_files or dfd_dirs:
         exclude = {
             Path(p).expanduser().resolve()
-            for p in (dd_file, er_file, relations_file)
+            for p in (dd_file, er_file, relations_file, deck_file, practicum_file, facts_file)
             if p
         }
         paths, path_issues = collect_dfd_paths(
             dfd_files or [], dfd_dirs or [], exclude_paths=exclude
         )
         all_issues.extend(path_issues)
-        dfd_summary = check_dfd(paths)
+        dfd_summary = check_dfd(paths, profile=profile)
         all_issues.extend(dfd_summary.issues)
+        if validate_schemas:
+            schema_items.extend((p, "dfd") for p in paths)
 
     if tfd_files or tfd_dirs:
         tfd_paths = _collect_tfd_paths(tfd_files or [], tfd_dirs or [])
         tfd_pages, tfd_issues = _check_tfd_paths(tfd_paths)
         all_issues.extend(tfd_issues)
+        if validate_schemas:
+            schema_items.extend((p, "tfd") for p in tfd_paths)
 
     if dd_file:
-        dd_summary = check_dd(Path(dd_file).expanduser(), dfd=dfd_summary)
+        dd_p = Path(dd_file).expanduser()
+        dd_summary = check_dd(dd_p, dfd=dfd_summary)
         all_issues.extend(dd_summary.issues)
+        if validate_schemas:
+            schema_items.append((dd_p, "dd"))
 
     if er_file or relations_file:
         er_p = Path(er_file).expanduser() if er_file else None
         rel_p = Path(relations_file).expanduser() if relations_file else None
         schema_summary = check_er_and_relations(er_p, rel_p)
         all_issues.extend(schema_summary.issues)
+        if validate_schemas:
+            if er_p is not None:
+                schema_items.append((er_p, "er"))
+            if rel_p is not None:
+                schema_items.append((rel_p, "relations"))
+
+    if any((sql_dir, deck_file, practicum_file, facts_file)):
+        cross_summary = check_cross_consistency(
+            practicum_path=Path(practicum_file).expanduser() if practicum_file else None,
+            dfd=dfd_summary,
+            dd_path=Path(dd_file).expanduser() if dd_file else None,
+            er_path=Path(er_file).expanduser() if er_file else None,
+            relations_path=Path(relations_file).expanduser() if relations_file else None,
+            sql_dir=Path(sql_dir).expanduser() if sql_dir else None,
+            deck_path=Path(deck_file).expanduser() if deck_file else None,
+            facts_path=Path(facts_file).expanduser() if facts_file else None,
+        )
+        # Deduplicate ER/REL JSON parse issues if already emitted by schema_checker
+        seen_keys = {(i.severity, i.code, i.message) for i in all_issues}
+        for iss in cross_summary.issues:
+            k = (iss.severity, iss.code, iss.message)
+            if k not in seen_keys:
+                all_issues.append(iss)
+                seen_keys.add(k)
+        if validate_schemas:
+            if deck_file:
+                schema_items.append((Path(deck_file).expanduser(), "deck"))
+            if practicum_file:
+                schema_items.append((Path(practicum_file).expanduser(), "practicum"))
+            if facts_file:
+                schema_items.append((Path(facts_file).expanduser(), "project-facts"))
+
+    schema_checked = 0
+    if validate_schemas and schema_items:
+        schema_checked, sch_issues = _run_schema_checks(schema_items)
+        all_issues.extend(sch_issues)
 
     errors = [i for i in all_issues if i.severity == "error"]
     warnings = [i for i in all_issues if i.severity == "warning"]
     infos = [i for i in all_issues if i.severity == "info"]
 
+    status = "FAIL" if errors else "PASS"
+    if not errors and cross_summary is not None:
+        cross_st = cross_summary.overall_status()
+        if cross_st in ("INCOMPLETE", "UNKNOWN"):
+            status = cross_st
+
     report: dict[str, Any] = {
         "ok": len(errors) == 0,
+        "status": status,
+        "profile": profile,
         "counts": {
             "errors": len(errors),
             "warnings": len(warnings),
@@ -166,6 +253,7 @@ def run_qa(
     if dfd_summary is not None:
         report["dfd"] = {
             "pages": len(dfd_summary.pages),
+            "levels_present": dfd_summary.levels_present,
             "flows": len(dfd_summary.flows),
             "stores": len(dfd_summary.stores),
             "leaf_processes": sorted(dfd_summary.leaf_processes.keys()),
@@ -177,6 +265,10 @@ def run_qa(
         report["dd"] = {"counts": dd_summary.counts}
     if schema_summary is not None:
         report["relations"] = [r.to_dict() for r in schema_summary.relation_reports]
+    if cross_summary is not None:
+        report["cross"] = cross_summary.to_dict()
+    if validate_schemas:
+        report["schema_validation"] = {"checked_files": schema_checked}
 
     return report
 
@@ -185,9 +277,11 @@ def _format_human(report: dict[str, Any]) -> str:
     lines: list[str] = []
     if "dfd" in report:
         d = report["dfd"]
+        lvls = ",".join(f"L{lv}" for lv in d.get("levels_present", [])) or "none"
         lines.append(
             f"[DFD] pages={d['pages']} flows={d['flows']} stores={d['stores']} "
-            f"parents={len(d['parent_processes'])} leaves={len(d['leaf_processes'])}"
+            f"parents={len(d['parent_processes'])} leaves={len(d['leaf_processes'])} "
+            f"profile={report.get('profile', 'draft')} levels=[{lvls}]"
         )
     if "tfd" in report:
         lines.append(f"[TFD] pages={report['tfd']['pages']}")
@@ -201,7 +295,14 @@ def _format_human(report: dict[str, Any]) -> str:
         lines.append(f"[REL] checked {len(report['relations'])} relation(s):")
         for r in report["relations"]:
             cks = ", ".join("{" + ",".join(ck) + "}" for ck in r["candidate_keys"]) or "—"
-            lines.append(f"  - {r['name']}: PK={r['primary_key']} CK=[{cks}] -> {r['normal_form']}")
+            suffix = "" if r.get("candidate_keys_exhaustive", True) else " (CK inconclusive)"
+            lines.append(f"  - {r['name']}: PK={r['primary_key']} CK=[{cks}] -> {r['normal_form']}{suffix}")
+    if "cross" in report:
+        cr = report["cross"]
+        lines.append(f"[XCHECK] overall={cr['status']}")
+        for cname, cinfo in cr["checks"].items():
+            reason = f" ({cinfo['reason']})" if cinfo.get("reason") else ""
+            lines.append(f"  - {cname}: {cinfo['status']}{reason}")
 
     for iss in report["issues"]:
         sev = iss["severity"].upper()
@@ -209,23 +310,23 @@ def _format_human(report: dict[str, Any]) -> str:
         lines.append(f"{sev} {iss['code']}{ctx}: {iss['message']}")
 
     cnt = report["counts"]
-    status = "PASS" if report["ok"] else "FAIL"
     lines.append(
-        f"Summary: {status} ({cnt['errors']} error(s), {cnt['warnings']} warning(s), {cnt['infos']} info)"
+        f"Summary: {report.get('status', 'PASS' if report['ok'] else 'FAIL')} "
+        f"({cnt['errors']} error(s), {cnt['warnings']} warning(s), {cnt['infos']} info)"
     )
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Cross-Artifact Practicum QA Validator (DFD / Data Dictionary / E-R -> 3NF)."
+        description="Cross-Artifact Practicum QA Validator (DFD / DD / E-R -> 3NF / Cross-SSOT)."
     )
     parser.add_argument(
         "--dfd",
         action="extend",
         nargs="+",
         default=[],
-        help="Path(s) to DFD JSON specs (single-page or multi-page). Repeatable and glob-friendly.",
+        help="Path(s) to DFD JSON specs (single-page or multi-page bundle). Repeatable.",
     )
     parser.add_argument(
         "--dfd-dir",
@@ -248,35 +349,33 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Directory(ies) containing TFD JSON spec files (*.json). Repeatable.",
     )
+    parser.add_argument("--dd", default="", help="Path to the 5-table Data Dictionary JSON spec.")
+    parser.add_argument("--er", default="", help="Path to the global E-R JSON spec.")
+    parser.add_argument("--relations", default="", help="Path to the relation schemas & FDs JSON spec.")
+    parser.add_argument("--sql-dir", default="", help="Path to Oracle 19c SQL directory (src or dist).")
+    parser.add_argument("--deck", default="", help="Path to defense PPT deck.json.")
+    parser.add_argument("--practicum", default="", help="Path to workspace practicum.json manifest.")
+    parser.add_argument("--facts", default="", help="Path to authoritative specs/project_facts.json.")
     parser.add_argument(
-        "--dd",
-        default="",
-        help="Path to the 5-table Data Dictionary JSON spec.",
+        "--profile",
+        choices=("draft", "release"),
+        default="draft",
+        help="Validation profile: 'draft' (default, compatible) or 'release' (requires L0+L1+>=1 L2 DFD).",
     )
     parser.add_argument(
-        "--er",
-        default="",
-        help="Path to the global E-R JSON spec (reuses scripts/edraw/ format).",
-    )
-    parser.add_argument(
-        "--relations",
-        default="",
-        help="Path to the relation schemas & functional dependencies JSON spec.",
-    )
-    parser.add_argument(
-        "--json",
+        "--validate-schemas",
         action="store_true",
-        help="Emit machine-readable JSON output.",
+        help="Also validate input JSON files against formal schemas/*.schema.json contracts.",
     )
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Treat warnings as failures (exit code 2).",
-    )
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
+    parser.add_argument("--strict", action="store_true", help="Treat warnings as failures (exit code 2).")
     args = parser.parse_args(argv)
 
-    if not any([args.dfd, args.dfd_dir, args.tfd, args.tfd_dir, args.dd, args.er, args.relations]):
-        parser.error("Specify at least one of --dfd, --dfd-dir, --tfd, --tfd-dir, --dd, --er, or --relations.")
+    if not any([
+        args.dfd, args.dfd_dir, args.tfd, args.tfd_dir, args.dd, args.er,
+        args.relations, args.sql_dir, args.deck, args.practicum, args.facts,
+    ]):
+        parser.error("Specify at least one artifact flag to validate.")
 
     report = run_qa(
         dfd_files=args.dfd,
@@ -286,6 +385,12 @@ def main(argv: list[str] | None = None) -> int:
         dd_file=args.dd or None,
         er_file=args.er or None,
         relations_file=args.relations or None,
+        sql_dir=args.sql_dir or None,
+        deck_file=args.deck or None,
+        practicum_file=args.practicum or None,
+        facts_file=args.facts or None,
+        profile=args.profile,
+        validate_schemas=args.validate_schemas,
     )
 
     if args.json:

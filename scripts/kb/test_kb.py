@@ -148,7 +148,28 @@ class TestSearchKB(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("引用:", res.stdout)
         self.assertIn("摘录:", res.stdout)
-        self.assertLess(len(res.stdout), 1800)
+        self.assertIn("最新通知为准", res.stdout)
+        self.assertLess(len(res.stdout), 2200)
+
+    def test_07_authority_metadata_and_notice(self) -> None:
+        res = self._run("10-20 行 真实数据", "--top", "3", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertIn("最新通知为准", payload.get("notice", ""))
+        self.assertGreaterEqual(len(payload["hits"]), 1)
+        for h in payload["hits"]:
+            for key in ("source_type", "authority_tier", "scope", "updated_or_edition"):
+                self.assertIn(key, h, f"Missing metadata field {key}: {h}")
+                self.assertTrue(str(h[key]).strip(), f"Empty metadata field {key}: {h}")
+        tb = self._run("第三范式", "--tier", "textbook", "--top", "1", "--json")
+        tb_hit = json.loads(tb.stdout)["hits"][0]
+        self.assertEqual(tb_hit["source_type"], "textbook")
+        self.assertEqual(tb_hit["authority_tier"], "p2_textbook")
+        self.assertEqual(tb_hit["updated_or_edition"], "第6版")
+
+        help_res = self._run("--help")
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("最新通知为准", help_res.stdout)
 
     def test_06_top_k_alias_and_default_max_chars(self) -> None:
         res = self._run("exp imp 转储 备份 恢复", "--top-k", "2", "--json")

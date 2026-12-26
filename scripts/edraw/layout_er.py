@@ -101,6 +101,106 @@ def _largest_free_arc(
     return (start + min_clear, usable)
 
 
+def _free_arcs(
+    occupied: list[float],
+    prefer_angle: float,
+    *,
+    oval_clearance_rad: float = 0.0,
+    min_usable_rad: float = math.radians(36),
+) -> list[tuple[float, float]]:
+    """Return usable angular arcs sorted by quality (largest + closest to prefer_angle)."""
+    if not occupied:
+        return [(prefer_angle - math.radians(85), math.radians(170))]
+    angles = sorted(_normalize_angle(a) for a in occupied)
+    base_clear = max(math.radians(30), oval_clearance_rad)
+    arcs: list[tuple[float, float, float]] = []
+    for i in range(len(angles)):
+        a0 = angles[i]
+        a1 = angles[(i + 1) % len(angles)]
+        span = (a1 - a0) % (2.0 * math.pi)
+        if span < 1e-4:
+            span = 2.0 * math.pi
+        min_clear = min(base_clear, span * 0.28)
+        usable = span - 2.0 * min_clear
+        if usable < min_usable_rad and len(angles) > 1:
+            continue
+        usable = max(math.radians(22), usable)
+        mid = _normalize_angle(a0 + span * 0.5)
+        diff = abs(((mid - prefer_angle + math.pi) % (2.0 * math.pi)) - math.pi)
+        score = span - 0.14 * diff
+        max_fan = math.radians(175)
+        if usable > max_fan:
+            arcs.append((score, mid - max_fan * 0.5, max_fan))
+        else:
+            arcs.append((score, a0 + min_clear, usable))
+    if not arcs:
+        return [_largest_free_arc(occupied, prefer_angle, oval_clearance_rad=oval_clearance_rad)]
+    arcs.sort(reverse=True)
+    return [(st, sp) for _, st, sp in arcs]
+
+
+def _segment_hits_ellipse(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    cx: float,
+    cy: float,
+    rx: float,
+    ry: float,
+    pad: float = 4.0,
+) -> bool:
+    """Exact quadratic test for whether segment p0->p1 enters ellipse (cx, cy, rx+pad, ry+pad)."""
+    ax = rx + pad
+    ay = ry + pad
+    if ax <= 0.0 or ay <= 0.0:
+        return False
+    x0 = (p0[0] - cx) / ax
+    y0 = (p0[1] - cy) / ay
+    dx = (p1[0] - p0[0]) / ax
+    dy = (p1[1] - p0[1]) / ay
+    a = dx * dx + dy * dy
+    if a < 1e-12:
+        return (x0 * x0 + y0 * y0) < 1.0
+    b = 2.0 * (x0 * dx + y0 * dy)
+    c = x0 * x0 + y0 * y0 - 1.0
+    disc = b * b - 4.0 * a * c
+    if disc <= 1e-9:
+        return False
+    sq = math.sqrt(disc)
+    t1 = (-b - sq) / (2.0 * a)
+    t2 = (-b + sq) / (2.0 * a)
+    return (t2 > 0.02) and (t1 < 0.98)
+
+
+def _segment_hits_rect_any(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    box: tuple[float, float, float, float],
+    pad: float = 2.0,
+) -> bool:
+    """Liang-Barsky segment vs axis-aligned rectangle test (supports diagonal spokes)."""
+    l, t, r, b = box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad
+    x0, y0 = p0
+    dx, dy = p1[0] - x0, p1[1] - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x0 - l), (dx, r - x0), (-dy, y0 - t), (dy, b - y0)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return False
+        else:
+            u = q / p
+            if p < 0.0:
+                if u > t1:
+                    return False
+                if u > t0:
+                    t0 = u
+            else:
+                if u < t0:
+                    return False
+                if u < t1:
+                    t1 = u
+    return t1 > max(0.02, t0) and t0 < min(0.98, t1)
+
+
 def _point_to_segment_closest(
     px: float,
     py: float,
@@ -499,16 +599,143 @@ def _pick_er_side_cp(node: NodeShape, side: str, slot_idx: int, slot_total: int)
     return slots[slot_idx % 3]
 
 
+def _resolve_attribute_ray_overlaps(
+    attr_nodes: list[NodeShape],
+    fixed_nodes: list[NodeShape],
+    parent_by_attr: dict[str, NodeShape],
+    edge_segments: list[tuple[tuple[float, float], tuple[float, float], str, str]] | None = None,
+    iterations: int = 48,
+) -> None:
+    """Guarantee no attribute spoke ray passes through any other attribute ellipse or fixed node."""
+    segs = edge_segments or []
+    for _ in range(iterations):
+        moved = False
+        # 1. Spoke vs OTHER attribute ellipses
+        for a in attr_nodes:
+            p = parent_by_attr[a.uid]
+            pcp = _closest_cpoint(p, a.x, a.y)
+            acp = _closest_cpoint(a, p.x, p.y)
+            p_pt = p.cpoint_world(pcp)
+            a_pt = a.cpoint_world(acp)
+            vx, vy = a.x - p.x, a.y - p.y
+            vlen = math.hypot(vx, vy) or 1.0
+            ux, uy = vx / vlen, vy / vlen
+            tx, ty = -uy, ux  # unit tangent perpendicular to spoke
+
+            for b in attr_nodes:
+                if b.uid == a.uid:
+                    continue
+                if not (
+                    _segment_hits_ellipse(p_pt, a_pt, b.x, b.y, b.width * 0.5, b.height * 0.5, pad=4.0)
+                    or _segment_hits_ellipse((p.x, p.y), (a.x, a.y), b.x, b.y, b.width * 0.5, b.height * 0.5, pad=2.0)
+                ):
+                    continue
+                moved = True
+                # Determine side of ray on which b's center lies
+                cross = ux * (b.y - p.y) - uy * (b.x - p.x)
+                sgn = 1.0 if cross >= 0.0 else -1.0
+                # Push blocker tangentially away from spoke, and outer attr slightly radially outward + opposite tangent
+                b_same_parent = parent_by_attr[b.uid].uid == p.uid
+                if b_same_parent:
+                    b.x += tx * sgn * 16.0
+                    b.y += ty * sgn * 16.0
+                    a.x -= tx * sgn * 10.0
+                    a.y -= ty * sgn * 10.0
+                    # If b is closer to p than a, nudge a outward slightly to keep arc uncluttered
+                    if math.hypot(b.x - p.x, b.y - p.y) < vlen:
+                        a.x += ux * 8.0
+                        a.y += uy * 8.0
+                else:
+                    a.x -= tx * sgn * 14.0
+                    a.y -= ty * sgn * 14.0
+                    b.x += tx * sgn * 10.0
+                    b.y += ty * sgn * 10.0
+
+        # 2. Spoke vs non-parent fixed nodes
+        for a in attr_nodes:
+            p = parent_by_attr[a.uid]
+            pcp = _closest_cpoint(p, a.x, a.y)
+            acp = _closest_cpoint(a, p.x, p.y)
+            p_pt = p.cpoint_world(pcp)
+            a_pt = a.cpoint_world(acp)
+            for fx in fixed_nodes:
+                if fx.uid == p.uid:
+                    continue
+                if _segment_hits_rect_any(p_pt, a_pt, (fx.left, fx.top, fx.right, fx.bottom), pad=2.0):
+                    moved = True
+                    vx, vy = a.x - p.x, a.y - p.y
+                    vlen = math.hypot(vx, vy) or 1.0
+                    tx, ty = -vy / vlen, vx / vlen
+                    cross = vx * (fx.y - p.y) - vy * (fx.x - p.x)
+                    sgn = -1.0 if cross >= 0.0 else 1.0
+                    a.x += tx * sgn * 18.0
+                    a.y += ty * sgn * 18.0
+
+        if moved:
+            _relax_attribute_overlaps(attr_nodes, fixed_nodes, parent_by_attr, edge_segments=segs, iterations=8)
+        else:
+            break
+
+
+def _seg_parallel_conflict(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    existing_segs: list[tuple[tuple[float, float], tuple[float, float]]],
+    min_pitch: float = 18.0,
+) -> tuple[int, int]:
+    """Return (parallel_close_count, crossing_count) against existing orthogonal segments."""
+    x0, y0 = p0
+    x1, y1 = p1
+    is_h = abs(y0 - y1) < 1.2
+    par_hits = 0
+    cross_hits = 0
+    if is_h:
+        lo, hi = min(x0, x1), max(x0, x1)
+        if hi - lo < 2.0:
+            return (0, 0)
+        y = (y0 + y1) * 0.5
+        for (ax, ay), (bx, by) in existing_segs:
+            if abs(ay - by) < 1.2:
+                elo, ehi = min(ax, bx), max(ax, bx)
+                if abs((ay + by) * 0.5 - y) < min_pitch and (hi > elo - 2.0 and lo < ehi + 2.0):
+                    par_hits += 1
+            elif abs(ax - bx) < 1.2:
+                ex = (ax + bx) * 0.5
+                elo, ehi = min(ay, by), max(ay, by)
+                if (lo + 2.0 < ex < hi - 2.0) and (elo + 2.0 < y < ehi - 2.0):
+                    cross_hits += 1
+    elif abs(x0 - x1) < 1.2:
+        lo, hi = min(y0, y1), max(y0, y1)
+        if hi - lo < 2.0:
+            return (0, 0)
+        x = (x0 + x1) * 0.5
+        for (ax, ay), (bx, by) in existing_segs:
+            if abs(ax - bx) < 1.2:
+                elo, ehi = min(ay, by), max(ay, by)
+                if abs((ax + bx) * 0.5 - x) < min_pitch and (hi > elo - 2.0 and lo < ehi + 2.0):
+                    par_hits += 1
+            elif abs(ay - by) < 1.2:
+                ey = (ay + by) * 0.5
+                elo, ehi = min(ax, bx), max(ax, bx)
+                if (lo + 2.0 < ey < hi - 2.0) and (elo + 2.0 < x < ehi - 2.0):
+                    cross_hits += 1
+    return (par_hits, cross_hits)
+
+
 def _route_er_orthogonal(
     p0: tuple[float, float],
     p1: tuple[float, float],
     e_side: str,
     r_side: str,
     other_boxes: list[tuple[float, float, float, float]],
+    existing_segs: list[tuple[tuple[float, float], tuple[float, float]]] | None = None,
 ) -> list[tuple[float, float]]:
-    """Return a clean axis-aligned orthogonal polyline (straight / L / Z) avoiding boxes."""
+    """Return a clean axis-aligned orthogonal polyline avoiding boxes and parallel line hugging."""
     x0, y0 = p0
     x1, y1 = p1
+    ex_segs = existing_segs or []
+    cands: list[list[tuple[float, float]]] = []
+
     if abs(y0 - y1) < 2.0 or abs(x0 - x1) < 2.0:
         if abs(y0 - y1) < 2.0:
             ym = (y0 + y1) * 0.5
@@ -517,9 +744,11 @@ def _route_er_orthogonal(
             xm = (x0 + x1) * 0.5
             pts = [(x0, y0), (x1, y1)] if abs(x0 - x1) < 0.6 else [(x0, y0), (xm, y0), (xm, y1), (x1, y1)]
         if _polyline_hits_any_er(pts, other_boxes) == 0:
-            return pts
+            p_conf = sum(_seg_parallel_conflict(pts[i], pts[i + 1], ex_segs)[0] for i in range(len(pts) - 1))
+            if p_conf == 0:
+                return pts
+        cands.append(pts)
 
-    cands: list[list[tuple[float, float]]] = []
     # L-bends matching exit directions first
     if e_side in ("left", "right") and r_side in ("top", "bottom"):
         cands.append([(x0, y0), (x1, y0), (x1, y1)])
@@ -539,8 +768,8 @@ def _route_er_orthogonal(
             cands.append([(x0, y0), (x0, y1), (x1, y1)])
             cands.append([(x0, y0), (x1, y0), (x1, y1)])
 
-    # Add offset Z-bend detours + bypass corridors around blocking boxes so lines never pierce diamonds/entities
-    for off in (-60.0, 60.0, -110.0, 110.0, -170.0, 170.0, -230.0, 230.0):
+    # Add offset Z-bend detours + bypass corridors around blocking boxes so lines never pierce or hug
+    for off in (-28.0, 28.0, -56.0, 56.0, -90.0, 90.0, -135.0, 135.0, -185.0, 185.0, -240.0, 240.0):
         mx = (x0 + x1) * 0.5 + off
         my = (y0 + y1) * 0.5 + off
         cands.append([(x0, y0), (mx, y0), (mx, y1), (x1, y1)])
@@ -548,19 +777,37 @@ def _route_er_orthogonal(
     x_lo, x_hi = min(x0, x1), max(x0, x1)
     y_lo, y_hi = min(y0, y1), max(y0, y1)
     for ob in other_boxes:
-        if ob[2] > x_lo and ob[0] < x_hi and ob[3] > y_lo and ob[1] < y_hi:
-            for cand_x in (ob[0] - 24.0, ob[2] + 24.0):
-                cands.append([(x0, y0), (cand_x, y0), (cand_x, y1), (x1, y1)])
-            for cand_y in (ob[1] - 24.0, ob[3] + 24.0):
-                cands.append([(x0, y0), (x0, cand_y), (x1, cand_y), (x1, y1)])
+        if ob[2] > x_lo - 20.0 and ob[0] < x_hi + 20.0 and ob[3] > y_lo - 20.0 and ob[1] < y_hi + 20.0:
+            for pad in (22.0, 44.0):
+                for cand_x in (ob[0] - pad, ob[2] + pad):
+                    cands.append([(x0, y0), (cand_x, y0), (cand_x, y1), (x1, y1)])
+                for cand_y in (ob[1] - pad, ob[3] + pad):
+                    cands.append([(x0, y0), (x0, cand_y), (x1, cand_y), (x1, y1)])
+
+    # Stubbed U/Z exits for tight parallel avoidance when start/end share an axis
+    for stub in (26.0, 48.0):
+        sx = x0 + (stub if e_side == "right" else (-stub if e_side == "left" else 0.0))
+        sy = y0 + (stub if e_side == "bottom" else (-stub if e_side == "top" else 0.0))
+        if e_side in ("left", "right"):
+            for my in (y1 - 28.0, y1 + 28.0, y0 - 48.0, y0 + 48.0):
+                cands.append([(x0, y0), (sx, y0), (sx, my), (x1, my), (x1, y1)])
+        else:
+            for mx in (x1 - 28.0, x1 + 28.0, x0 - 48.0, x0 + 48.0):
+                cands.append([(x0, y0), (x0, sy), (mx, sy), (mx, y1), (x1, y1)])
 
     best = cands[0]
     best_cost = 1e18
     for idx_c, pts in enumerate(cands):
         hits = _polyline_hits_any_er(pts, other_boxes)
+        par_hits = 0
+        cross_hits = 0
+        for i in range(len(pts) - 1):
+            ph, ch = _seg_parallel_conflict(pts[i], pts[i + 1], ex_segs, min_pitch=18.0)
+            par_hits += ph
+            cross_hits += ch
         bends = max(0, len(pts) - 2)
         length = sum(abs(pts[i + 1][0] - pts[i][0]) + abs(pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1))
-        cost = hits * 10000.0 + bends * 40.0 + length * 0.1 + idx_c * 0.5
+        cost = hits * 12000.0 + par_hits * 4500.0 + cross_hits * 180.0 + bends * 42.0 + length * 0.1 + idx_c * 0.2
         if cost < best_cost:
             best_cost = cost
             best = pts
@@ -573,39 +820,69 @@ def _place_cardinality_label(
     node_boxes: list[tuple[float, float, float, float]],
     placed_labels: list[tuple[float, float, float, float]],
     edge_idx: int,
+    *,
+    other_edge_segs: list[tuple[tuple[float, float], tuple[float, float]]] | None = None,
 ) -> tuple[float, float]:
-    """Place 1/n/m near the entity leg with generous staggered offset preventing collisions."""
+    """Place 1/n/m near the entity leg avoiding nodes, sibling labels, AND crossing edges."""
     p0 = pts[0]
     p1 = pts[1] if len(pts) > 1 else pts[-1]
     dx, dy = p1[0] - p0[0], p1[1] - p0[1]
     seg_len = math.hypot(dx, dy) or 1.0
     ux, uy = dx / seg_len, dy / seg_len
     nx, ny = -uy, ux
-    lw = max(20.0, estimate_text_width(label, 10.5) + 10.0)
-    lh = 19.0
+    lw = max(16.0, estimate_text_width(label, 10.5) + 6.0)
+    lh = 14.5
+    o_segs = other_edge_segs or []
 
     # Preferred perpendicular sign alternates to spread adjacent edges cleanly
     perp_order = (1.0, -1.0) if edge_idx % 2 == 0 else (-1.0, 1.0)
-    dists = [min(seg_len * 0.48, d) for d in (24.0, 36.0, 48.0)]
-    cands: list[tuple[float, float]] = []
+    dists = sorted({round(min(max(16.0, seg_len - 16.0), d), 1) for d in (22.0, 34.0, 48.0, 62.0) if d <= max(26.0, seg_len - 10.0)})
+    if not dists:
+        dists = [min(24.0, seg_len * 0.5)]
+
+    cands: list[tuple[float, float, float]] = []
     for d in dists:
-        for perp in (15.0, 26.0, 36.0):
+        for perp, p_pen in ((16.0, 0.0), (26.0, 6.0), (36.0, 14.0), (11.5, 18.0)):
             for sgn in perp_order:
-                cands.append((p0[0] + ux * d + nx * perp * sgn, p0[1] + uy * d + ny * perp * sgn))
+                cands.append((p0[0] + ux * d + nx * perp * sgn, p0[1] + uy * d + ny * perp * sgn, d * 0.2 + p_pen))
+
+    # Also add fallback positions on the starting segment when the first leg is short or crowded
+    if len(pts) >= 3:
+        q0, q1 = pts[1], pts[2]
+        qdx, qdy = q1[0] - q0[0], q1[1] - q0[1]
+        ql = math.hypot(qdx, qdy) or 1.0
+        qux, quy = qdx / ql, qdy / ql
+        qnx, qny = -quy, qux
+        for d in (18.0, 32.0):
+            if d < ql - 8.0:
+                for perp in (16.0, 26.0):
+                    for sgn in perp_order:
+                        cands.append((q0[0] + qux * d + qnx * perp * sgn, q0[1] + quy * d + qny * perp * sgn, 24.0 + d * 0.2 + perp * 0.3))
 
     def _overlaps(a: tuple[float, float, float, float], b: tuple[float, float, float, float], pad: float) -> bool:
         return not (a[2] + pad <= b[0] or b[2] + pad <= a[0] or a[3] + pad <= b[1] or b[3] + pad <= a[1])
 
-    for cx, cy in cands:
+    best = (cands[0][0], cands[0][1])
+    best_cost = 1e18
+    for cx, cy, base_pen in cands:
         box = (cx - lw * 0.5, cy - lh * 0.5, cx + lw * 0.5, cy + lh * 0.5)
-        if any(_overlaps(box, nb, 4.0) for nb in node_boxes):
-            continue
-        if any(_overlaps(box, lb, 5.0) for lb in placed_labels):
-            continue
-        placed_labels.append(box)
-        return (cx, cy)
+        cost = base_pen
+        for nb in node_boxes:
+            if _overlaps(box, nb, 4.0):
+                cost += 12000.0
+        for lb in placed_labels:
+            if _overlaps(box, lb, 6.0):
+                cost += 8000.0
+        # Stay cleanly clear of OTHER edges' segments (so 1/n/m is never masked by a crossing line!)
+        for sa, sb in o_segs:
+            if _segment_hits_rect_any(sa, sb, box, pad=6.0):
+                cost += 3000.0
+        if cost < best_cost:
+            best_cost = cost
+            best = (cx, cy)
+            if cost < 15.0:
+                break
 
-    best = cands[0]
     placed_labels.append((best[0] - lw * 0.5, best[1] - lh * 0.5, best[0] + lw * 0.5, best[1] + lh * 0.5))
     return best
 
@@ -836,13 +1113,37 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         )
         n_a = len(attrs)
         # Scale radius gracefully when an entity has many attributes
-        rx_dist = max(parent.width * 0.5 + 92.0, 122.0 + max(0, n_a - 3) * 15.0)
-        ry_dist = max(parent.height * 0.5 + 84.0, 102.0 + max(0, n_a - 3) * 13.0)
+        rx_dist = max(parent.width * 0.5 + 96.0, 126.0 + max(0, n_a - 3) * 15.0)
+        ry_dist = max(parent.height * 0.5 + 88.0, 108.0 + max(0, n_a - 3) * 13.0)
         oval_clear_rad = math.atan2(32.0, max(90.0, ry_dist))
-        start_a, span = _largest_free_arc(
-            incident_angles[parent_uid], out_ang, oval_clearance_rad=oval_clear_rad
+        arcs = _free_arcs(
+            incident_angles[parent_uid],
+            out_ang,
+            oval_clearance_rad=oval_clear_rad,
+            min_usable_rad=math.radians(38),
         )
-        stagger = (n_a >= 5 and span < math.radians(145))
+
+        # If a hub entity (e.g. 会员卡) has many attributes and 2 clean free quadrants,
+        # split attributes across the top 2 arcs to eliminate crowding and spoke occlusions!
+        placements: list[tuple[float, float, float]] = []  # (ang, r_bump, idx_in_arc)
+        if n_a >= 5 and len(arcs) >= 2 and arcs[0][1] < math.radians(125) and arcs[1][1] >= math.radians(40):
+            # Proportional split across the two best free arcs
+            w0, w1 = max(1e-3, arcs[0][1]), max(1e-3, arcs[1][1])
+            n0 = max(2, min(n_a - 2, round(n_a * w0 / (w0 + w1))))
+            n1 = n_a - n0
+            for arc_idx, cnt in ((0, n0), (1, n1)):
+                sa, sp = arcs[arc_idx]
+                for k in range(cnt):
+                    ang = sa + sp * 0.5 if cnt == 1 else sa + sp * (k / (cnt - 1))
+                    r_bump = 64.0 if (cnt >= 4 and sp < math.radians(95) and k % 2 == 1) else 0.0
+                    placements.append((ang, r_bump, k))
+        else:
+            start_a, span = arcs[0]
+            stagger = (n_a >= 5 and span < math.radians(160))
+            for i in range(n_a):
+                ang = start_a + span * 0.5 if n_a == 1 else start_a + span * (i / (n_a - 1))
+                r_bump = 68.0 if (stagger and i % 2 == 1) else 0.0
+                placements.append((ang, r_bump, i))
 
         for i, a in enumerate(attrs):
             aname = str(a.get("name", "")).strip()
@@ -852,11 +1153,7 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
             multivalued = bool(a.get("multivalued", False))
             derived = bool(a.get("derived", False))
             aw, ah = _size_attr(aname)
-            if n_a == 1:
-                ang = start_a + span * 0.5
-            else:
-                ang = start_a + span * (i / (n_a - 1))
-            r_bump = 46.0 if (stagger and i % 2 == 1) else 0.0
+            ang, r_bump, _ = placements[i]
             ax = float(a["x"]) if a.get("x") is not None else parent.x + math.cos(ang) * (rx_dist + r_bump)
             ay = float(a["y"]) if a.get("y") is not None else parent.y + math.sin(ang) * (ry_dist + r_bump)
             auid = f"{parent_uid}__attr_{i}"
@@ -886,37 +1183,63 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         _compact_grid_bands(fixed_nodes, attr_nodes, parent_by_attr, grid_pos, pad_x=38.0, pad_y=34.0)
 
     # 4. Pre-plan Entity <-> Relationship orthogonal edges BEFORE final attribute relaxation
-    #    so attribute ovals stay completely clear of EVERY actual orthogonal polyline segment!
+    #    Claim cardinal legs on diamonds first so diagonal legs pick FREE vertices (prevents false double-lines!)
     er_legs: list[dict[str, Any]] = []
     side_reqs: dict[tuple[str, str], list[tuple[int, float]]] = defaultdict(list)
+    raw_legs: list[tuple[int, int, str, str, str, str, int]] = []
     for idx, r in enumerate(relationships, start=1):
         rid = str(r.get("id", f"R{idx}")).strip()
-        rnode = nodes_by_uid[rid]
         ends = list(r.get("ends", []))
         seen_e: dict[str, int] = defaultdict(int)
         for end in ends:
             eid = str(end.get("entity", "")).strip()
             if eid not in nodes_by_uid:
                 continue
-            enode = nodes_by_uid[eid]
             dup_i = seen_e[eid]
             seen_e[eid] += 1
-            e_side = _pick_er_side(enode, rnode.x, rnode.y)
-            r_side = _pick_er_side(rnode, enode.x, enode.y)
-            if dup_i > 0:
-                e_side = "top" if e_side != "top" else "bottom"
-                r_side = "top" if r_side != "top" else "bottom"
-            leg_idx = len(er_legs)
-            er_legs.append({
-                "eid": eid, "rid": rid,
-                "card": str(end.get("card", "")).strip(),
-                "role": str(end.get("role", "")).strip(),
-                "e_side": e_side, "r_side": r_side,
-            })
-            ek = rnode.y if e_side in ("left", "right") else rnode.x
-            rk = enode.y if r_side in ("left", "right") else enode.x
-            side_reqs[(eid, e_side)].append((leg_idx, ek))
-            side_reqs[(rid, r_side)].append((leg_idx, rk))
+            enode, rnode = nodes_by_uid[eid], nodes_by_uid[rid]
+            is_cardinal = 0 if (abs(enode.x - rnode.x) < 20.0 or abs(enode.y - rnode.y) < 20.0) else 1
+            dist_er = abs(enode.x - rnode.x) + abs(enode.y - rnode.y)
+            raw_legs.append((is_cardinal, dist_er, len(raw_legs), eid, rid, str(end.get("card", "")).strip(), str(end.get("role", "")).strip(), dup_i))
+
+    # Assign closest cardinal legs first so diamonds reserve their direct vertex cleanly
+    claimed_r_sides: dict[str, set[str]] = defaultdict(set)
+    chosen_sides: dict[int, tuple[str, str]] = {}
+    for is_cardinal, _dist_er, orig_i, eid, rid, _card, _role, dup_i in sorted(raw_legs):
+        enode, rnode = nodes_by_uid[eid], nodes_by_uid[rid]
+        e_side = _pick_er_side(enode, rnode.x, rnode.y)
+        r_side = _pick_er_side(rnode, enode.x, enode.y)
+        if dup_i > 0:
+            e_side = "top" if e_side != "top" else "bottom"
+            r_side = "top" if r_side != "top" else "bottom"
+        elif r_side in claimed_r_sides[rid]:
+            # Switch secondary relationship leg (diagonal OR long blocked cardinal) to a free perpendicular diamond vertex!
+            dx = enode.x - rnode.x
+            dy = enode.y - rnode.y
+            if r_side in ("left", "right"):
+                cand_alts = ("bottom", "top") if dy >= 0 else ("top", "bottom")
+            else:
+                cand_alts = ("right", "left") if dx >= 0 else ("left", "right")
+            for alt in cand_alts:
+                if alt not in claimed_r_sides[rid]:
+                    r_side = alt
+                    break
+        claimed_r_sides[rid].add(r_side)
+        chosen_sides[orig_i] = (e_side, r_side)
+
+    for _, _, orig_i, eid, rid, card, role, _dup_i in raw_legs:
+        enode, rnode = nodes_by_uid[eid], nodes_by_uid[rid]
+        e_side, r_side = chosen_sides[orig_i]
+        leg_idx = len(er_legs)
+        er_legs.append({
+            "eid": eid, "rid": rid,
+            "card": card, "role": role,
+            "e_side": e_side, "r_side": r_side,
+        })
+        ek = rnode.y if e_side in ("left", "right") else rnode.x
+        rk = enode.y if r_side in ("left", "right") else enode.x
+        side_reqs[(eid, e_side)].append((leg_idx, ek))
+        side_reqs[(rid, r_side)].append((leg_idx, rk))
 
     cp_assign: dict[tuple[int, str], int] = {}
     for (uid, side), reqs in side_reqs.items():
@@ -925,8 +1248,19 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         for slot_i, (leg_idx, _) in enumerate(reqs):
             cp_assign[(leg_idx, uid)] = _pick_er_side_cp(node, side, slot_i, len(reqs))
 
-    routed_er_pts: list[list[tuple[float, float]]] = []
-    for leg_idx, leg in enumerate(er_legs):
+    # Route shorter/straight legs first, longer detours afterward with parallel-line separation
+    routed_er_pts: list[list[tuple[float, float]]] = [[] for _ in er_legs]
+    existing_er_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    route_order = sorted(
+        range(len(er_legs)),
+        key=lambda i: (
+            abs(nodes_by_uid[er_legs[i]["eid"]].x - nodes_by_uid[er_legs[i]["rid"]].x)
+            + abs(nodes_by_uid[er_legs[i]["eid"]].y - nodes_by_uid[er_legs[i]["rid"]].y),
+            i,
+        ),
+    )
+    for leg_idx in route_order:
+        leg = er_legs[leg_idx]
         eid, rid = leg["eid"], leg["rid"]
         enode, rnode = nodes_by_uid[eid], nodes_by_uid[rid]
         ecp = cp_assign[(leg_idx, eid)]
@@ -938,21 +1272,26 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
             for n in fixed_nodes
             if n.uid not in (eid, rid)
         ]
-        # Avoid attribute ovals too during routing when possible
         attr_boxes = [
             (a.left - 3.0, a.top - 3.0, a.right + 3.0, a.bottom + 3.0)
             for a in attr_nodes
         ]
-        pts = _route_er_orthogonal(p0, p1, leg["e_side"], leg["r_side"], other_boxes + attr_boxes)
-        routed_er_pts.append(pts)
+        pts = _route_er_orthogonal(
+            p0, p1, leg["e_side"], leg["r_side"], other_boxes + attr_boxes, existing_segs=existing_er_segs,
+        )
+        routed_er_pts[leg_idx] = pts
+        for k in range(len(pts) - 1):
+            existing_er_segs.append((pts[k], pts[k + 1]))
 
-    # Relax any attribute ovals clear of sibling ovals, fixed boxes, AND exact orthogonal E<->R segments!
+    # Relax any attribute ovals clear of sibling ovals, fixed boxes, E<->R segments,
+    # AND guarantee zero spoke-to-other-ellipse intersections!
     if attr_nodes:
         rel_segs: list[tuple[tuple[float, float], tuple[float, float], str, str]] = []
         for leg, pts in zip(er_legs, routed_er_pts):
             for i in range(len(pts) - 1):
                 rel_segs.append((pts[i], pts[i + 1], leg["eid"], leg["rid"]))
         _relax_attribute_overlaps(attr_nodes, fixed_nodes, parent_by_attr, edge_segments=rel_segs)
+        _resolve_attribute_ray_overlaps(attr_nodes, fixed_nodes, parent_by_attr, edge_segments=rel_segs)
 
     # 5. Normalize coordinates into positive canvas with compact margins
     all_nodes = fixed_nodes + attr_nodes
@@ -979,8 +1318,16 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         rcp = cp_assign[(leg_idx, rid)]
         pts = routed_er_pts[leg_idx]
         card = leg["card"]
+        other_er_segs = [
+            (p[k], p[k + 1])
+            for oi, p in enumerate(routed_er_pts)
+            if oi != leg_idx
+            for k in range(len(p) - 1)
+        ]
         card_pos = (
-            _place_cardinality_label(pts, card, all_node_boxes, placed_cards, leg_idx)
+            _place_cardinality_label(
+                pts, card, all_node_boxes, placed_cards, leg_idx, other_edge_segs=other_er_segs,
+            )
             if card
             else None
         )

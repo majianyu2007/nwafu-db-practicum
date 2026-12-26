@@ -63,7 +63,7 @@
 6. 无黑话与模板词（随着……发展 / 值得一提的是 / 不仅……更…… / 下沉库内 / 收敛 / 赋能 / 抓手 / 闭环 / 颗粒度 / 痛点 01 / 消解 / 演进 / 综上所述 / 奠定坚实基础）。
 7. 心得体会无虚构。
 8. 维持本科工科技术论文的平实书面语。
-9. 无 Skill 内部泄漏（无内部 `.py`/`.json` 文件名、`Typst`/`SSOT`/`qu-ai-wei`/`Skill`/`Agent`、`微调间距`/`TODO`；默认模式下亦无`待补截图`/`占位`）。
+9. 无 Skill 内部泄漏（上下文感知判定：无内部 `.py`/`.json` 引用、元工具术语与模板批注；不误伤正常业务选题中的 `Agent`/`Skill`/`TODO`/`占位`；默认模式下亦无`待补截图`/`此处占位`）。
 10. PPT 页面无 `建议用时`、`本页要点` 及小于 14pt 正文；未获实机截图处已按用户模式处理（默认用核心 SQL + 预期结果表填实，显式要求占位时用全宽补图占位框并附清单）。
 
 ## 5. 超星 AI 对话学生口吻规范
@@ -89,7 +89,7 @@ Bad vs Good 对照（S9/S11 场景）：
 
 ### 6.1 严禁 Skill 内部信息泄漏与“制图/导出技巧”自夸
 - **P0 核心原则**：**只讲你的系统业务与数据库设计，绝不汇报“怎么画图/怎么导出/怎么排版”**；不要把双竖线重复存储、减少跨线交叉、画图规范、同源一致/同源字典、导出五表 Excel、双编码/GBK 镜像或三线表排版写成汇报卖点，而应讲实际业务流程、实体联系、范式与 SQL/触发器/视图。
-- **禁用清单**：内部脚本（`check_artifacts.py`、`validate_oracle_sql.py`、`package_sql.py`、`render_tables.py`、`generate_edraw.py`、`build_pptx.py`、`practicum.py`、`search_kb.py`）、中间数据文件（`dd.json`、`relations.json`、`deck.json`）、工具与元术语（`Typst`、`SSOT`、`qu-ai-wei`、`Skill`、`Agent`）、开发批注（`微调间距`、`TODO`；默认模式下亦禁现`待补截图`/`占位`）。
+- **禁用清单（上下文感知判定）**：明确开发/工具痕迹须拦截——内部脚本路径与文件名（`scripts/`、`check_artifacts.py`、`validate_oracle_sql.py`、`package_sql.py`、`render_tables.py`、`generate_edraw.py`、`build_pptx.py`、`practicum.py`、`search_kb.py`）、中间文件引用（`dd.json`、`relations.json`、`deck.json`）、工具与元术语（`Typst 编译`、`SSOT`、`qu-ai-wei`、`AI Agent Skill`、`本 Skill`）、模板批注（`微调间距`、`[TODO]`/`TODO:`、`待补截图`、`此处占位`、`占位图`、`连库实跑后可换`、`替换为真实截图`）。**不误伤合法业务语境**（如“智能 Agent 服务管理系统”“学生技能 Skill 认证”“待办/TODO 任务状态”“图书馆座位占位预约”）。
 - **改写口径**：用普通本科生工程语言说明工作方法，例如：
   - ❌ `已通过 check_artifacts.py --strict 与 relations.json 校验 3NF。`
   - ✅ `经函数依赖与范式分析，各关系表均满足 3NF/BCNF。`

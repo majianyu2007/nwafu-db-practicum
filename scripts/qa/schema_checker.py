@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from dfd_checker import Issue
+from json_schema import load_json_strict
 
 
 @dataclass
@@ -29,12 +30,14 @@ class RelationReport:
     partial_deps: list[str] = field(default_factory=list)
     transitive_deps: list[str] = field(default_factory=list)
     bcnf_notes: list[str] = field(default_factory=list)
+    candidate_keys_exhaustive: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "primary_key": self.primary_key,
             "candidate_keys": self.candidate_keys,
+            "candidate_keys_exhaustive": self.candidate_keys_exhaustive,
             "normal_form": self.normal_form,
             "partial_deps": self.partial_deps,
             "transitive_deps": self.transitive_deps,
@@ -69,10 +72,13 @@ def find_candidate_keys(
     atomic_fds: list[tuple[frozenset[str], str]],
     *,
     max_lr: int = 14,
+    max_steps: int = 10000,
 ) -> tuple[list[frozenset[str]], bool]:
     """Find all minimal candidate keys using L/R/N/LR attribute classification.
 
-    Returns (candidate_keys, exhaustive).
+    Returns (candidate_keys, exhaustive). When len(lr) > max_lr or the BFS
+    exceeds max_steps, returns (partial_minimal_keys, False) so callers MUST
+    treat prime/non-prime membership as inconclusive.
     """
     fds_pairs = [(lhs, frozenset([rhs])) for lhs, rhs in atomic_fds]
     lhs_attrs: set[str] = set()
@@ -87,14 +93,19 @@ def find_candidate_keys(
         return ([core], True)
 
     lr = sorted(universe & lhs_attrs & rhs_attrs)
-    exhaustive = len(lr) <= max_lr
-    if not exhaustive:
+    if len(lr) > max_lr:
         return ([], False)
 
     found: list[frozenset[str]] = []
-    # BFS over increasing subset sizes of LR
+    # BFS over increasing subset sizes of LR with an explicit step budget
     q: deque[tuple[int, frozenset[str]]] = deque([(0, core)])
+    steps = 0
     while q:
+        steps += 1
+        if steps > max_steps:
+            partial = [k for k in found if not any(other < k for other in found)]
+            partial.sort(key=lambda s: (len(s), sorted(s)))
+            return (partial, False)
         start_idx, cur = q.popleft()
         if any(k.issubset(cur) for k in found):
             continue
@@ -295,18 +306,21 @@ def _check_nullable_contradictions(rel_by_name: dict[str, dict[str, Any]], issue
 def check_er_and_relations(
     er_path: Path | None,
     relations_path: Path | None,
+    *,
+    max_lr: int = 14,
+    max_ck_steps: int = 10000,
+    max_2nf_checks: int = 20000,
 ) -> SchemaSummary:
     summary = SchemaSummary()
     er_spec: dict[str, Any] | None = None
     if er_path is not None:
-        if not er_path.is_file():
-            summary.issues.append(Issue("error", "ER-FILE-NOT-FOUND", f"ER file not found: {er_path}"))
+        er_res = load_json_strict(er_path)
+        if er_res.status == "MISSING":
+            summary.issues.append(Issue("error", "ER-FILE-NOT-FOUND", er_res.format_error()))
+        elif er_res.status in ("EMPTY", "INVALID"):
+            summary.issues.append(Issue("error", "ER-JSON-INVALID", er_res.format_error()))
         else:
-            try:
-                raw_er = json.loads(er_path.read_text(encoding="utf-8"))
-                er_spec = _select_global_er(raw_er, summary.issues, er_path)
-            except (OSError, json.JSONDecodeError) as exc:
-                summary.issues.append(Issue("error", "ER-JSON-INVALID", f"Failed to parse {er_path}: {exc}"))
+            er_spec = _select_global_er(er_res.data, summary.issues, er_path)
 
     if er_spec is not None:
         # Check global E-R connectivity (isolated entities & disconnected components)
@@ -315,15 +329,14 @@ def check_er_and_relations(
     if relations_path is None:
         return summary
 
-    if not relations_path.is_file():
-        summary.issues.append(Issue("error", "REL-FILE-NOT-FOUND", f"Relations file not found: {relations_path}"))
+    rel_res = load_json_strict(relations_path)
+    if rel_res.status == "MISSING":
+        summary.issues.append(Issue("error", "REL-FILE-NOT-FOUND", rel_res.format_error()))
         return summary
-
-    try:
-        raw_rel = json.loads(relations_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        summary.issues.append(Issue("error", "REL-JSON-INVALID", f"Failed to parse {relations_path}: {exc}"))
+    if rel_res.status in ("EMPTY", "INVALID"):
+        summary.issues.append(Issue("error", "REL-JSON-INVALID", rel_res.format_error()))
         return summary
+    raw_rel = rel_res.data
 
     rels = raw_rel.get("relations") if isinstance(raw_rel, dict) else None
     if not isinstance(rels, list):
@@ -459,19 +472,85 @@ def check_er_and_relations(
             summary.relation_reports.append(RelationReport(name, attrs, pk, [], "UNKNOWN"))
             continue
 
-        # Discover minimal candidate keys
-        cand_keys, exhaustive = find_candidate_keys(universe, atomic_fds)
+        # Discover minimal candidate keys (budgeted to prevent exponential blowup)
+        cand_keys, exhaustive = find_candidate_keys(
+            universe, atomic_fds, max_lr=max_lr, max_steps=max_ck_steps
+        )
         if not exhaustive:
             summary.issues.append(
                 Issue(
                     "warning",
-                    "REL-CK-SEARCH-CAPPED",
-                    f"Relation '{name}' has too many LR attributes for exhaustive key search; checking declared PK only",
+                    "REL-CK-SEARCH-INCONCLUSIVE",
+                    f"Relation '{name}' candidate key search exceeded budget (max_lr={max_lr}, max_steps={max_ck_steps}); "
+                    "normal form is reported as UNKNOWN and 2NF/3NF violation claims are suppressed to avoid false positives",
                     name,
                 )
             )
+            # Register verified declared PK for FK checks only; NEVER treat it as the complete CK set.
             if pk_set and pk_set.issubset(universe) and attribute_closure(pk_set, all_fds_pairs) == universe:
-                cand_keys = [pk_set]
+                valid_keys_by_table[name].add(pk_set)
+            for ck in cand_keys:
+                valid_keys_by_table[name].add(ck)
+
+            # Still report mathematically provable PK errors (non-superkey or single-attr redundant PK)
+            if pk_set and pk_set.issubset(universe):
+                pk_closure = attribute_closure(pk_set, all_fds_pairs)
+                if pk_closure != universe:
+                    missing = sorted(universe - pk_closure)
+                    summary.issues.append(
+                        Issue(
+                            "error",
+                            "REL-PK-NOT-SUPERKEY",
+                            f"Relation '{name}' PK {_fmt_set(pk_set)} is NOT a superkey (closure misses: {missing})",
+                            name,
+                        )
+                    )
+                elif len(pk_set) <= 50:
+                    for col in sorted(pk_set):
+                        reduced = pk_set - {col}
+                        if reduced and attribute_closure(reduced, all_fds_pairs) == universe:
+                            summary.issues.append(
+                                Issue(
+                                    "error",
+                                    "REL-PK-NOT-MINIMAL",
+                                    f"Relation '{name}' PK {_fmt_set(pk_set)} is NOT minimal; proper subset {_fmt_set(reduced)} is already a superkey",
+                                    name,
+                                )
+                            )
+                            break
+
+            # Provable non-superkey BCNF notes remain sound (no prime/non-prime assumption needed)
+            bcnf_notes_inc: list[str] = []
+            seen_bcnf_inc: set[tuple[frozenset[str], str]] = set()
+            for lhs, rhs_attr in atomic_fds:
+                if attribute_closure(lhs, all_fds_pairs) != universe:
+                    if (lhs, rhs_attr) not in seen_bcnf_inc:
+                        seen_bcnf_inc.add((lhs, rhs_attr))
+                        note = f"{_fmt_set(lhs)} -> {rhs_attr} (not BCNF: LHS is not a superkey; 2NF/3NF inconclusive)"
+                        bcnf_notes_inc.append(note)
+                        summary.issues.append(
+                            Issue(
+                                "info",
+                                "REL-BCNF-NOTE",
+                                f"Relation '{name}' violates BCNF (LHS not a superkey; 2NF/3NF inconclusive): {_fmt_set(lhs)} -> {rhs_attr}",
+                                name,
+                            )
+                        )
+
+            summary.relation_reports.append(
+                RelationReport(
+                    name=name,
+                    attributes=attrs,
+                    primary_key=pk,
+                    candidate_keys=[sorted(ck) for ck in cand_keys],
+                    normal_form="UNKNOWN",
+                    partial_deps=[],
+                    transitive_deps=[],
+                    bcnf_notes=bcnf_notes_inc,
+                    candidate_keys_exhaustive=False,
+                )
+            )
+            continue
 
         # Register discovered candidate keys for FK validation too
         for ck in cand_keys:
@@ -509,15 +588,25 @@ def check_er_and_relations(
         non_prime = universe - prime_attrs
 
         # 2NF check: partial dependency of any non-prime attribute on a proper subset of any candidate key
+        # Budgeted to avoid exponential subset enumeration on high-arity composite keys.
         partial_deps: list[str] = []
         reported_partial: set[tuple[frozenset[str], str]] = set()
+        nf2_inconclusive = False
+        nf2_checks = 0
         for ck in cand_keys:
             if len(ck) < 2:
                 continue
+            if (1 << len(ck)) - 2 > max_2nf_checks - nf2_checks:
+                nf2_inconclusive = True
+                break
             ck_sorted = sorted(ck)
             found_for_attr: dict[str, list[frozenset[str]]] = {}
             for r in range(1, len(ck_sorted)):
                 for comb in combinations(ck_sorted, r):
+                    nf2_checks += 1
+                    if nf2_checks > max_2nf_checks:
+                        nf2_inconclusive = True
+                        break
                     sub = frozenset(comb)
                     sub_cl = attribute_closure(sub, all_fds_pairs)
                     for a in sorted(sub_cl & non_prime):
@@ -530,9 +619,56 @@ def check_er_and_relations(
                             reported_partial.add((sub, a))
                             msg = f"{_fmt_set(sub)} -> {a} (partial dependency on key {_fmt_set(ck)})"
                             partial_deps.append(msg)
-                            summary.issues.append(
-                                Issue("error", "REL-2NF-VIOLATION", f"Relation '{name}' violates 2NF: {msg}", name)
+                if nf2_inconclusive:
+                    break
+            if nf2_inconclusive:
+                break
+
+        if nf2_inconclusive:
+            summary.issues.append(
+                Issue(
+                    "warning",
+                    "REL-CK-SEARCH-INCONCLUSIVE",
+                    f"Relation '{name}' 2NF proper-subset enumeration exceeded budget (max_2nf_checks={max_2nf_checks}); "
+                    "normal form is reported as UNKNOWN and partial/transitive violation claims are suppressed",
+                    name,
+                )
+            )
+            bcnf_notes_inc2: list[str] = []
+            seen_bcnf_inc2: set[tuple[frozenset[str], str]] = set()
+            for lhs, rhs_attr in atomic_fds:
+                if attribute_closure(lhs, all_fds_pairs) != universe:
+                    if (lhs, rhs_attr) not in seen_bcnf_inc2:
+                        seen_bcnf_inc2.add((lhs, rhs_attr))
+                        note = f"{_fmt_set(lhs)} -> {rhs_attr} (not BCNF: LHS is not a superkey; 2NF/3NF inconclusive)"
+                        bcnf_notes_inc2.append(note)
+                        summary.issues.append(
+                            Issue(
+                                "info",
+                                "REL-BCNF-NOTE",
+                                f"Relation '{name}' violates BCNF (LHS not a superkey; 2NF/3NF inconclusive): {_fmt_set(lhs)} -> {rhs_attr}",
+                                name,
                             )
+                        )
+            summary.relation_reports.append(
+                RelationReport(
+                    name=name,
+                    attributes=attrs,
+                    primary_key=pk,
+                    candidate_keys=[sorted(ck) for ck in cand_keys],
+                    normal_form="UNKNOWN",
+                    partial_deps=[],
+                    transitive_deps=[],
+                    bcnf_notes=bcnf_notes_inc2,
+                    candidate_keys_exhaustive=True,
+                )
+            )
+            continue
+
+        for msg in partial_deps:
+            summary.issues.append(
+                Issue("error", "REL-2NF-VIOLATION", f"Relation '{name}' violates 2NF: {msg}", name)
+            )
 
         # 3NF check: every atomic non-trivial X -> A must have X superkey OR A prime
         transitive_deps: list[str] = []
@@ -585,6 +721,7 @@ def check_er_and_relations(
                 partial_deps=partial_deps,
                 transitive_deps=transitive_deps,
                 bcnf_notes=bcnf_notes,
+                candidate_keys_exhaustive=True,
             )
         )
 

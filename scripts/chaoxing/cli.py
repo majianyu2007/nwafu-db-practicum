@@ -45,26 +45,36 @@ from client import (
     lint_student_chat_text,
     strip_markdown_for_chat,
 )
+from redact import redact_obj, redact_text, safe_identity_summary
 
 
-def _emit(data: Any, *, as_json: bool, out_path: str | None = None, human_text: str | None = None) -> None:
+def _emit(
+    data: Any,
+    *,
+    as_json: bool,
+    out_path: str | None = None,
+    human_text: str | None = None,
+    extra_secrets: list[str] | None = None,
+) -> None:
+    safe_data = redact_obj(data, extra_secrets=extra_secrets)
+    safe_human = redact_text(human_text, extra_secrets=extra_secrets) if human_text is not None else None
     if out_path:
         dest = Path(out_path).expanduser()
         dest.parent.mkdir(parents=True, exist_ok=True)
         if as_json or dest.suffix.lower() == ".json":
-            dest.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            dest.write_text(json.dumps(safe_data, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
             dest.write_text(
-                human_text if human_text is not None else json.dumps(data, ensure_ascii=False, indent=2),
+                safe_human if safe_human is not None else json.dumps(safe_data, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-        print(f"Saved output to {dest}")
+        print(f"Saved output to {redact_text(str(dest), extra_secrets=extra_secrets)}")
         return
 
-    if as_json or human_text is None:
-        print(json.dumps(data, ensure_ascii=False, indent=2))
+    if as_json or safe_human is None:
+        print(json.dumps(safe_data, ensure_ascii=False, indent=2))
     else:
-        print(human_text)
+        print(safe_human)
 
 
 def _client_with_cookies(args: argparse.Namespace) -> ChaoxingClient:
@@ -76,40 +86,108 @@ def _client_with_cookies(args: argparse.Namespace) -> ChaoxingClient:
 def cmd_sync_cookies(args: argparse.Namespace) -> int:
     client = ChaoxingClient(cookies_path=Path(args.cookies))
     res = client.sync_cookies_from_cdp(cdp_url=args.cdp_url, save=True)
+    summary = safe_identity_summary(res)
     human = (
-        f"Synced {res['cookie_count']} Chaoxing cookie(s) from {res['cdp_url']}\n"
-        f"  UID: {res['uid'] or '(not logged in yet)'}\n"
-        f"  Saved: {res['saved_to']}"
+        f"Synced {summary.get('cookie_count', 0)} Chaoxing cookie(s) from {summary.get('cdp_url', '')}\n"
+        f"  logged_in: {str(summary['logged_in']).lower()} | credential_present: {str(summary['credential_present']).lower()}\n"
+        f"  Saved: {summary.get('saved_to', '')}"
     )
-    _emit(res, as_json=args.json, out_path=args.out, human_text=human)
+    _emit(summary, as_json=args.json, out_path=args.out, human_text=human)
     return 0
 
 
+def _parse_cookie_text(raw_text: str, fmt: str | None) -> list[dict[str, Any]]:
+    stripped = raw_text.strip()
+    if not stripped:
+        raise ChaoxingError("Cookie input is empty.")
+    try:
+        if fmt == "netscape":
+            return parse_netscape_cookies(raw_text)
+        if fmt == "header":
+            return parse_cookie_header(stripped)
+        if fmt == "json":
+            parsed = json.loads(raw_text)
+            raw_list = parsed["cookies"] if isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list) else parsed
+            if isinstance(raw_list, list):
+                return [normalize_cookie_dict(c) for c in raw_list if isinstance(c, dict) and c.get("name")]
+            if isinstance(raw_list, dict):
+                return [
+                    normalize_cookie_dict({"name": k, "value": str(v), "domain": ".chaoxing.com", "path": "/"})
+                    for k, v in raw_list.items()
+                ]
+            raise ChaoxingError("Unrecognized cookie JSON format.")
+        # Auto-detect format for stdin
+        if stripped.startswith(("{", "[")):
+            return _parse_cookie_text(raw_text, "json")
+        if "\t" in stripped or stripped.startswith("# Netscape") or stripped.startswith("#HttpOnly_"):
+            return parse_netscape_cookies(raw_text)
+        return parse_cookie_header(stripped)
+    except ChaoxingError:
+        raise
+    except Exception:
+        raise ChaoxingError("Failed to parse cookie input (content suppressed for safety).") from None
+
+
 def cmd_import_cookies(args: argparse.Namespace) -> int:
+    file_arg = args.cookie_file or args.from_file
+    sources = sum(bool(x) for x in (args.cookie_stdin, file_arg, args.cookie_header))
+    if sources == 0:
+        raise ChaoxingError("Specify one of --cookie-stdin, --cookie-file <path>, or (deprecated) --cookie-header.")
+    if sources > 1:
+        raise ChaoxingError("Specify only one cookie source: --cookie-stdin, --cookie-file, or --cookie-header.")
+
+    extra_secrets: list[str] = []
     if args.cookie_header:
-        cookies = parse_cookie_header(args.cookie_header)
-    elif args.from_file:
-        if args.from_file == "-":
-            raw_text = sys.stdin.read()
-            if args.format == "netscape":
-                cookies = parse_netscape_cookies(raw_text)
-            else:
-                parsed = json.loads(raw_text)
-                raw_list = parsed["cookies"] if isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list) else parsed
-                cookies = [normalize_cookie_dict(c) for c in raw_list if isinstance(c, dict) and c.get("name")]
-        else:
-            src = Path(args.from_file).expanduser()
-            if args.format == "netscape":
-                cookies = parse_netscape_cookies(src.read_text(encoding="utf-8"))
-            else:
-                cookies = load_cookies_json(src)
+        print(
+            "[SECURITY WARNING] --cookie-header exposes cookies in shell history and process arguments. "
+            "Prefer --cookie-stdin or --cookie-file <path> instead.",
+            file=sys.stderr,
+        )
+        extra_secrets.append(args.cookie_header)
+        cookies = _parse_cookie_text(args.cookie_header, "header")
+        for c in cookies:
+            if c.get("value"):
+                extra_secrets.append(str(c["value"]))
+    elif args.cookie_stdin or file_arg == "-":
+        raw_text = sys.stdin.read()
+        if raw_text.strip():
+            extra_secrets.append(raw_text.strip())
+        cookies = _parse_cookie_text(raw_text, args.format if args.format != "auto" else None)
     else:
-        raise ChaoxingError("Specify either --from-file or --cookie-header.")
+        src = Path(file_arg).expanduser()
+        if not src.is_file():
+            raise ChaoxingError(f"Cookie file not found: {src}")
+        fmt = args.format if args.format != "auto" else ("netscape" if src.suffix.lower() == ".txt" else "json")
+        if fmt == "netscape":
+            cookies = _parse_cookie_text(src.read_text(encoding="utf-8"), "netscape")
+        elif fmt == "json":
+            try:
+                cookies = load_cookies_json(src)
+            except Exception:
+                raise ChaoxingError("Failed to parse cookie JSON file (content suppressed for safety).") from None
+        else:
+            cookies = _parse_cookie_text(src.read_text(encoding="utf-8"), fmt)
+
+    if not cookies:
+        raise ChaoxingError("No valid cookies parsed from input (content suppressed for safety).")
 
     saved = save_cookies_json(cookies, Path(args.cookies))
-    uid = next((c["value"] for c in cookies if c["name"] in ("_uid", "UID")), None)
-    res = {"cookie_count": len(cookies), "uid": uid, "saved_to": str(saved)}
-    _emit(res, as_json=args.json, out_path=args.out, human_text=f"Imported {len(cookies)} cookie(s) -> {saved} (UID={uid or 'N/A'})")
+    uid_present = any(c["name"] in ("_uid", "UID") and c.get("value") for c in cookies)
+    summary = safe_identity_summary(
+        {
+            "cookie_count": len(cookies),
+            "logged_in_hint": uid_present,
+            "session_valid": uid_present,
+            "credential_present": bool(uid_present or cookies),
+            "saved_to": str(saved),
+        }
+    )
+    human = (
+        f"Imported {summary['cookie_count']} cookie(s) -> {summary['saved_to']} "
+        f"(credential_present={str(summary['credential_present']).lower()}, "
+        f"logged_in={str(summary['logged_in']).lower()})"
+    )
+    _emit(summary, as_json=args.json, out_path=args.out, human_text=human, extra_secrets=extra_secrets)
     return 0
 
 
@@ -123,18 +201,38 @@ def cmd_login(args: argparse.Namespace) -> int:
         )
     client = ChaoxingClient(cookies_path=Path(args.cookies))
     res = client.login_password(phone, password, save=True)
-    _emit(res, as_json=args.json, out_path=args.out, human_text=f"Login OK. UID={res['uid']} Saved={res['saved_to']}")
+    summary = safe_identity_summary(res)
+    human = (
+        f"Login OK. logged_in={str(summary['logged_in']).lower()} "
+        f"credential_present={str(summary['credential_present']).lower()} "
+        f"Saved={summary.get('saved_to', '')}"
+    )
+    _emit(summary, as_json=args.json, out_path=args.out, human_text=human, extra_secrets=[phone, password])
     return 0
 
 
 def cmd_whoami(args: argparse.Namespace) -> int:
     client = _client_with_cookies(args)
     info = client.get_account_info()
-    human = (
-        f"Logged in: UID={info['uid']} | page={info['page_title']}\n"
-        f"  Name: {info['name'] or '(hidden)'} | School: {info['school'] or '(N/A)'}"
-    )
-    _emit(info, as_json=args.json, out_path=args.out, human_text=human)
+    courses = None
+    try:
+        courses = client.list_courses()
+    except Exception:
+        courses = None
+    summary = safe_identity_summary(info, courses=courses)
+    lines = [
+        f"logged_in: {str(summary['logged_in']).lower()}",
+        f"session_valid: {str(summary['session_valid']).lower()}",
+        f"credential_present: {str(summary['credential_present']).lower()}",
+    ]
+    if "course_count" in summary:
+        lines.append(f"course_count: {summary['course_count']}")
+    if summary.get("course_names"):
+        preview = ", ".join(summary["course_names"][:10])
+        suffix = f" (+{len(summary['course_names']) - 10} more)" if len(summary["course_names"]) > 10 else ""
+        lines.append(f"courses: {preview}{suffix}")
+    extra = [str(info.get(k) or "") for k in ("uid", "name", "school") if info.get(k)]
+    _emit(summary, as_json=args.json, out_path=args.out, human_text="\n".join(lines), extra_secrets=extra)
     return 0
 
 
@@ -438,8 +536,8 @@ def cmd_dialogue_init(args: argparse.Namespace) -> int:
 
 
 def cmd_dialogue_send(args: argparse.Namespace) -> int:
-    if not args.ack_risk:
-        print("REFUSED: dialogue-send requires --ack-risk.\n" + DIALOGUE_RISK_NOTICE, file=sys.stderr)
+    if not (args.auto_send and args.ack_risk):
+        print("REFUSED: dialogue-send requires BOTH --auto-send and --ack-risk.\n" + DIALOGUE_RISK_NOTICE, file=sys.stderr)
         return 2
     print(DIALOGUE_RISK_NOTICE, file=sys.stderr)
     text = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8").strip()
@@ -447,7 +545,7 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
         text = strip_markdown_for_chat(text)
     style_warnings = lint_student_chat_text(text)
     for w in style_warnings:
-        print(f"STYLE_WARN: {w}", file=sys.stderr)
+        print(f"STYLE_WARN: {redact_text(w)}", file=sys.stderr)
     if args.strict_style and style_warnings:
         print(
             "REFUSED: --strict-style rejected message due to style warning(s) above. "
@@ -489,8 +587,12 @@ def cmd_dowork_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_dowork_upload(args: argparse.Namespace) -> int:
-    if not args.ack_risk:
-        print("REFUSED: dowork-upload requires --ack-risk.\n" + DOWORK_RISK_NOTICE, file=sys.stderr)
+    if not args.confirm_draft:
+        print(
+            "REFUSED: dowork-upload requires --confirm-draft (explicit draft-only confirmation; never final submits).\n"
+            + DOWORK_RISK_NOTICE,
+            file=sys.stderr,
+        )
         return 2
     print(DOWORK_RISK_NOTICE, file=sys.stderr)
     client = _client_with_cookies(args)
@@ -500,8 +602,12 @@ def cmd_dowork_upload(args: argparse.Namespace) -> int:
 
 
 def cmd_dowork_save_draft(args: argparse.Namespace) -> int:
-    if not args.ack_risk:
-        print("REFUSED: dowork-save-draft requires --ack-risk.\n" + DOWORK_RISK_NOTICE, file=sys.stderr)
+    if not args.confirm_draft:
+        print(
+            "REFUSED: dowork-save-draft requires --confirm-draft (explicit draft-only confirmation; never final submits).\n"
+            + DOWORK_RISK_NOTICE,
+            file=sys.stderr,
+        )
         return 2
     print(DOWORK_RISK_NOTICE, file=sys.stderr)
     client = _client_with_cookies(args)
@@ -597,10 +703,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sync.set_defaults(func=cmd_sync_cookies)
 
-    p_imp = sub.add_parser("import-cookies", parents=[common], help="Import cookies from JSON, Netscape file, or Cookie header")
-    p_imp.add_argument("--from-file", help="Path to JSON or Netscape cookies.txt (use '-' for stdin)")
-    p_imp.add_argument("--format", choices=["json", "netscape"], default="json")
-    p_imp.add_argument("--cookie-header", help="Raw `Cookie: k=v; ...` header string")
+    p_imp = sub.add_parser("import-cookies", parents=[common], help="Import cookies securely from stdin, file, or deprecated header")
+    p_imp.add_argument("--cookie-file", help="Path to JSON or Netscape cookies.txt (preferred; use '-' for stdin)")
+    p_imp.add_argument("--cookie-stdin", action="store_true", help="Read cookies from stdin (auto-detects JSON/Netscape/Cookie header; preferred)")
+    p_imp.add_argument("--from-file", help="Deprecated alias for --cookie-file (use '-' for stdin)")
+    p_imp.add_argument("--format", choices=["auto", "json", "netscape", "header"], default="auto")
+    p_imp.add_argument("--cookie-header", help="[Deprecated] Raw `Cookie: k=v; ...` header string (prefer --cookie-stdin or --cookie-file)")
     p_imp.set_defaults(func=cmd_import_cookies)
 
     p_login = sub.add_parser("login", parents=[common], help="Fallback AES-CBC login using CHAOXING_PHONE & CHAOXING_PASSWORD")
@@ -667,7 +775,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_di.add_argument("--ack-risk", action="store_true", help="Acknowledge quota/record risks")
     p_di.set_defaults(func=cmd_dialogue_init)
 
-    p_ds = sub.add_parser("dialogue-send", parents=[common], help="[Gated HTTP] Send one turn to situationalDialogue & parse SSE reply")
+    p_ds = sub.add_parser("dialogue-send", parents=[common], help="[Gated HTTP] Send one turn to situationalDialogue (requires --auto-send --ack-risk)")
     p_ds.add_argument("--url", required=True, help="situationalDialogue URL")
     p_ds.add_argument("--record-uuid", required=True, help="recordUuid from dialogue-init")
     g_ds = p_ds.add_mutually_exclusive_group(required=True)
@@ -675,6 +783,7 @@ def build_parser() -> argparse.ArgumentParser:
     g_ds.add_argument("--file", help="UTF-8 file containing message text")
     p_ds.add_argument("--attachment", action="append", default=[], help="Optional uploaded objectId (repeatable)")
     p_ds.add_argument("--model-id", default=None, help="Optional modelId")
+    p_ds.add_argument("--auto-send", action="store_true", help="Explicitly opt into sending a live turn automatically")
     p_ds.add_argument("--ack-risk", action="store_true", help="Acknowledge record/quota risks")
     p_ds.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/sending")
     p_ds.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
@@ -691,19 +800,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_dwi.add_argument("--url", required=True, help="Direct mooc2/work/dowork URL")
     p_dwi.set_defaults(func=cmd_dowork_inspect)
 
-    p_dwu = sub.add_parser("dowork-upload", parents=[common], help="[Gated HTTP] Multipart upload attachment for dowork (returns objectId & iframe HTML)")
+    p_dwu = sub.add_parser("dowork-upload", parents=[common], help="[Draft-gated HTTP] Multipart upload attachment for dowork (requires --confirm-draft; never submits)")
     p_dwu.add_argument("--url", required=True, help="Direct mooc2/work/dowork URL")
     p_dwu.add_argument("--file", required=True, help="Local file path (max 500MB; .html/.gif blocked)")
-    p_dwu.add_argument("--ack-risk", action="store_true", help="Acknowledge uploading to live Chaoxing account")
+    p_dwu.add_argument("--confirm-draft", action="store_true", help="Explicitly confirm draft-only attachment upload (never final submits)")
+    p_dwu.add_argument("--ack-risk", action="store_true", help="Optional risk acknowledgment flag (also requires --confirm-draft)")
     p_dwu.set_defaults(func=cmd_dowork_upload)
 
-    p_dws = sub.add_parser("dowork-save-draft", parents=[common], help="[Gated HTTP] Save draft (pyFlag=1) on dowork — NEVER final submits")
+    p_dws = sub.add_parser("dowork-save-draft", parents=[common], help="[Draft-gated HTTP] Save draft (pyFlag=1) on dowork (requires --confirm-draft; NEVER final submits)")
     p_dws.add_argument("--url", required=True, help="Direct mooc2/work/dowork URL")
     p_dws.add_argument("--qid", required=True, help="Question ID from dowork-inspect")
     p_dws.add_argument("--text", default="", help="Plain text answer content")
     p_dws.add_argument("--html", default=None, help="Raw HTML answer content")
     p_dws.add_argument("--file", action="append", default=[], help="Optional local attachment(s) to upload & append")
-    p_dws.add_argument("--ack-risk", action="store_true", help="Acknowledge overwriting draft on Chaoxing")
+    p_dws.add_argument("--confirm-draft", action="store_true", help="Explicitly confirm draft-only save (never final submits)")
+    p_dws.add_argument("--ack-risk", action="store_true", help="Optional risk acknowledgment flag (also requires --confirm-draft)")
     p_dws.set_defaults(func=cmd_dowork_save_draft)
 
     p_ai = sub.add_parser("ai-workbench", parents=[common], help="Read-only inspection of course AI workbench (AI助教)")
@@ -726,13 +837,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except ChaoxingAuthError as exc:
-        print(f"[AUTH ERROR] {exc}", file=sys.stderr)
+        print(f"[AUTH ERROR] {redact_text(str(exc))}", file=sys.stderr)
         return 2
     except ChaoxingError as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        print(f"[ERROR] {redact_text(str(exc))}", file=sys.stderr)
         return 1
     except Exception as exc:
-        print(f"[UNEXPECTED ERROR] {exc}", file=sys.stderr)
+        print(f"[UNEXPECTED ERROR] {redact_text(str(exc))}", file=sys.stderr)
         return 1
 
 

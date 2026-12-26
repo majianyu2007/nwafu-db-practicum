@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -31,6 +32,7 @@ LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CORE_REPO_FILES = (
     "SKILL.md",
     "README.md",
+    "config/course.yaml",
     "scripts/browser/cdp_client.py",
     "scripts/browser/launch_managed_browser.py",
     "scripts/browser/launch_managed_browser.sh",
@@ -55,6 +57,7 @@ CORE_REPO_FILES = (
     "templates/typst/starter.typ",
     "references/install.md",
     "references/workspace.md",
+    "references/orchestration.md",
     "references/kb/README.md",
     "references/practicum-requirements/README.md",
     "references/official-docs/README.md",
@@ -75,6 +78,18 @@ OPTIONAL_MODULES = (
     ("qa", "scripts/qa"),
     ("render", "scripts/render"),
     ("ppt", "scripts/ppt"),
+)
+
+EXPECTED_SCHEMAS = (
+    "practicum.schema.json",
+    "tfd.schema.json",
+    "dfd.schema.json",
+    "er.schema.json",
+    "dd.schema.json",
+    "relations.schema.json",
+    "deck.schema.json",
+    "project-facts.schema.json",
+    "build-manifest.schema.json",
 )
 
 HARNESS_REL_PATHS = (
@@ -684,10 +699,130 @@ def check_installations(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def check_course_config(repo_root: Path) -> dict[str, Any]:
+    cfg_path = repo_root / "config" / "course.yaml"
+    if not cfg_path.is_file():
+        return {
+            "name": "course_config",
+            "required": True,
+            "status": "fail",
+            "summary": "Missing config/course.yaml",
+            "details": {"path": "config/course.yaml", "exists": False},
+            "hint": "Restore config/course.yaml (single source of truth for course parameters and weights).",
+        }
+
+    text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    required_sections = ("course:", "database:", "requirements:", "assessment:", "authority_order:")
+    missing_sections = [s.rstrip(":") for s in required_sections if not re.search(rf"^{re.escape(s)}", text, re.M)]
+
+    weight_keys = ("report_and_implementation", "presentation", "chaoxing", "attendance")
+    weights: dict[str, int] = {}
+    for k in weight_keys:
+        m = re.search(rf"^\s+{k}:\s*(\d+)\s*$", text, re.M)
+        if m:
+            weights[k] = int(m.group(1))
+    weight_sum = sum(weights.values()) if len(weights) == len(weight_keys) else None
+
+    if missing_sections:
+        status = "fail"
+        summary = f"config/course.yaml missing section(s): {', '.join(missing_sections)}"
+        hint = "Ensure config/course.yaml defines course, database, requirements, assessment, and authority_order."
+    elif weight_sum != 100:
+        status = "fail"
+        summary = f"config/course.yaml assessment weights invalid (sum={weight_sum}, expected 100)"
+        hint = "Check assessment.weights in config/course.yaml so report+presentation+chaoxing+attendance = 100."
+    else:
+        status = "ok"
+        summary = f"config/course.yaml valid (weights sum=100: {weights})"
+        hint = None
+
+    return {
+        "name": "course_config",
+        "required": True,
+        "status": status,
+        "summary": summary,
+        "details": {
+            "path": "config/course.yaml",
+            "exists": True,
+            "missing_sections": missing_sections,
+            "weights": weights,
+            "weight_sum": weight_sum,
+        },
+        "hint": hint,
+    }
+
+
+def check_schemas(repo_root: Path) -> dict[str, Any]:
+    schemas_dir = repo_root / "schemas"
+    if not schemas_dir.is_dir():
+        return {
+            "name": "schemas",
+            "required": True,
+            "status": "fail",
+            "summary": "Missing schemas/ directory (0/9 schema files)",
+            "details": {
+                "path": "schemas/",
+                "exists": False,
+                "expected": len(EXPECTED_SCHEMAS),
+                "missing": list(EXPECTED_SCHEMAS),
+                "invalid": [],
+            },
+            "hint": "Ensure all 9 JSON Schema files exist under schemas/.",
+        }
+
+    missing: list[str] = []
+    invalid: list[str] = []
+    valid_count = 0
+    for name in EXPECTED_SCHEMAS:
+        p = schemas_dir / name
+        if not p.is_file():
+            missing.append(name)
+            continue
+        try:
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict):
+                invalid.append(f"{name}: top-level must be object")
+            else:
+                valid_count += 1
+        except (OSError, json.JSONDecodeError) as exc:
+            invalid.append(f"{name}: {exc}")
+
+    ok = not missing and not invalid
+    if ok:
+        summary = f"JSON Schemas complete & valid ({valid_count}/{len(EXPECTED_SCHEMAS)})"
+        hint = None
+    else:
+        parts = []
+        if missing:
+            parts.append(f"missing {len(missing)}: {', '.join(missing[:4])}" + ("..." if len(missing) > 4 else ""))
+        if invalid:
+            parts.append(f"invalid {len(invalid)}: {invalid[0]}")
+        summary = f"JSON Schemas incomplete ({valid_count}/{len(EXPECTED_SCHEMAS)}; {'; '.join(parts)})"
+        hint = "Restore or fix missing/invalid *.schema.json files under schemas/."
+
+    return {
+        "name": "schemas",
+        "required": True,
+        "status": "ok" if ok else "fail",
+        "summary": summary,
+        "details": {
+            "path": "schemas/",
+            "exists": True,
+            "expected": len(EXPECTED_SCHEMAS),
+            "valid_count": valid_count,
+            "missing": missing,
+            "invalid": invalid,
+        },
+        "hint": hint,
+    }
+
+
 def run_checks(repo_root: Path, skip_network: bool = False) -> dict[str, Any]:
     checks = [
         check_python(),
         check_repo(repo_root),
+        check_course_config(repo_root),
+        check_schemas(repo_root),
         check_browser(skip_network=skip_network),
         check_chaoxing_cookies(),
         check_typst(),
@@ -695,11 +830,19 @@ def run_checks(repo_root: Path, skip_network: bool = False) -> dict[str, Any]:
         check_installations(repo_root),
     ]
     core_ready = all(c["status"] == "ok" for c in checks if c["required"])
+    optional_checks = [c for c in checks if not c["required"]]
+    optional_warnings = sum(1 for c in optional_checks if c["status"] == "warn")
+    optional_missing_tools = [
+        c["name"] for c in optional_checks if c["name"] in {"typst", "browser"} and c["status"] != "ok"
+    ]
+    optional_ready = optional_warnings == 0 and not optional_missing_tools
     warnings = sum(1 for c in checks if c["status"] == "warn")
     failures = sum(1 for c in checks if c["status"] == "fail")
     return {
         "skill": SKILL_NAME,
         "core_ready": core_ready,
+        "optional_ready": optional_ready,
+        "optional_missing_tools": optional_missing_tools,
         "failures": failures,
         "warnings": warnings,
         "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -713,18 +856,29 @@ def render_text(report: dict[str, Any]) -> str:
         f"{report['skill']} doctor",
         "-" * 60,
     ]
-    for c in report["checks"]:
-        tag = tag_map.get(c["status"], "[INFO]")
-        lines.append(f"{tag} {c['name']:<17} {c['summary']}")
-        if c["name"] == "installations":
-            for t in c["details"]["targets"]:
-                if t["state"] != "absent":
-                    extra = f" -> {t['link_target']}" if t.get("link_target") else ""
-                    lines.append(f"       - {t['harness']}: {t['state']} ({t['path']}{extra})")
-        if c.get("hint"):
-            lines.append(f"       hint: {c['hint']}")
+    for group_title, is_req in (("Required (core runtime & specs):", True), ("Optional (PDF / browser / Chaoxing / integrations):", False)):
+        lines.append(group_title)
+        for c in report["checks"]:
+            if bool(c.get("required")) != is_req:
+                continue
+            tag = tag_map.get(c["status"], "[INFO]")
+            role = "[REQ]" if is_req else "[OPT]"
+            lines.append(f"  {tag} {role} {c['name']:<17} {c['summary']}")
+            if c["name"] == "installations":
+                for t in c["details"]["targets"]:
+                    if t["state"] != "absent":
+                        extra = f" -> {t['link_target']}" if t.get("link_target") else ""
+                        lines.append(f"               - {t['harness']}: {t['state']} ({t['path']}{extra})")
+            if c.get("hint"):
+                lines.append(f"               hint: {c['hint']}")
     lines.append("-" * 60)
-    verdict = "READY (core runtime OK)" if report["core_ready"] else "NOT READY (core check failed)"
+    if not report["core_ready"]:
+        verdict = "NOT READY (required check failed)"
+    elif report.get("optional_ready"):
+        verdict = "READY (all required & optional tools OK)"
+    else:
+        missing = ", ".join(report.get("optional_missing_tools") or []) or "see warnings"
+        verdict = f"PARTIAL (core ready; optional unavailable/warn: {missing})"
     lines.append(
         f"Result: {verdict} | failures={report['failures']}, warnings={report['warnings']}"
     )

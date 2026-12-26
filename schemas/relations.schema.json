@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nwafu-db-practicum.local/schemas/relations.schema.json",
+  "title": "NWAFU Relation Schemas & Functional Dependencies Spec",
+  "description": "Schema for relations.json defining relational schemas, keys, columns metadata, and FDs.",
+  "type": "object",
+  "required": ["relations"],
+  "properties": {
+    "title": { "type": "string" },
+    "relations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/relation" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "fk": {
+      "type": "object",
+      "required": ["columns", "ref_table", "ref_columns"],
+      "properties": {
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "ref_table": { "type": "string", "minLength": 1 },
+        "ref_columns": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "on_delete": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "fd": {
+      "type": "object",
+      "required": ["lhs", "rhs"],
+      "properties": {
+        "lhs": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "rhs": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "additionalProperties": true
+    },
+    "colMeta": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "column": { "type": "string", "minLength": 1 },
+        "type": { "type": "string" },
+        "nullable": { "type": "boolean" },
+        "not_null": { "type": "boolean" },
+        "constraints": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "description": { "type": "string" },
+        "meaning": { "type": "string" },
+        "comment": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "relation": {
+      "type": "object",
+      "required": ["name", "attributes", "primary_key"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "comment": { "type": "string" },
+        "description": { "type": "string" },
+        "source_er": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            }
+          ]
+        },
+        "attributes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              { "$ref": "#/$defs/colMeta" }
+            ]
+          }
+        },
+        "primary_key": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "unique_keys": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          }
+        },
+        "foreign_keys": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/fk" }
+        },
+        "functional_dependencies": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/fd" }
+        },
+        "columns": {
+          "oneOf": [
+            { "type": "array", "items": { "$ref": "#/$defs/colMeta" } },
+            { "type": "object" }
+          ]
+        },
+        "column_meta": {
+          "oneOf": [
+            { "type": "array", "items": { "$ref": "#/$defs/colMeta" } },
+            { "type": "object" }
+          ]
+        },
+        "attributes_meta": {
+          "oneOf": [
+            { "type": "array", "items": { "$ref": "#/$defs/colMeta" } },
+            { "type": "object" }
+          ]
+        },
+        "column_defs": {
+          "oneOf": [
+            { "type": "array", "items": { "$ref": "#/$defs/colMeta" } },
+            { "type": "object" }
+          ]
+        },
+        "column_constraints": { "type": "object" },
+        "column_descriptions": { "type": "object" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

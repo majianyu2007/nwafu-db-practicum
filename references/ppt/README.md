@@ -52,8 +52,8 @@
 
 正文与**演讲备注双端**均扫描，命中以下任一项直接以 `high` 阻断退出：
 - **只讲你的系统业务与数据库设计，绝不汇报“怎么画图/怎么导出/怎么排版”**：严禁在答辩页面或讲稿中吹嘘双竖线重复存储、减少跨线交叉、画图规范、同源字典、导出五表 Excel、双编码/GBK 镜像或三线表排版；改讲真实业务流程、实体关系、范式分解及 SQL/触发器/视图实现。
-- **内部工具/脚本泄漏**：`.py`、`.json`、`check_artifacts`、`package_sql`、`validate_oracle`、`render_tables`、`generate_edraw`、`build_pptx`、`practicum.py`、`search_kb`、`SSOT`、`Typst`、`qu-ai-wei`、`Skill`、`Agent`。
-- **页面元信息垃圾**：`建议用时`、`本页要点`、`待补截图`、`占位`、`微调间距`、`TODO`、`连库实跑`、`可换/替换截图提示`。
+- **内部工具/脚本泄漏（上下文感知）**：`.py`、`.json`、`check_artifacts`、`package_sql`、`validate_oracle`、`render_tables`、`generate_edraw`、`build_pptx`、`practicum.py`、`search_kb`、`SSOT`、`Typst 编译`、`qu-ai-wei`、`AI Agent Skill`、`本 Skill`（不误伤“智能 Agent 服务管理”“学生技能 Skill 认证”等正常业务语境）。
+- **页面元信息垃圾（上下文感知）**：`建议用时`、`本页要点`、`待补截图`、`此处占位`、`占位图`、`微调间距`、`[TODO]`/`TODO:`、`连库实跑`、`可换/替换截图提示`（不误伤“待办 TODO 状态”“图书馆座位占位预约”等正常业务语境）。
 - **前台小抄阻断（`slide_qa_cheatsheet`，仅扫画面不扫备注）**：`常见提问`、`提问准备`、`追问准备`、`Q/A`、`Q&A`。
 - **画稿/讲稿数字一致性（`slide_note_number_mismatch`）**：同一页画面与演讲备注对`数据存储`/`实体`/`联系`/`数据流`/`数据表`/`视图`/`索引`/`触发器`/`存储过程`的数量不一致直接阻断。
 - **制图/导出元夸耀（`meta_craft_brag`）**：`减少跨线交叉`、`双竖线`、`画图规范`、`同源一致`、`同源字典`、`导出五表`、`五表 Excel`、`双编码`、`GBK 镜像`、`三线表排版`。

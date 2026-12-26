@@ -39,6 +39,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $SkillName = 'nwafu-db-practicum'
+$ManagedMarker = '.nwafu-db-practicum-managed'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = (Resolve-Path (Join-Path $ScriptDir '..')).Path
 
@@ -154,6 +155,51 @@ function Test-VerifiedSkillDir {
     return [bool]$match
 }
 
+function Test-ManagedSkillDir {
+    param([string]$DirPath)
+    if (-not (Test-VerifiedSkillDir $DirPath)) { return $false }
+    $markerFile = Join-Path $DirPath $ManagedMarker
+    if (-not (Test-Path -LiteralPath $markerFile -PathType Leaf)) { return $false }
+    if (Test-ReparsePoint $markerFile) { return $false }
+    $match = Select-String -LiteralPath $markerFile -Pattern '^skill=nwafu-db-practicum$' -Quiet
+    return [bool]$match
+}
+
+function Get-SkillVersion {
+    $gitDir = Join-Path $RepoRoot '.git'
+    if (Test-Path -LiteralPath $gitDir) {
+        $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+        if ($gitCmd) {
+            try {
+                $rev = (& $gitCmd.Source -C $RepoRoot rev-parse --short HEAD 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $rev) {
+                    return ([string]$rev).Trim()
+                }
+            } catch {
+            }
+        }
+    }
+    return 'unknown'
+}
+
+function Write-ManagedMarker {
+    param(
+        [string]$DestDir,
+        [string]$Mode = 'copy'
+    )
+    $markerFile = Join-Path $DestDir $ManagedMarker
+    $ver = Get-SkillVersion
+    $ts = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $lines = @(
+        "skill=$SkillName",
+        'managed_by=install.ps1',
+        "install_mode=$Mode",
+        "version=$ver",
+        "installed_at=$ts"
+    )
+    Set-Content -LiteralPath $markerFile -Value ($lines -join "`n") -Encoding UTF8
+}
+
 function Test-SamePath {
     param([string]$A, [string]$B)
     $fullA = [System.IO.Path]::GetFullPath($A).TrimEnd('\', '/')
@@ -172,7 +218,8 @@ function Copy-SkillTree {
     $excludePatterns = @(
         '*.pyc', '*.pyo', '*.pyd', '.DS_Store', '._*', '.env', '.env.*',
         '*cookies*.json', '*session*.json', 'browser-state.json',
-        '*.cookies', '*.pdf', '*.log', '*.tmp', '*.bak', '*.swp', '*.swo'
+        '*.cookies', '*.pdf', '*.log', '*.tmp', '*.bak', '*.swp', '*.swo',
+        '.nwafu-db-practicum-managed'
     )
 
     $srcFull = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')
@@ -275,7 +322,7 @@ function Install-One {
 
     if ((Test-SamePath $Dest $RepoRoot) -and (-not (Test-ReparsePoint $Dest))) {
         Write-Warning "Target is the repository root itself ($displayDest); skipping."
-        return
+        return $false
     }
 
     if (Test-Path -LiteralPath $Dest) {
@@ -287,7 +334,11 @@ function Install-One {
             }
             if ((-not $Copy) -and $existingTarget -and (Test-SamePath $existingTarget $RepoRoot)) {
                 Write-Host "Already linked: $displayDest -> $displayRepo"
-                return
+                return $true
+            }
+            if (-not ($existingTarget -and (Test-SamePath $existingTarget $RepoRoot))) {
+                Write-Warning "Existing link/junction at $displayDest does not point to this repository ($displayRepo); refusing to overwrite. Please inspect and remove it manually."
+                return $false
             }
             if ($DryRun) {
                 Write-Host "[dry-run] Would replace existing link/junction: $displayDest"
@@ -297,32 +348,36 @@ function Install-One {
         } elseif (Test-Path -LiteralPath $Dest -PathType Container) {
             if (Test-VerifiedSkillDir $Dest) {
                 if ($Copy) {
+                    if (-not (Test-ManagedSkillDir $Dest)) {
+                        Write-Warning "Refusing to overwrite $displayDest`: missing ownership marker '$ManagedMarker'. Please verify local changes manually and remove or back up the directory before re-running -Copy."
+                        return $false
+                    }
                     if ($DryRun) {
-                        Write-Host "[dry-run] Would refresh existing copy: $displayDest"
-                        return
+                        Write-Host "[dry-run] Would refresh existing managed copy: $displayDest"
+                        return $true
                     }
                     Remove-Item -LiteralPath $Dest -Recurse -Force
                 } else {
                     Write-Warning "Existing directory found at $displayDest (not a link); refusing to overwrite. Remove it or pass -Copy."
-                    return
+                    return $true
                 }
             } else {
                 Write-Warning "Non-matching directory exists at $displayDest; refusing to overwrite."
-                return
+                return $false
             }
         } else {
             Write-Warning "Existing file conflicts with $displayDest; refusing to overwrite."
-            return
+            return $false
         }
     }
 
     if ($DryRun) {
         if ($Copy) {
-            Write-Host "[dry-run] Would copy $displayRepo -> $displayDest"
+            Write-Host "[dry-run] Would copy $displayRepo -> $displayDest (with $ManagedMarker)"
         } else {
             Write-Host "[dry-run] Would create junction $displayDest -> $displayRepo (fallback: copy)"
         }
-        return
+        return $true
     }
 
     if (-not (Test-Path -LiteralPath $parentDir)) {
@@ -331,60 +386,85 @@ function Install-One {
 
     if ($Copy) {
         Copy-SkillTree -SourceDir $RepoRoot -DestDir $Dest
-        Write-Host "Copied: $displayRepo -> $displayDest"
-        return
+        Write-ManagedMarker -DestDir $Dest -Mode 'copy'
+        Write-Host "Copied: $displayRepo -> $displayDest (marker: $ManagedMarker)"
+        return $true
     }
 
     try {
         New-Item -ItemType Junction -Path $Dest -Target $RepoRoot -ErrorAction Stop | Out-Null
         Write-Host "Junction created: $displayDest -> $displayRepo"
+        return $true
     } catch {
         Write-Warning "Directory Junction failed ($($_.Exception.Message)). Falling back to copy mode."
         if (Test-Path -LiteralPath $Dest) {
-            Remove-Item -LiteralPath $Dest -Recurse -Force
+            if (Test-ManagedSkillDir $Dest) {
+                Remove-Item -LiteralPath $Dest -Recurse -Force
+            } else {
+                Write-Warning "Refusing to remove existing unmanaged directory at $displayDest during fallback."
+                return $false
+            }
         }
         Copy-SkillTree -SourceDir $RepoRoot -DestDir $Dest
-        Write-Host "Copied (fallback): $displayRepo -> $displayDest"
+        Write-ManagedMarker -DestDir $Dest -Mode 'copy-fallback'
+        Write-Host "Copied (fallback): $displayRepo -> $displayDest (marker: $ManagedMarker)"
+        return $true
     }
 }
 
 function Uninstall-One {
     param([string]$Dest)
     $displayDest = Format-DisplayPath $Dest
+    $displayRepo = Format-DisplayPath $RepoRoot
 
     if ((Test-SamePath $Dest $RepoRoot) -and (-not (Test-ReparsePoint $Dest))) {
         Write-Warning "Refusing to uninstall repository root itself: $displayDest"
-        return
+        return $false
     }
 
     if (-not (Test-Path -LiteralPath $Dest)) {
         Write-Host "Not installed: $displayDest"
-        return
+        return $true
     }
 
     if (Test-ReparsePoint $Dest) {
+        $item = Get-Item -LiteralPath $Dest -Force
+        $existingTarget = $null
+        if ($item.Target) {
+            if ($item.Target -is [array]) { $existingTarget = $item.Target[0] } else { $existingTarget = [string]$item.Target }
+        }
+        if (-not ($existingTarget -and (Test-SamePath $existingTarget $RepoRoot))) {
+            Write-Warning "Refusing to remove link/junction $displayDest`: target does not match this repository ($displayRepo). Please inspect manually."
+            return $false
+        }
         if ($DryRun) {
             Write-Host "[dry-run] Would remove link/junction: $displayDest"
         } else {
             Remove-ReparsePointSafely $Dest
             Write-Host "Removed link/junction: $displayDest"
         }
-        return
+        return $true
     }
 
     if (Test-Path -LiteralPath $Dest -PathType Container) {
-        if (Test-VerifiedSkillDir $Dest) {
+        if (Test-ManagedSkillDir $Dest) {
             if ($DryRun) {
-                Write-Host "[dry-run] Would remove copied skill directory: $displayDest"
+                Write-Host "[dry-run] Would remove managed copied skill directory: $displayDest"
             } else {
                 Remove-Item -LiteralPath $Dest -Recurse -Force
                 Write-Host "Removed directory: $displayDest"
             }
+            return $true
+        } elseif (Test-VerifiedSkillDir $Dest) {
+            Write-Warning "Refusing to remove $displayDest`: missing ownership marker '$ManagedMarker'. Please verify any local modifications manually before deleting."
+            return $false
         } else {
             Write-Warning "Directory at $displayDest does not appear to be $SkillName; skipping."
+            return $false
         }
     } else {
         Write-Warning "File at $displayDest is not a directory/junction; skipping."
+        return $false
     }
 }
 
@@ -419,12 +499,17 @@ if ((-not $Uninstall) -and (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'S
     throw "SKILL.md not found in repository root: $(Format-DisplayPath $RepoRoot)"
 }
 
+$AnyFailed = $false
 foreach ($t in $Targets) {
     if ($Uninstall) {
-        Uninstall-One -Dest $t
+        if (-not (Uninstall-One -Dest $t)) { $AnyFailed = $true }
     } else {
-        Install-One -Dest $t
+        if (-not (Install-One -Dest $t)) { $AnyFailed = $true }
     }
+}
+
+if ($AnyFailed) {
+    exit 1
 }
 
 if ((-not $Uninstall) -and (-not $SkipDoctor)) {

@@ -2,16 +2,24 @@
 
 BM25 检索引擎，按切片精准召回规范、课堂笔记与第 6 版教材并返回紧凑引用。
 
-## 一、层级与权重
+## 一、层级、权重与检索元数据
 
-| 层级 | 默认启用 | 权重 | 来源 |
-|---|---:|---:|---|
-| `p0`（`official`） | 是 | `1.45×` | `references/practicum-requirements/README.md`、`references/official-docs/*.md` |
-| `p1`（`notes`） | 是 | `1.25×` | `references/course-notes/README.md`（§3 口径 `1.32×`）与 18 篇课堂笔记（跳过 `00-课堂笔记索引.md`） |
-| `p2`（`textbook`） | 是 | `1.00×` | `references/textbook/chapters/*.md`（逐页锚定 `book p.M`；前置目录 `0.55×`） |
-| `ops` | 否（`--include-ops`） | `0.90×` | `edraw`、`oracle`、`qa`、`typst`、`ppt`、`qu-ai-wei`、`chaoxing-api`、`browser`、`render`、`install.md`、`workspace.md` |
+| 层级 | 默认启用 | 权重 | `source_type` | `authority_tier` | 来源 |
+|---|---:|---:|---|---|---|
+| `p0`（`official`） | 是 | `1.45×` | `practicum_requirement` / `official_doc` / `official_video` | `p0_official` | `references/practicum-requirements/README.md`、`references/official-docs/*.md` |
+| `p1`（`notes`） | 是 | `1.25×` | `course_note_ssot` / `course_note` | `p1_course_note` | `references/course-notes/README.md`（§3 口径 `1.32×`）与 18 篇课堂笔记（跳过 `00-课堂笔记索引.md`） |
+| `p2`（`textbook`） | 是 | `1.00×` | `textbook` | `p2_textbook` | `references/textbook/chapters/*.md`（逐页锚定 `book p.M`；前置目录 `0.55×`） |
+| `ops` | 否（`--include-ops`） | `0.90×` | `ops_reference` | `ops_tool` | `edraw`、`oracle`、`qa`、`typst`、`ppt`、`qu-ai-wei`、`chaoxing-api`、`browser`、`render`、`install.md`、`workspace.md` |
 
-## 二、检索命令
+每条检索命中额外返回权威性元数据：`source_type`、`authority_tier`、`scope`（适用范围）、`updated_or_edition`（更新日期或版次）。
+
+**冲突覆盖顺序**：`用户提供的最新教师通知 > config/course.yaml 与内置官方要求（p0）> 课堂笔记（p1）> 教材（p2）`；工作区真实文件优先于内置样例。如教师有最新变更通知，以最新通知为准。
+
+## 二、分级检索策略与命令
+
+- **必检**：老师提交要求、每表行数、阶段硬红线、课堂 Oracle 规范。
+- **按需检索**：3NF 范式/关系理论、E-R 规范、`exp`/`imp` 导入导出细节。
+- **免检**：JSON 语法修复、PPT 字号/标题调整、局部脚本排错、翻译/润色。同一任务内复用已检索依据。
 
 **不要整篇读取 `references/course-notes/` 或 `references/textbook/chapters/`**，优先使用：
 
@@ -47,4 +55,4 @@ python3 scripts/kb/search_kb.py --rebuild --stats
 - 课堂笔记：`课堂笔记 第11周 · 3NF与模式分解 (references/course-notes/数据库原理与应用/<file>.md#L58-L76)`
 - 教材章节：`《数据库系统概论（第6版）》Ch06 p.186 (references/textbook/chapters/ch06-关系数据理论.md#L120-L138)`
 
-口径优先级：`p0` > `p1` > `p2`。
+口径优先级：`最新教师通知 > config/course.yaml 与 p0 > p1 > p2`（如教师有最新变更通知，以最新通知为准）。

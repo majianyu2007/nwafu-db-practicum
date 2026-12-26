@@ -19,8 +19,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from package_sql import init_bundle, package_from_dir
-from validate_oracle_sql import validate_paths
+from package_sql import _classify_file, init_bundle, package_from_dir
+from validate_oracle_sql import RULE_CATEGORIES, VALID_RULE_CATEGORIES, validate_paths
 
 VALIDATOR = SCRIPT_DIR / "validate_oracle_sql.py"
 PACKAGER = SCRIPT_DIR / "package_sql.py"
@@ -42,18 +42,29 @@ class TestOracleValidatorPositive(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "bundle"
             files = init_bundle(out_dir, "orcl", "campus.dmp")
-            self.assertEqual(len(files), 8)
-            expected = {
+            # 9 files inside UTF8/ + 1 sql_manifest.json at bundle root
+            self.assertEqual(len(files), 10)
+            utf8_dir = out_dir / "UTF8"
+            self.assertTrue(utf8_dir.is_dir())
+            self.assertFalse((out_dir / "GBK").exists())
+            expected_variant = {
                 "01_schema.sql",
                 "02_data.sql",
                 "03_objects.sql",
                 "04_verify.sql",
                 "run_all.sql",
+                "run_all.bat",
                 "run_windows_sqlplus.bat",
                 "exp_backup.bat",
                 "imp_restore.bat",
             }
-            self.assertEqual({Path(f).name for f in files}, expected)
+            self.assertEqual({p.name for p in utf8_dir.iterdir()}, expected_variant)
+            self.assertTrue((out_dir / "sql_manifest.json").is_file())
+            manifest = json.loads((out_dir / "sql_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["encoding_mode"], "utf8")
+            self.assertIn("generated_at", manifest)
+            self.assertIn("src_hashes", manifest)
+            self.assertIn("UTF8/01_schema.sql", manifest["dist_files"])
 
             # Validate CLI with --strict and --json
             proc = subprocess.run(
@@ -66,25 +77,46 @@ class TestOracleValidatorPositive(unittest.TestCase):
             data = json.loads(proc.stdout)
             self.assertEqual(data["summary"]["error_count"], 0)
             self.assertEqual(data["summary"]["warning_count"], 0)
+            self.assertEqual(data["summary"]["encoding_mode"], "utf8")
             self.assertEqual(data["summary"]["row_counts"]["LAB_EQUIPMENT"], 10)
             self.assertEqual(data["summary"]["row_counts"]["LAB_LOAN"], 10)
             self.assertEqual(data["summary"]["missing_categories"], [])
 
-            # Check run_all.sql and Windows .bat templates
-            run_all = (out_dir / "run_all.sql").read_text(encoding="utf-8")
-            for needle in ("SET DEFINE OFF", "SET SERVEROUTPUT ON", "SPOOL", "@01_schema.sql", "@04_verify.sql", "SHOW ERRORS", "NLS_LANG"):
+            # Check run_all.sql hardening (#16) and Windows .bat safe interactive templates
+            run_all = (utf8_dir / "run_all.sql").read_text(encoding="utf-8")
+            for needle in (
+                "WHENEVER OSERROR EXIT FAILURE",
+                "WHENEVER SQLERROR EXIT SQL.SQLCODE",
+                "SET DEFINE OFF",
+                "SET SERVEROUTPUT ON",
+                "SPOOL",
+                "@01_schema.sql",
+                "@04_verify.sql",
+                "SHOW ERRORS",
+                "NLS_LANG",
+                "user_objects",
+                "status <> 'VALID'",
+                "user_errors",
+            ):
                 self.assertIn(needle, run_all)
-            for bat_name in ("run_windows_sqlplus.bat", "exp_backup.bat", "imp_restore.bat"):
-                raw_bat = (out_dir / bat_name).read_bytes()
+            for bat_name in ("run_all.bat", "run_windows_sqlplus.bat", "exp_backup.bat", "imp_restore.bat"):
+                raw_bat = (utf8_dir / bat_name).read_bytes()
                 bat_text = raw_bat.decode("ascii")
                 self.assertIn(b"\r\n", raw_bat)
                 self.assertNotIn(b"\n", raw_bat.replace(b"\r\n", b""))
                 self.assertIn("chcp 65001 >nul", bat_text)
-                self.assertIn("set NLS_LANG=SIMPLIFIED CHINESE_CHINA.AL32UTF8", bat_text)
-                self.assertIn("<user>/<pass>@orcl", bat_text)
-            exp_bat = (out_dir / "exp_backup.bat").read_text(encoding="ascii")
-            imp_bat = (out_dir / "imp_restore.bat").read_text(encoding="ascii")
-            self.assertIn("owner=<user>", exp_bat)
+                self.assertIn('set "NLS_LANG=SIMPLIFIED CHINESE_CHINA.AL32UTF8"', bat_text)
+                self.assertNotIn("<user>", bat_text)
+                self.assertNotIn("<pass>", bat_text)
+                self.assertIn("set /p DB_USER=", bat_text)
+                self.assertIn("set /p DB_CONN=", bat_text)
+                self.assertIn("exit /b %RC%", bat_text)
+            run_bat = (utf8_dir / "run_all.bat").read_text(encoding="ascii")
+            self.assertIn("sqlplus /nolog", run_bat)
+            self.assertIn("CONNECT %DB_USER%@%DB_CONN%", run_bat)
+            exp_bat = (utf8_dir / "exp_backup.bat").read_text(encoding="ascii")
+            imp_bat = (utf8_dir / "imp_restore.bat").read_text(encoding="ascii")
+            self.assertIn('owner="%DB_USER%"', exp_bat)
             self.assertIn("full=y ignore=y", imp_bat)
 
     def test_insert_all_row_counting(self) -> None:
@@ -371,11 +403,12 @@ class TestOraclePackager(unittest.TestCase):
             src = base / "src"
             # Generate valid SQL via init_bundle, copy into custom-named files
             init_bundle(base / "seed", "orcl", "x.dmp")
+            seed_dir = base / "seed" / "UTF8"
             src.mkdir()
-            (src / "tables_def.sql").write_text((base / "seed" / "01_schema.sql").read_text(encoding="utf-8"), encoding="utf-8")
-            (src / "load_records.sql").write_text((base / "seed" / "02_data.sql").read_text(encoding="utf-8"), encoding="utf-8")
-            (src / "views_and_triggers.sql").write_text((base / "seed" / "03_objects.sql").read_text(encoding="utf-8"), encoding="utf-8")
-            (src / "checks.sql").write_text((base / "seed" / "04_verify.sql").read_text(encoding="utf-8"), encoding="utf-8")
+            (src / "tables_def.sql").write_text((seed_dir / "01_schema.sql").read_text(encoding="utf-8"), encoding="utf-8")
+            (src / "load_records.sql").write_text((seed_dir / "02_data.sql").read_text(encoding="utf-8"), encoding="utf-8")
+            (src / "views_and_triggers.sql").write_text((seed_dir / "03_objects.sql").read_text(encoding="utf-8"), encoding="utf-8")
+            (src / "checks.sql").write_text((seed_dir / "04_verify.sql").read_text(encoding="utf-8"), encoding="utf-8")
 
             out = base / "packaged"
             proc = subprocess.run(
@@ -385,10 +418,10 @@ class TestOraclePackager(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
-            self.assertIn("CREATE TABLE lab_equipment", (out / "01_schema.sql").read_text(encoding="utf-8"))
-            self.assertIn("INSERT INTO lab_equipment", (out / "02_data.sql").read_text(encoding="utf-8"))
-            self.assertIn("CREATE OR REPLACE TRIGGER", (out / "03_objects.sql").read_text(encoding="utf-8"))
-            self.assertIn("sp_count_open_loans", (out / "04_verify.sql").read_text(encoding="utf-8"))
+            self.assertIn("CREATE TABLE lab_equipment", (out / "UTF8" / "01_schema.sql").read_text(encoding="utf-8"))
+            self.assertIn("INSERT INTO lab_equipment", (out / "UTF8" / "02_data.sql").read_text(encoding="utf-8"))
+            self.assertIn("CREATE OR REPLACE TRIGGER", (out / "UTF8" / "03_objects.sql").read_text(encoding="utf-8"))
+            self.assertIn("sp_count_open_loans", (out / "UTF8" / "04_verify.sql").read_text(encoding="utf-8"))
 
             # Re-validate packaged output with --strict
             val = validate_paths([str(out)], check_bundle=True)
@@ -406,7 +439,7 @@ class TestOraclePackager(unittest.TestCase):
             # Allowed with --force
             written_f, _report_f, code_f = package_from_dir(dirty, base / "dirty_out", "orcl", "x.dmp", force=True)
             self.assertEqual(code_f, 0)
-            self.assertEqual(len(written_f), 8)
+            self.assertEqual(len(written_f), 10)
 
 
 class TestOracleEncoding(unittest.TestCase):
@@ -476,7 +509,7 @@ SELECT COUNT(*) FROM lab_device;
             src = base / "src"
             self._make_chinese_src(src, extra_memo="陕西杨陵农林实验室")
 
-            # 1. utf8
+            # 1. utf8 -> only UTF8/ + sql_manifest.json
             out_utf8 = base / "out_utf8"
             r_utf8 = subprocess.run(
                 [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_utf8), "--encoding", "utf8", "--strict"],
@@ -485,13 +518,15 @@ SELECT COUNT(*) FROM lab_device;
                 check=False,
             )
             self.assertEqual(r_utf8.returncode, 0, r_utf8.stderr)
-            raw_data_utf8 = (out_utf8 / "02_data.sql").read_bytes()
+            self.assertTrue((out_utf8 / "UTF8").is_dir())
+            self.assertFalse((out_utf8 / "GBK").exists())
+            raw_data_utf8 = (out_utf8 / "UTF8" / "02_data.sql").read_bytes()
             self.assertFalse(raw_data_utf8.startswith(b"\xef\xbb\xbf"))
             self.assertNotIn(b"\r\n", raw_data_utf8)
             self.assertIn("陕西杨陵农林实验室", raw_data_utf8.decode("utf-8"))
             self.assertEqual(validate_paths([str(out_utf8)], check_bundle=True)["summary"]["warning_count"], 0)
 
-            # 2. utf8-bom
+            # 2. utf8-bom -> only UTF8/ with BOM
             out_bom = base / "out_bom"
             r_bom = subprocess.run(
                 [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_bom), "--encoding", "utf8-bom", "--strict"],
@@ -500,16 +535,18 @@ SELECT COUNT(*) FROM lab_device;
                 check=False,
             )
             self.assertEqual(r_bom.returncode, 0, r_bom.stderr)
+            self.assertTrue((out_bom / "UTF8").is_dir())
+            self.assertFalse((out_bom / "GBK").exists())
             for sql_name in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql", "run_all.sql"):
-                raw = (out_bom / sql_name).read_bytes()
+                raw = (out_bom / "UTF8" / sql_name).read_bytes()
                 self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), f"Missing BOM in {sql_name}")
-            self.assertIn("示波器第10号机", (out_bom / "02_data.sql").read_bytes().decode("utf-8-sig"))
+            self.assertIn("示波器第10号机", (out_bom / "UTF8" / "02_data.sql").read_bytes().decode("utf-8-sig"))
             val_bom = validate_paths([str(out_bom)], check_bundle=True)
             self.assertEqual(val_bom["summary"]["error_count"], 0, val_bom["issues"])
             self.assertEqual(val_bom["summary"]["warning_count"], 0, val_bom["issues"])
             self.assertEqual(val_bom["summary"]["row_counts"]["LAB_DEVICE"], 10)
 
-            # 3. gbk
+            # 3. gbk -> ONLY GBK/ (must NOT write to UTF8/!), manifest records gbk, validator passes with 0 err/warn
             out_gbk = base / "out_gbk"
             r_gbk = subprocess.run(
                 [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_gbk), "--encoding", "gbk", "--strict"],
@@ -518,23 +555,35 @@ SELECT COUNT(*) FROM lab_device;
                 check=False,
             )
             self.assertEqual(r_gbk.returncode, 0, r_gbk.stderr)
-            raw_gbk = (out_gbk / "02_data.sql").read_bytes()
+            self.assertTrue((out_gbk / "GBK").is_dir())
+            self.assertFalse((out_gbk / "UTF8").exists())
+            m_gbk = json.loads((out_gbk / "sql_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(m_gbk["encoding_mode"], "gbk")
+            self.assertEqual(m_gbk["dist_files"]["GBK/02_data.sql"]["encoding"], "gbk")
+            raw_gbk = (out_gbk / "GBK" / "02_data.sql").read_bytes()
             self.assertIn(b"\r\n", raw_gbk)
             self.assertNotIn(b"\n", raw_gbk.replace(b"\r\n", b""))
             self.assertIn("陕西杨陵农林实验室", raw_gbk.decode("gbk", errors="strict"))
-            for bat_name in ("run_windows_sqlplus.bat", "exp_backup.bat", "imp_restore.bat"):
-                raw_bat = (out_gbk / bat_name).read_bytes()
+            for bat_name in ("run_all.bat", "run_windows_sqlplus.bat", "exp_backup.bat", "imp_restore.bat"):
+                raw_bat = (out_gbk / "GBK" / bat_name).read_bytes()
                 bat_text = raw_bat.decode("ascii")
                 self.assertIn(b"\r\n", raw_bat)
                 self.assertNotIn(b"\n", raw_bat.replace(b"\r\n", b""))
                 self.assertIn("chcp 936 >nul", bat_text)
-                self.assertIn("set NLS_LANG=SIMPLIFIED CHINESE_CHINA.ZHS16GBK", bat_text)
-                self.assertIn("<user>/<pass>@orcl", bat_text)
+                self.assertIn('set "NLS_LANG=SIMPLIFIED CHINESE_CHINA.ZHS16GBK"', bat_text)
+                self.assertNotIn("<user>", bat_text)
+                self.assertNotIn("<pass>", bat_text)
+            # Auto-reads sql_manifest.json -> 0 errors and 0 warnings in official gbk mode!
             val_gbk = validate_paths([str(out_gbk)], check_bundle=True)
             self.assertEqual(val_gbk["summary"]["error_count"], 0, val_gbk["issues"])
-            self.assertIn("ORC-E02", _codes(val_gbk))
+            self.assertEqual(val_gbk["summary"]["warning_count"], 0, val_gbk["issues"])
+            self.assertEqual(val_gbk["summary"]["encoding_mode"], "gbk")
+            # Direct validation of GBK/ subdir also reads parent sql_manifest.json cleanly
+            val_gbk_sub = validate_paths([str(out_gbk / "GBK")], check_bundle=True)
+            self.assertEqual(val_gbk_sub["summary"]["error_count"], 0, val_gbk_sub["issues"])
+            self.assertEqual(val_gbk_sub["summary"]["warning_count"], 0, val_gbk_sub["issues"])
 
-            # 4. both
+            # 4. both -> UTF8/ + GBK/ + sql_manifest.json
             out_both = base / "out_both"
             r_both = subprocess.run(
                 [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_both), "--encoding", "both", "--strict", "--json"],
@@ -545,15 +594,17 @@ SELECT COUNT(*) FROM lab_device;
             self.assertEqual(r_both.returncode, 0, r_both.stderr)
             payload = json.loads(r_both.stdout)
             self.assertEqual(payload["encoding"], "both")
-            self.assertEqual(len(payload["files"]), 16)
-            primary_text = (out_both / "02_data.sql").read_bytes().decode("utf-8", errors="strict")
-            mirror_bytes = (out_both / "gbk" / "02_data.sql").read_bytes()
+            self.assertEqual(len(payload["files"]), 19)  # 9 UTF8 + 9 GBK + 1 sql_manifest.json
+            self.assertTrue((out_both / "UTF8").is_dir())
+            self.assertTrue((out_both / "GBK").is_dir())
+            primary_text = (out_both / "UTF8" / "02_data.sql").read_bytes().decode("utf-8", errors="strict")
+            mirror_bytes = (out_both / "GBK" / "02_data.sql").read_bytes()
             self.assertIn(b"\r\n", mirror_bytes)
             self.assertNotIn(b"\n", mirror_bytes.replace(b"\r\n", b""))
             mirror_text = mirror_bytes.decode("gbk", errors="strict")
             self.assertEqual(primary_text, mirror_text.replace("\r\n", "\n"))
-            self.assertIn("AL32UTF8", (out_both / "run_windows_sqlplus.bat").read_text(encoding="ascii"))
-            self.assertIn("ZHS16GBK", (out_both / "gbk" / "run_windows_sqlplus.bat").read_text(encoding="ascii"))
+            self.assertIn("AL32UTF8", (out_both / "UTF8" / "run_all.bat").read_text(encoding="ascii"))
+            self.assertIn("ZHS16GBK", (out_both / "GBK" / "run_all.bat").read_text(encoding="ascii"))
 
             # Validating parent dir does not double-count or emit mixed-encoding noise
             val_both = validate_paths([str(out_both)], check_bundle=True)
@@ -562,8 +613,8 @@ SELECT COUNT(*) FROM lab_device;
             self.assertEqual(val_both["summary"]["row_counts"]["LAB_DEVICE"], 10)
             self.assertEqual(len(val_both["summary"]["mirror_files"]), 5)
 
-            # Corrupting a gbk/ mirror file is still caught as ORC-E01
-            (out_both / "gbk" / "02_data.sql").write_bytes(b"-- broken \xff\xfe\r\n")
+            # Corrupting a GBK/ mirror file is still caught as ORC-E01
+            (out_both / "GBK" / "02_data.sql").write_bytes(b"-- broken \xff\xfe\r\n")
             val_corrupt = validate_paths([str(out_both)], check_bundle=True)
             self.assertIn("ORC-E01", _codes(val_corrupt))
 
@@ -640,10 +691,10 @@ SELECT COUNT(*) FROM lab_device;
             out = base / "repackaged"
             written, _report, code = package_from_dir(src, out, "orcl", "backup.dmp", encoding="both")
             self.assertEqual(code, 0)
-            self.assertEqual(len(written), 16)
-            self.assertIn("机房导入中文", (out / "02_data.sql").read_text(encoding="utf-8"))
-            self.assertIn("机房导入中文", (out / "gbk" / "02_data.sql").read_bytes().decode("gbk"))
-            self.assertNotIn("\ufffd", (out / "02_data.sql").read_text(encoding="utf-8"))
+            self.assertEqual(len(written), 19)
+            self.assertIn("机房导入中文", (out / "UTF8" / "02_data.sql").read_text(encoding="utf-8"))
+            self.assertIn("机房导入中文", (out / "GBK" / "02_data.sql").read_bytes().decode("gbk"))
+            self.assertNotIn("\ufffd", (out / "UTF8" / "02_data.sql").read_text(encoding="utf-8"))
 
 
 class TestOracleDdlDmlSemantics(unittest.TestCase):
@@ -1011,13 +1062,13 @@ SELECT COUNT(*) FROM t_gym;
 
             # No duplicate SET DEFINE OFF or SET SERVEROUTPUT ON in packaged SQL
             for fn in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql"):
-                txt = (dist / fn).read_text(encoding="utf-8")
+                txt = (dist / "UTF8" / fn).read_text(encoding="utf-8")
                 self.assertEqual(txt.upper().count("SET DEFINE OFF"), 1, fn)
-            v_txt = (dist / "04_verify.sql").read_text(encoding="utf-8")
+            v_txt = (dist / "UTF8" / "04_verify.sql").read_text(encoding="utf-8")
             self.assertEqual(v_txt.upper().count("SET SERVEROUTPUT ON"), 1)
 
             # Portable relative BACKUP_DIR in exp/imp .bat scripts (no hardcoded C:\db_backup)
-            for bat_dir in (dist, dist / "gbk"):
+            for bat_dir in (dist / "UTF8", dist / "GBK"):
                 for bat_name in ("exp_backup.bat", "imp_restore.bat"):
                     bat_txt = (bat_dir / bat_name).read_text(encoding="ascii")
                     self.assertIn('set "BACKUP_DIR=%~dp0backup"', bat_txt)
@@ -1234,6 +1285,306 @@ END;
             self.assertNotIn("ORC-D17", ok_codes, r_ok["issues"])
             self.assertNotIn("ORC-Q04", ok_codes, r_ok["issues"])
             self.assertNotIn("ORC-Q05", ok_codes, r_ok["issues"])
+
+
+class TestOracleWaveARegressions(unittest.TestCase):
+    def test_t03_stage_classification_priority_and_no_substring_bugs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # create_database.sql contains "data" substring, MUST classify to 01_schema.sql
+            f_create = _write(
+                base,
+                "create_database.sql",
+                "SET DEFINE OFF;\nCREATE TABLE demo_item (id NUMBER(10) PRIMARY KEY, name VARCHAR2(40));\n",
+            )
+            self.assertEqual(_classify_file(f_create), "01_schema.sql")
+
+            # latest_data.sql contains "test" substring, MUST classify to 02_data.sql
+            f_latest = _write(
+                base,
+                "latest_data.sql",
+                "SET DEFINE OFF;\nINSERT INTO demo_item (id, name) VALUES (1, 'Oscilloscope');\nCOMMIT;\n",
+            )
+            self.assertEqual(_classify_file(f_latest), "02_data.sql")
+
+            # Header @stage overrides filename prefix and SQL content
+            f_override = _write(
+                base,
+                "01_misnamed.sql",
+                "-- @stage: verify\nSET DEFINE OFF;\nSELECT * FROM demo_item;\n",
+            )
+            self.assertEqual(_classify_file(f_override), "04_verify.sql")
+
+            # Prefix ^0[1-4]_ wins over static statement analysis
+            f_prefix = _write(
+                base,
+                "03_extra_objects.sql",
+                "SET DEFINE OFF;\nCREATE OR REPLACE VIEW v_demo AS SELECT id, name FROM demo_item;\n",
+            )
+            self.assertEqual(_classify_file(f_prefix), "03_objects.sql")
+
+            # Mixed statements without @stage or 01_-04_ prefix MUST raise loudly
+            f_mixed = _write(
+                base,
+                "everything.sql",
+                "SET DEFINE OFF;\nCREATE TABLE t_mix (id NUMBER(5) PRIMARY KEY);\nINSERT INTO t_mix VALUES (1);\nCOMMIT;\n",
+            )
+            with self.assertRaises(ValueError) as ctx_mix:
+                _classify_file(f_mixed)
+            self.assertIn("@stage", str(ctx_mix.exception))
+
+            # Comment-only / empty unprefixed file MUST raise loudly
+            f_empty = _write(base, "notes.sql", "-- Just comments here, no SQL statements\n")
+            with self.assertRaises(ValueError) as ctx_emp:
+                _classify_file(f_empty)
+            self.assertIn("@stage", str(ctx_emp.exception))
+
+            # Invalid @stage header MUST raise loudly
+            f_bad_stage = _write(base, "custom.sql", "-- @stage: invalid_stage\nSELECT 1 FROM dual;\n")
+            with self.assertRaises(ValueError):
+                _classify_file(f_bad_stage)
+
+            # End-to-end packaging of create_database.sql + latest_data.sql puts DDL before INSERT
+            src = base / "src"
+            _write(
+                src,
+                "create_database.sql",
+                "SET DEFINE OFF;\nCREATE TABLE demo_item (id NUMBER(10) PRIMARY KEY, name VARCHAR2(40));\nCOMMENT ON TABLE demo_item IS 'Demo';\n",
+            )
+            _write(
+                src,
+                "latest_data.sql",
+                "SET DEFINE OFF;\n"
+                + "\n".join(f"INSERT INTO demo_item (id, name) VALUES ({i}, 'Item {i}');" for i in range(1, 11))
+                + "\nCOMMIT;\n",
+            )
+            dist = base / "dist"
+            written, _report, code = package_from_dir(src, dist, "orcl", "b.dmp", encoding="utf8")
+            self.assertEqual(code, 0)
+            self.assertTrue(written)
+            self.assertIn("CREATE TABLE demo_item", (dist / "UTF8" / "01_schema.sql").read_text(encoding="utf-8"))
+            self.assertIn("INSERT INTO demo_item", (dist / "UTF8" / "02_data.sql").read_text(encoding="utf-8"))
+            manifest = json.loads((dist / "sql_manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("create_database.sql", manifest["src_hashes"])
+            self.assertIn("latest_data.sql", manifest["src_hashes"])
+            self.assertEqual(len(manifest["src_hashes"]["create_database.sql"]), 64)
+
+    def test_t03_execution_order_validation_blocks_packaging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # Forced mis-staging via @stage puts INSERT in 01_schema and CREATE TABLE in 02_data
+            src_cross = base / "src_cross"
+            _write(
+                src_cross,
+                "a_insert.sql",
+                "-- @stage: schema\nSET DEFINE OFF;\nINSERT INTO ord_tbl (id) VALUES (1);\nCOMMIT;\n",
+            )
+            _write(
+                src_cross,
+                "b_create.sql",
+                "-- @stage: data\nSET DEFINE OFF;\nCREATE TABLE ord_tbl (id NUMBER(10) PRIMARY KEY);\n",
+            )
+            out_cross = base / "out_cross"
+            written, report, code = package_from_dir(src_cross, out_cross, "orcl", "b.dmp", skip_validate=True, force=True)
+            self.assertEqual(code, 1)
+            self.assertEqual(written, [])
+            self.assertFalse(out_cross.exists())
+            self.assertIn("ORC-ORD01", _codes(report))
+
+            # Same-file out-of-order: ALTER TABLE / CREATE TRIGGER before CREATE TABLE
+            src_same = base / "src_same"
+            _write(
+                src_same,
+                "01_schema.sql",
+                "SET DEFINE OFF;\nALTER TABLE late_tbl ADD (memo VARCHAR2(20));\nCREATE TABLE late_tbl (id NUMBER(10) PRIMARY KEY);\n",
+            )
+            out_same = base / "out_same"
+            written2, report2, code2 = package_from_dir(src_same, out_same, "orcl", "b.dmp", skip_validate=True)
+            self.assertEqual(code2, 1)
+            self.assertEqual(written2, [])
+            self.assertIn("ORC-ORD01", _codes(report2))
+
+            src_trg = base / "src_trg"
+            _write(
+                src_trg,
+                "01_schema.sql",
+                """SET DEFINE OFF;
+CREATE OR REPLACE TRIGGER trg_early
+BEFORE INSERT ON early_tbl
+FOR EACH ROW
+BEGIN
+    NULL;
+END trg_early;
+/
+CREATE TABLE early_tbl (id NUMBER(10) PRIMARY KEY);
+""",
+            )
+            out_trg = base / "out_trg"
+            written3, report3, code3 = package_from_dir(src_trg, out_trg, "orcl", "b.dmp", skip_validate=True)
+            self.assertEqual(code3, 1)
+            self.assertEqual(written3, [])
+            self.assertIn("ORC-ORD01", _codes(report3))
+
+    def test_t13_mode_switching_both_to_utf8_and_gbk_cleans_stale_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src = base / "src"
+            _write(
+                src,
+                "01_schema.sql",
+                "SET DEFINE OFF;\nCREATE TABLE t_sw (id NUMBER(5) PRIMARY KEY, nm VARCHAR2(40));\nCOMMENT ON TABLE t_sw IS '切换测试';\n",
+            )
+            _write(
+                src,
+                "02_data.sql",
+                "SET DEFINE OFF;\n"
+                + "\n".join(f"INSERT INTO t_sw (id, nm) VALUES ({i}, '记录{i}');" for i in range(1, 11))
+                + "\nCOMMIT;\n",
+            )
+            _write(
+                src,
+                "03_objects.sql",
+                """SET DEFINE OFF;
+CREATE INDEX idx_t_sw_nm ON t_sw (nm);
+CREATE OR REPLACE VIEW v_t_sw AS SELECT id, nm FROM t_sw;
+CREATE OR REPLACE PROCEDURE sp_t_sw(p_c OUT NUMBER) AS
+BEGIN
+    SELECT COUNT(*) INTO p_c FROM t_sw;
+END sp_t_sw;
+/
+CREATE OR REPLACE TRIGGER trg_t_sw
+BEFORE INSERT ON t_sw
+FOR EACH ROW
+BEGIN
+    NULL;
+END trg_t_sw;
+/
+""",
+            )
+            _write(src, "04_verify.sql", "SET DEFINE OFF;\nSELECT COUNT(*) FROM t_sw;\n")
+
+            dist = base / "dist"
+            # both -> both dirs present
+            _w1, _r1, c1 = package_from_dir(src, dist, "orcl", "x.dmp", encoding="both")
+            self.assertEqual(c1, 0)
+            self.assertTrue((dist / "UTF8").is_dir())
+            self.assertTrue((dist / "GBK").is_dir())
+
+            # both -> utf8: GBK/ MUST be deleted
+            _w2, _r2, c2 = package_from_dir(src, dist, "orcl", "x.dmp", encoding="utf8")
+            self.assertEqual(c2, 0)
+            self.assertTrue((dist / "UTF8").is_dir())
+            self.assertFalse((dist / "GBK").exists())
+            self.assertEqual(json.loads((dist / "sql_manifest.json").read_text(encoding="utf-8"))["encoding_mode"], "utf8")
+
+            # utf8 -> gbk: UTF8/ MUST be deleted, only GBK/ present
+            _w3, _r3, c3 = package_from_dir(src, dist, "orcl", "x.dmp", encoding="gbk")
+            self.assertEqual(c3, 0)
+            self.assertTrue((dist / "GBK").is_dir())
+            self.assertFalse((dist / "UTF8").exists())
+            self.assertEqual(json.loads((dist / "sql_manifest.json").read_text(encoding="utf-8"))["encoding_mode"], "gbk")
+
+            # validate with auto and explicit --encoding gbk both pass cleanly
+            for enc_arg in ("auto", "gbk"):
+                proc = subprocess.run(
+                    [sys.executable, str(VALIDATOR), str(dist), "--encoding", enc_arg, "--strict", "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"enc={enc_arg}\n{proc.stdout}\n{proc.stderr}")
+                rep = json.loads(proc.stdout)
+                self.assertEqual(rep["summary"]["error_count"], 0)
+                self.assertEqual(rep["summary"]["warning_count"], 0)
+
+    def test_t14_pure_ascii_plus_gbk_not_flagged_as_mixed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "01_ascii.sql").write_bytes(b"SET DEFINE OFF;\nCREATE TABLE t_a (id NUMBER(5) PRIMARY KEY);\n")
+            (d / "02_gbk.sql").write_bytes(
+                "SET DEFINE OFF;\nINSERT INTO t_a (id) VALUES (1); -- 中文备注\nCOMMIT;\n".encode("gbk")
+            )
+            rep = validate_paths([str(d)], check_bundle=True, encoding_mode="gbk")
+            codes = _codes(rep)
+            self.assertNotIn("ORC-E03", codes, rep["issues"])
+            self.assertNotIn("ORC-E02", codes, rep["issues"])
+            self.assertEqual(rep["summary"]["encodings"][str(d / "01_ascii.sql")], "ascii")
+            self.assertEqual(rep["summary"]["encodings"][str(d / "02_gbk.sql")], "gbk")
+
+            # Also verify auto mode without manifest does NOT flag ASCII+GBK as mixed encoding (ORC-E03)
+            rep_auto = validate_paths([str(d)], check_bundle=True, encoding_mode="auto")
+            self.assertNotIn("ORC-E03", _codes(rep_auto), rep_auto["issues"])
+
+    def test_run_all_sql_on_error_continue_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "cont"
+            init_bundle(out, "xe", "b.dmp", encoding="utf8", on_error="continue")
+            run_all = (out / "UTF8" / "run_all.sql").read_text(encoding="utf-8")
+            self.assertIn("WHENEVER OSERROR EXIT FAILURE", run_all)
+            self.assertIn("WHENEVER SQLERROR CONTINUE", run_all)
+            self.assertIn("user_objects", run_all)
+            self.assertIn("user_errors", run_all)
+
+    def test_rule_categories_and_ora04091_before_trigger_wording(self) -> None:
+        # All rule codes map to one of the 4 official categories
+        self.assertEqual(
+            set(VALID_RULE_CATEGORIES),
+            {"ORACLE_ERROR", "COURSE_REQUIREMENT", "PORTABILITY_WARNING", "STYLE_SUGGESTION"},
+        )
+        for code, cat in RULE_CATEGORIES.items():
+            self.assertIn(cat, VALID_RULE_CATEGORIES, f"{code} -> {cat}")
+
+        with tempfile.TemporaryDirectory() as td:
+            p = _write(
+                Path(td),
+                "cats.sql",
+                """CREATE TABLE t_cat (
+    id INT,
+    memo VARCHAR(20),
+    created_at DATETIME
+);
+CREATE OR REPLACE TRIGGER trg_cat_bi
+BEFORE INSERT ON t_cat
+FOR EACH ROW
+DECLARE
+    v_cnt NUMBER;
+BEGIN
+    SELECT COUNT(*) INTO v_cnt FROM t_cat;
+END trg_cat_bi;
+/
+""",
+            )
+            proc_json = subprocess.run(
+                [sys.executable, str(VALIDATOR), str(p), "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            data = json.loads(proc_json.stdout)
+            cats_seen = {item["category"] for item in data["issues"]}
+            # Triggers ORACLE_ERROR (D02/M01/H03?), COURSE_REQUIREMENT (D12/C02/C03), PORTABILITY_WARNING (E04?), STYLE_SUGGESTION (D13/Q03)
+            self.assertIn("ORACLE_ERROR", cats_seen)
+            self.assertIn("COURSE_REQUIREMENT", cats_seen)
+            self.assertIn("STYLE_SUGGESTION", cats_seen)
+            self.assertTrue(all(item.get("category") in VALID_RULE_CATEGORIES for item in data["issues"]))
+            self.assertIn("category_counts", data["summary"])
+
+            # Verify text output explicitly labels categories
+            proc_txt = subprocess.run(
+                [sys.executable, str(VALIDATOR), str(p)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertIn("[ORACLE_ERROR]", proc_txt.stdout)
+            self.assertIn("[COURSE_REQUIREMENT]", proc_txt.stdout)
+            self.assertIn("[STYLE_SUGGESTION]", proc_txt.stdout)
+
+            # Verify precise ORA-04091 wording mentions BEFORE EACH ROW + COMPOUND TRIGGER
+            m01 = [i for i in data["issues"] if i["code"] == "ORC-M01"]
+            self.assertEqual(len(m01), 1)
+            self.assertIn("BEFORE EACH ROW", m01[0]["hint"])
+            self.assertIn("COMPOUND TRIGGER", m01[0]["hint"])
 
 
 if __name__ == "__main__":

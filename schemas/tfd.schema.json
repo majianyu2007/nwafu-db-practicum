@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nwafu-db-practicum.local/schemas/tfd.schema.json",
+  "title": "NWAFU Transaction Flow Diagram (TFD) Spec",
+  "description": "Schema for single-page or multi-page TFD JSON specs consumed by scripts/edraw and scripts/qa.",
+  "oneOf": [
+    { "$ref": "#/$defs/page" },
+    {
+      "type": "object",
+      "required": ["pages"],
+      "properties": {
+        "title": { "type": "string" },
+        "pages": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/page" }
+        }
+      },
+      "additionalProperties": false
+    }
+  ],
+  "$defs": {
+    "role": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": true
+    },
+    "node": {
+      "type": "object",
+      "required": ["id", "type", "role", "name"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": {
+          "type": "string",
+          "enum": ["actor", "action", "decision", "document", "ledger", "card", "start", "end"]
+        },
+        "role": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "code": { "type": "string" },
+        "copies": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "lane": { "type": "integer", "minimum": 0 },
+        "col": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "flow": {
+      "type": "object",
+      "required": ["from", "to"],
+      "properties": {
+        "id": { "type": "string" },
+        "from": { "type": "string", "minLength": 1 },
+        "to": { "type": "string", "minLength": 1 },
+        "label": { "type": "string" },
+        "dashed": { "type": "boolean" },
+        "style": { "type": "string", "enum": ["orthogonal", "straight"] }
+      },
+      "additionalProperties": true
+    },
+    "page": {
+      "type": "object",
+      "required": ["roles", "nodes", "flows"],
+      "properties": {
+        "title": { "type": "string" },
+        "page_name": { "type": "string" },
+        "roles": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/role" }
+        },
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/node" }
+        },
+        "flows": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/flow" }
+        },
+        "layout": { "type": "object" },
+        "notes": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

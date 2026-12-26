@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nwafu-db-practicum.local/schemas/build-manifest.schema.json",
+  "title": "NWAFU Practicum Build / SQL Manifest",
+  "description": "Schema for sql_manifest.json or build_manifest.json tracking encoding mode and SHA-256 hashes.",
+  "type": "object",
+  "required": ["encoding_mode", "src_hashes", "dist_files"],
+  "properties": {
+    "schema_version": { "type": "integer", "minimum": 1 },
+    "encoding_mode": {
+      "type": "string",
+      "enum": ["utf8", "utf8-bom", "gbk", "both"]
+    },
+    "built_at": { "type": "string", "minLength": 1 },
+    "created_at": { "type": "string", "minLength": 1 },
+    "generated_at": { "type": "string", "minLength": 1 },
+    "service": { "type": "string" },
+    "dmp_file": { "type": "string" },
+    "src_hashes": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
+    },
+    "dist_files": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path", "encoding", "sha256"],
+            "properties": {
+              "path": { "type": "string", "minLength": 1 },
+              "encoding": { "type": "string", "enum": ["utf-8", "utf8", "utf-8-bom", "utf8-bom", "gbk", "ascii"] },
+              "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+              "stage": { "type": "string" }
+            },
+            "additionalProperties": true
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "encoding": { "type": "string" },
+              "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
+            },
+            "additionalProperties": true
+          }
+        }
+      ]
+    }
+  },
+  "additionalProperties": false
+}

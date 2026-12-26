@@ -7,16 +7,18 @@
 ```text
 <workspace>/
 ├── practicum.json              # 清单（课题名、相对路径、Oracle 服务名、答辩时长）
+├── build_manifest.json         # 构建清单（源 SHA-256、encoding_mode、新鲜产物列表，供 STALE 检测）
 ├── specs/
 │   ├── tfd/                    # TFD JSON 规格
 │   ├── dfd/                    # 三层 DFD JSON 规格
 │   ├── er/                     # Chen E-R JSON 规格（全局图建议命名 er_global.json）
 │   ├── dd.json                 # 五表数据字典（DI / DS / F / P / S）
-│   └── relations.json          # 关系模式、主外键与函数依赖
-├── diagrams/{tfd,dfd,er}/      # 生成的 .edx 与 .svg（多份 DFD/TFD 自动合成 *_all_tabs.edx）
+│   ├── relations.json          # 关系模式、主外键与函数依赖
+│   └── project_facts.json      # 论文与答辩 PPT 共享的权威业务事实包（含确认需求与教师反馈）
+├── diagrams/{tfd,dfd,er}/      # 生成的 .edx 与 .svg（多份 DFD/TFD 自动合成 *_all_tabs.edx；受 .practicum-managed 保护）
 ├── sql/
 │   ├── src/                    # 可编辑 Oracle 19c 源 SQL
-│   └── dist/                   # 打包后的 UTF-8 分步脚本与 run_all.sql（both 含 gbk/）
+│   └── dist/                   # sql_manifest.json + UTF8/ 与/或 GBK/（分编码镜像与 run_all.bat）
 ├── report/
 │   ├── report.typ              # Typst 报告源码（仅 --with-sample 预设起步模板；build 编译为 .pdf）
 │   └── tables/                 # render_tables.py 生成的 .typ、.md 与 5-Sheet dd_tables.xlsx
@@ -24,10 +26,10 @@
 │   ├── deck.json               # 答辩 PPT JSON 规格
 │   ├── defense.pptx            # build_pptx.py 生成并审计的 16:9 PPTX
 │   └── slides.typ              # 可选 Typst 16:9 模板（仅 --with-sample 预设；build 编译为 .pdf）
-└── 交付成品/                   # 面向学生的纯净提交目录（build 自动刷新，零中间文件）
-    ├── 01-需求分析/            # 仅含超星提交要求的 2 个文件：三层数据流程图.edx、数据字典.xlsx（TFD 留存 diagrams/tfd/ 供论文插图）
+└── 交付成品/                   # 面向学生的纯净提交目录（事务式暂存替换，含 .practicum-managed 归属标记）
+    ├── 01-需求分析/            # 仅含超星提交要求的 2 个文件：完整三层时命名为 三层数据流程图.edx（仅顶层草稿命名为 数据流程图_仅顶层草稿.edx）+ 数据字典.xlsx
     ├── 02-概念设计/            # 全局E-R图.edx、分E-R图_*.edx
-    ├── 03-Oracle实施/          # UTF8/ 与 GBK/（分步 SQL、run_all.sql、.bat）
+    ├── 03-Oracle实施/          # 与 --encoding 一致的 UTF8/ 与/或 GBK/（切换编码自动清理过期镜像）
     └── 04-论文与汇报/          # 课程论文.pdf、答辩PPT.pptx、答辩PPT.pdf（可选）
 ```
 
@@ -63,18 +65,21 @@ python3 scripts/practicum.py build --dir ../my-db-practicum --only sql --encodin
 | `sql` | `sql/src/` 含 `.sql` 文件 | `scripts/oracle/package_sql.py` |
 | `ppt` | `ppt/deck.json` 含非空 `slides` | `scripts/ppt/build_pptx.py` |
 | `typst` | `report/*.typ` 或 `ppt/*.typ` 存在（不含 `report/tables/*.typ` 片段）且 `typst` 在 `PATH` | `typst compile --root <workspace_dir> <file.typ> <file.pdf>`（可直接引用 `../diagrams/*.svg`） |
-| `deliverables` | 已有可提交成品产出 | 清空重建 `交付成品/{01-需求分析,02-概念设计,03-Oracle实施,04-论文与汇报}`（优选自定义 `*_report.pdf` / `*slides*.pdf`，绝不拷贝重复空白模板或 `.json`/`.typ`/`.svg`） |
+| `deliverables` | 前序非跳过阶段全部成功且有可提交产物 | 事务式组装至 `.staging_deliverables/`（写入 `.practicum-managed`）并原子替换 `交付成品/`；任一构建阶段失败时**完整保留上一版 `交付成品/` 且不覆盖 `build_manifest.json`** |
 
 ### 3. `check` — 一键核验仪表盘
 
 ```bash
 python3 scripts/practicum.py check --dir ../my-db-practicum
-python3 scripts/practicum.py check --dir ../my-db-practicum --strict --json
+python3 scripts/practicum.py check --dir ../my-db-practicum --profile draft --strict
+python3 scripts/practicum.py check --dir ../my-db-practicum --profile release --strict --json
 ```
 
-输出 `PASS` / `FAIL` / `SKIPPED`：
-- `qa` → `scripts/qa/check_artifacts.py`（`er/` 下优先取 `er_global.json`）
-- `oracle` → `scripts/oracle/validate_oracle_sql.py`（优先检查 `sql/dist/`，无则回退 `sql/src/`；存在 `specs/relations.json` 时自动传入 `--relations` 交叉核验）
-- `ppt` → `scripts/ppt/audit_pptx_quality.py --json`（默认 `--fail-on high`，`--strict` 用 `--fail-on medium`）
+支持状态枚举：`PASS` / `FAIL` / `SKIPPED` / `STALE` / `UNKNOWN` / `INCOMPLETE`。
+- `qa` → `scripts/qa/check_artifacts.py --profile draft|release --validate-schemas`（完整传入 `--tfd-dir`、`--dfd-dir`/bundle、`--dd`、`--er`、`--relations`、`--sql-dir`、`--deck`、`--facts`、`--practicum`；JSON 损坏直接 `FAIL`）
+- `oracle` → `scripts/oracle/validate_oracle_sql.py --encoding auto`（分开校验 `sql/src/` 与 `sql/dist/`，并对比 `sql_manifest.json` 哈希标记 `STALE`）
+- `ppt` → `scripts/ppt/audit_pptx_quality.py --json`（`draft` 默认 `--fail-on high`，`--strict` 或 `release` 用 `--fail-on medium`）
+- `freshness` → 对比当前源码 SHA-256 与 `build_manifest.json`（及 `sql_manifest.json`），源码变动未重建时标记 **`STALE`**
+- `release` → `--profile release` 下强制核验全部必需交付物（TFD、完整三层 DFD L0+L1+>=1 L2、DD、ER、无 `UNKNOWN` 范式的 Relations、新鲜 SQL、论文 PDF、PPTX 及必需工具 `typst`），缺项或 `STALE`/`UNKNOWN`/`SKIPPED` 均返回非零退出码。
 
-仅当已执行项出现 `FAIL` 时返回非零退出码。
+**路径与归属保护**：`practicum.json` 中全部配置路径须经 `resolve()` 限定在工作区内部，`deliverables_dir` 不得与源码/构建输出目录重叠；删除操作校验 `.practicum-managed` 归属标记，拒绝清空未受管目录。

@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nwafu-db-practicum.local/schemas/er.schema.json",
+  "title": "NWAFU Chen E-R Diagram Spec",
+  "description": "Schema for single-page or multi-page Chen E-R JSON specs.",
+  "oneOf": [
+    { "$ref": "#/$defs/page" },
+    {
+      "type": "object",
+      "required": ["pages"],
+      "properties": {
+        "title": { "type": "string" },
+        "pages": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/page" }
+        }
+      },
+      "additionalProperties": false
+    }
+  ],
+  "$defs": {
+    "attribute": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "required": ["name"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "pk": { "type": "boolean" },
+            "multivalued": { "type": "boolean" },
+            "derived": { "type": "boolean" }
+          },
+          "additionalProperties": true
+        }
+      ]
+    },
+    "entity": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "weak": { "type": "boolean" },
+        "attributes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/attribute" }
+        }
+      },
+      "additionalProperties": true
+    },
+    "relEnd": {
+      "type": "object",
+      "required": ["entity", "card"],
+      "properties": {
+        "entity": { "type": "string", "minLength": 1 },
+        "card": { "type": "string", "pattern": "^(1|[nNmM]|0\\.\\.1|1\\.\\.1|0\\.\\.[nNmM]|1\\.\\.[nNmM])$" },
+        "role": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "relationship": {
+      "type": "object",
+      "required": ["id", "name", "ends"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "identifying": { "type": "boolean" },
+        "ends": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/relEnd" }
+        },
+        "attributes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/attribute" }
+        }
+      },
+      "additionalProperties": true
+    },
+    "page": {
+      "type": "object",
+      "required": ["entities", "relationships"],
+      "properties": {
+        "title": { "type": "string" },
+        "page_name": { "type": "string" },
+        "show_attributes": { "type": "boolean" },
+        "entities": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/entity" }
+        },
+        "relationships": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/relationship" }
+        },
+        "layout": { "type": "object" },
+        "notes": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
