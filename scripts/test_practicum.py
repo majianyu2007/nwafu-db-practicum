@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """End-to-end integration tests for scripts/practicum.py.
 
-Runs a full init --with-sample -> build --encoding both -> check --strict cycle
-inside tempfile.TemporaryDirectory(), verifying every orchestrated sub-tool:
+Runs init -> build --encoding both -> check --profile release --strict inside
+tempfile.TemporaryDirectory(), verifying every orchestrated sub-tool:
   1. Edraw TFD + DFD (multi-tab .edx + per-page .svg) + ER (.edx + .svg)
   2. SSOT table renderer (.typ + .md + 5-sheet .xlsx, accurate emitted tracking)
-  3. Oracle 19c SQL packager (UTF-8 + GBK mirror + Windows runners)
+  3. Oracle 19c SQL packager (UTF8/ + GBK/ + sql_manifest.json + Windows runners)
   4. Editable PPTX builder (defense.pptx + speaker notes)
-  5. Optional Typst report/slides compilation (--root <workspace_dir>)
-  6. Unified QA / Oracle / PPT audit dashboard (PASS)
+  5. Optional Typst report compilation (--root <workspace_dir>)
+  6. Transactional 交付成品/ with .practicum-managed marker & build_manifest.json
+  7. Unified QA / Oracle / PPT / Freshness / Release dashboard (PASS)
 """
 
 from __future__ import annotations
@@ -56,7 +57,15 @@ class TestPracticumWorkspace(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertFalse(inside_target.exists())
 
-    def test_clean_scaffold_build_and_check_gracefully_skip(self) -> None:
+    def test_init_prints_runnable_script_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="practicum_hint_") as tmp:
+            ws = Path(tmp) / "hint_ws"
+            res = _run("init", "--title", "路径提示测试", "--out", str(ws))
+            self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+            self.assertNotIn("python3 practicum.py", res.stdout)
+            self.assertIn("practicum.py build", res.stdout)
+
+    def test_clean_scaffold_draft_skips_and_release_fails(self) -> None:
         with tempfile.TemporaryDirectory(prefix="practicum_empty_") as tmp:
             ws = Path(tmp) / "empty_ws"
             init_res = _run("init", "--title", "空课题", "--out", str(ws), "--json")
@@ -79,21 +88,28 @@ class TestPracticumWorkspace(unittest.TestCase):
             for s in build_data["stages"]:
                 self.assertEqual(s["status"], "SKIPPED", f"Expected {s['stage']} SKIPPED: {s}")
 
-            check_res = _run("check", "--dir", str(ws), "--strict", "--json")
-            self.assertEqual(check_res.returncode, 0, check_res.stderr or check_res.stdout)
-            check_data = json.loads(check_res.stdout)
-            self.assertTrue(check_data["ok"])
-            self.assertTrue(all(s["status"] == "SKIPPED" for s in check_data["stages"]))
+            # draft mode gracefully skips
+            check_draft = _run("check", "--dir", str(ws), "--profile", "draft", "--strict", "--json")
+            self.assertEqual(check_draft.returncode, 0, check_draft.stderr or check_draft.stdout)
+            draft_data = json.loads(check_draft.stdout)
+            self.assertTrue(draft_data["ok"])
 
-    def test_e2e_sample_init_build_both_and_check_strict(self) -> None:
+            # release mode must reject empty workspace
+            check_rel = _run("check", "--dir", str(ws), "--profile", "release", "--json")
+            self.assertNotEqual(check_rel.returncode, 0)
+            rel_data = json.loads(check_rel.stdout)
+            self.assertFalse(rel_data["ok"])
+            self.assertIn(rel_data["status"], ("INCOMPLETE", "FAIL"))
+
+    def test_e2e_sample_init_build_both_and_check_release_strict(self) -> None:
         with tempfile.TemporaryDirectory(prefix="practicum_e2e_") as tmp:
             ws = Path(tmp) / "sample_ws"
 
-            # 1. Init with sample specs
+            # 1. Init with unified 玩具进销存管理系统 golden sample
             init_res = _run(
                 "init",
                 "--title",
-                "玩具进销存与实验室设备示例",
+                "玩具进销存管理系统",
                 "--out",
                 str(ws),
                 "--with-sample",
@@ -103,18 +119,21 @@ class TestPracticumWorkspace(unittest.TestCase):
             manifest = json.loads((ws / "practicum.json").read_text(encoding="utf-8"))
             self.assertTrue(manifest["sample_seeded"])
 
-            # Verify sample inputs exist for all 4 modules
-            self.assertTrue(list((ws / "specs" / "tfd").glob("*.json")), "Missing sample TFD spec")
-            self.assertTrue(list((ws / "specs" / "dfd").glob("*.json")), "Missing sample DFD specs")
-            self.assertTrue(list((ws / "specs" / "er").glob("*.json")), "Missing sample ER spec")
-            self.assertTrue(list((ws / "sql" / "src").glob("*.sql")), "Missing sample SQL sources")
-            self.assertTrue((ws / "ppt" / "deck.json").is_file(), "Missing sample PPT deck.json")
+            # Verify unified golden sample inputs exist for all modules
+            self.assertTrue(list((ws / "specs" / "tfd").glob("*.json")))
+            self.assertTrue(list((ws / "specs" / "dfd").glob("*.json")))
+            self.assertTrue((ws / "specs" / "er" / "er_global.json").is_file())
+            self.assertTrue((ws / "specs" / "project_facts.json").is_file())
+            self.assertTrue(list((ws / "sql" / "src").glob("*.sql")))
+            self.assertTrue((ws / "ppt" / "deck.json").is_file())
+            self.assertTrue((ws / "report" / "report.typ").is_file())
 
             # 2. Build all stages with --encoding both
             build_res = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
             self.assertEqual(build_res.returncode, 0, build_res.stderr or build_res.stdout)
             build_data = json.loads(build_res.stdout)
             self.assertTrue(build_data["ok"], json.dumps(build_data, ensure_ascii=False, indent=2))
+            self.assertTrue((ws / "build_manifest.json").is_file())
             status_map = {s["stage"]: s["status"] for s in build_data["stages"]}
             for stage in ("diagrams", "tables", "sql", "ppt", "deliverables"):
                 self.assertEqual(status_map.get(stage), "PASS", f"Stage {stage} not PASS: {build_data}")
@@ -129,28 +148,27 @@ class TestPracticumWorkspace(unittest.TestCase):
 
             # Verify Typst, Markdown, and 5-sheet XLSX table outputs
             tables_dir = ws / "report" / "tables"
-            self.assertTrue(list(tables_dir.glob("*.typ")), "No .typ table fragments generated")
-            self.assertTrue(list(tables_dir.glob("*.md")), "No .md tables generated")
-            self.assertTrue((tables_dir / "dd_tables.xlsx").is_file(), "Missing 5-sheet dd_tables.xlsx")
+            self.assertTrue(list(tables_dir.glob("*.typ")))
+            self.assertTrue(list(tables_dir.glob("*.md")))
+            self.assertTrue((tables_dir / "dd_tables.xlsx").is_file())
             tables_stage = next(s for s in build_data["stages"] if s["stage"] == "tables")
             self.assertIn("report/tables/dd_tables.xlsx", tables_stage["details"]["emitted"])
 
-            # Verify Oracle UTF-8 + GBK mirror bundle
+            # Verify modern Oracle UTF8/ + GBK/ + sql_manifest.json layout
             sql_dist = ws / "sql" / "dist"
-            for name in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql", "run_all.sql"):
-                self.assertTrue((sql_dist / name).is_file(), f"Missing UTF-8 {name}")
-            gbk_dir = sql_dist / "gbk"
-            self.assertTrue(gbk_dir.is_dir(), "Missing sql/dist/gbk/ mirror directory")
-            self.assertTrue((gbk_dir / "01_schema.sql").is_file(), "Missing GBK 01_schema.sql")
+            self.assertTrue((sql_dist / "sql_manifest.json").is_file())
+            for name in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql", "run_all.sql", "run_all.bat"):
+                self.assertTrue((sql_dist / "UTF8" / name).is_file(), f"Missing UTF8/{name}")
+                self.assertTrue((sql_dist / "GBK" / name).is_file(), f"Missing GBK/{name}")
 
             # Verify built PPTX
-            self.assertTrue((ws / "ppt" / "defense.pptx").is_file(), "Missing ppt/defense.pptx")
+            self.assertTrue((ws / "ppt" / "defense.pptx").is_file())
 
-            # Verify spotless 交付成品/ submission folder
+            # Verify spotless managed 交付成品/ submission folder
             deliv = ws / "交付成品"
+            self.assertTrue((deliv / ".practicum-managed").is_file())
             stage1_files = sorted(p.name for p in (deliv / "01-需求分析").iterdir() if p.is_file())
             self.assertEqual(stage1_files, ["三层数据流程图.edx", "数据字典.xlsx"])
-            self.assertFalse((deliv / "01-需求分析" / "业务流程图.edx").exists())
             self.assertTrue((deliv / "02-概念设计" / "全局E-R图.edx").is_file())
             for name in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql", "run_all.sql"):
                 self.assertTrue((deliv / "03-Oracle实施" / "UTF8" / name).is_file())
@@ -164,19 +182,19 @@ class TestPracticumWorkspace(unittest.TestCase):
             else:
                 self.assertFalse((deliv / "04-论文与汇报" / "答辩PPT.pdf").exists())
             for f in deliv.rglob("*"):
-                if f.is_file():
+                if f.is_file() and f.name != ".practicum-managed":
                     self.assertNotIn(f.suffix.lower(), {".json", ".typ", ".svg", ".tmp"}, f"Clutter in 交付成品/: {f}")
 
-            # 3. Unified check --strict (both JSON and human dashboard)
-            check_json = _run("check", "--dir", str(ws), "--strict", "--json")
+            # 3. Unified check --profile release --strict (JSON & human)
+            check_json = _run("check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
             self.assertEqual(check_json.returncode, 0, check_json.stderr or check_json.stdout)
             check_data = json.loads(check_json.stdout)
             self.assertTrue(check_data["ok"], json.dumps(check_data, ensure_ascii=False, indent=2))
             chk_map = {s["stage"]: s["status"] for s in check_data["stages"]}
-            for stage in ("qa", "oracle", "ppt"):
+            for stage in ("qa", "oracle", "ppt", "freshness", "release"):
                 self.assertEqual(chk_map.get(stage), "PASS", f"Check {stage} not PASS: {check_data}")
 
-            check_human = _run("check", "--dir", str(ws), "--strict")
+            check_human = _run("check", "--dir", str(ws), "--profile", "release", "--strict")
             self.assertEqual(check_human.returncode, 0, check_human.stderr or check_human.stdout)
             self.assertIn("Practicum Check:", check_human.stdout)
             self.assertIn("Overall: PASS", check_human.stdout)
@@ -214,7 +232,6 @@ class TestPracticumWorkspace(unittest.TestCase):
             self.assertIn("report/tables/dd_tables.md", emitted)
             self.assertNotIn("report/tables/stale_untouched.tmp", emitted)
 
-            # When only relations.json has content, stale dd_tables.xlsx must NOT be reported emitted
             (ws / "specs" / "dd.json").write_text(
                 json.dumps({"data_items": [], "data_structures": [], "data_flows": [], "processes": [], "data_stores": []}),
                 encoding="utf-8",
@@ -232,7 +249,6 @@ class TestPracticumWorkspace(unittest.TestCase):
             init_res = _run("init", "--title", "多页签合成测试", "--out", str(ws), "--with-sample")
             self.assertEqual(init_res.returncode, 0, init_res.stderr or init_res.stdout)
 
-            # Add a second TFD spec + a wrapper bundle inside specs/dfd/ (must be ignored)
             tfd_dir = ws / "specs" / "tfd"
             tfd_src = next(tfd_dir.glob("*.json"))
             tfd2_data = json.loads(tfd_src.read_text(encoding="utf-8"))
@@ -256,17 +272,13 @@ class TestPracticumWorkspace(unittest.TestCase):
             self.assertEqual([p.name for p in (ws / "diagrams" / "dfd").glob("*.edx")], ["dfd_all_tabs.edx"])
             self.assertEqual([p.name for p in (ws / "diagrams" / "tfd").glob("*.edx")], ["tfd_all_tabs.edx"])
 
-            # Verify DFD page order & count (bundle wrapper ignored)
             root = ET.fromstring(dfd_edx.read_text(encoding="utf-8"))
             pages = [el.attrib.get("Name", "") for el in root.findall("./Page")]
-            expected_count = len([p for p in dfd_dir.glob("*.json") if p.name != "dfd_bundle.json"])
-            self.assertEqual(len(pages), expected_count)
             self.assertEqual(pages, ["0层DFD", "1层DFD", "2层DFD-P1", "2层DFD-P2", "2层DFD-P3"])
 
             tfd_root = ET.fromstring(tfd_edx.read_text(encoding="utf-8"))
             self.assertEqual(len(tfd_root.findall("./Page")), 2)
 
-            # Individual SVGs exist for each single-page spec
             for p in dfd_dir.glob("*.json"):
                 if p.name != "dfd_bundle.json":
                     self.assertTrue((ws / "diagrams" / "dfd" / f"{p.stem}.svg").is_file())
@@ -280,17 +292,14 @@ class TestPracticumWorkspace(unittest.TestCase):
             init_res = _run("init", "--title", "Typst根路径测试", "--out", str(ws), "--with-sample")
             self.assertEqual(init_res.returncode, 0, init_res.stderr or init_res.stdout)
 
-            # Build diagrams first so diagrams/er/er_global.svg exists
             diag_res = _run("build", "--dir", str(ws), "--only", "diagrams")
             self.assertEqual(diag_res.returncode, 0, diag_res.stderr or diag_res.stdout)
 
-            # Author a report/*.typ referencing ../diagrams/er/er_global.svg (requires --root <ws>)
             custom_typ = ws / "report" / "custom_report.typ"
             custom_typ.write_text(
                 '#set page(paper: "a4")\n= Test\n#image("../diagrams/er/er_global.svg", width: 80%)\n',
                 encoding="utf-8",
             )
-            # Also create a broken fragment under report/tables/ to confirm fragments are excluded
             (ws / "report" / "tables" / "fragment_only.typ").write_text("#not_a_standalone_doc(", encoding="utf-8")
 
             build_res = _run("build", "--dir", str(ws), "--only", "typst", "--json")
@@ -307,41 +316,36 @@ class TestPracticumWorkspace(unittest.TestCase):
             init_res = _run("init", "--title", "交付目录洁净度测试", "--out", str(ws), "--with-sample")
             self.assertEqual(init_res.returncode, 0, init_res.stderr or init_res.stdout)
 
-            # Build base artifacts
             base_res = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
             self.assertEqual(base_res.returncode, 0, base_res.stderr or base_res.stdout)
 
-            # Plant stale per-page DFD .edx, local ER .edx, duplicate starter/custom PDFs, and stale deliverable files
             stale_dfd = ws / "diagrams" / "dfd" / "dfd_l0.edx"
             stale_dfd.write_text("stale", encoding="utf-8")
             local_er = ws / "diagrams" / "er" / "er_local_member.edx"
             local_er.write_text("<Edraw/>", encoding="utf-8")
             (ws / "report" / "report.pdf").write_bytes(b"blank-starter-report")
-            (ws / "report" / "gym_report.pdf").write_bytes(b"real-course-report-content")
+            (ws / "report" / "toy_report.pdf").write_bytes(b"real-course-report-content")
             (ws / "ppt" / "slides.pdf").write_bytes(b"blank-starter-slides")
-            (ws / "ppt" / "gym_slides.pdf").write_bytes(b"real-defense-slides-content")
+            (ws / "ppt" / "toy_slides.pdf").write_bytes(b"real-defense-slides-content")
 
             deliv = ws / "交付成品"
             (deliv / "01-需求分析" / "stale.tmp").write_text("old", encoding="utf-8")
             (deliv / "04-论文与汇报" / "report.pdf").write_bytes(b"old-dup")
             (deliv / "04-论文与汇报" / "slides.pdf").write_bytes(b"old-dup")
 
-            # Rebuilding diagrams removes redundant per-page dfd_l0.edx while keeping SVG
             diag_res = _run("build", "--dir", str(ws), "--only", "diagrams", "--json")
             self.assertEqual(diag_res.returncode, 0, diag_res.stderr or diag_res.stdout)
             self.assertFalse(stale_dfd.exists())
             self.assertTrue((ws / "diagrams" / "dfd" / "dfd_all_tabs.edx").is_file())
             self.assertTrue((ws / "diagrams" / "dfd" / "dfd_l0.svg").is_file())
 
-            # Rebuilding deliverables removes stale files, picks custom paper PDF over blank starter,
-            # and NEVER pairs 答辩PPT.pptx with a separate Typst slides PDF (SSOT).
             deliv_res = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
             self.assertEqual(deliv_res.returncode, 0, deliv_res.stderr or deliv_res.stdout)
             deliv_stage = json.loads(deliv_res.stdout)["stages"][0]
             self.assertFalse((deliv / "01-需求分析" / "stale.tmp").exists())
             self.assertFalse((deliv / "04-论文与汇报" / "report.pdf").exists())
             self.assertFalse((deliv / "04-论文与汇报" / "slides.pdf").exists())
-            self.assertTrue((deliv / "02-概念设计" / "分E-R图_member.edx").is_file())
+            self.assertTrue((deliv / "02-概念设计" / "分E-R图_purchase.edx").is_file())
             self.assertEqual((deliv / "04-论文与汇报" / "课程论文.pdf").read_bytes(), b"real-course-report-content")
             self.assertTrue((deliv / "04-论文与汇报" / "答辩PPT.pptx").is_file())
             slides_pdf_out = deliv / "04-论文与汇报" / "答辩PPT.pdf"
@@ -349,12 +353,10 @@ class TestPracticumWorkspace(unittest.TestCase):
                 self.assertEqual(deliv_stage["details"].get("pptx_pdf_source"), "libreoffice_from_pptx")
                 self.assertTrue(slides_pdf_out.is_file())
                 self.assertTrue(slides_pdf_out.read_bytes().startswith(b"%PDF-"))
-                self.assertNotEqual(slides_pdf_out.read_bytes(), b"real-defense-slides-content")
             else:
                 self.assertEqual(deliv_stage["details"].get("pptx_pdf_source"), "libreoffice_unavailable")
                 self.assertFalse(slides_pdf_out.exists())
 
-            # Only when NO .pptx deck exists should a custom Typst slides PDF be copied as 答辩PPT.pdf
             (ws / "ppt" / "defense.pptx").unlink()
             deliv_typ_res = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
             self.assertEqual(deliv_typ_res.returncode, 0, deliv_typ_res.stderr or deliv_typ_res.stdout)
@@ -363,14 +365,15 @@ class TestPracticumWorkspace(unittest.TestCase):
             self.assertFalse((deliv / "04-论文与汇报" / "答辩PPT.pptx").exists())
             self.assertEqual(slides_pdf_out.read_bytes(), b"real-defense-slides-content")
 
-            # Removing sql/dist/gbk removes stale 交付成品/03-Oracle实施/GBK on refresh
-            shutil.rmtree(ws / "sql" / "dist" / "gbk")
+            # Rebuilding SQL with --encoding utf8 removes GBK/ from both dist and deliverables
+            sql_utf8_res = _run("build", "--dir", str(ws), "--only", "sql", "--encoding", "utf8", "--json")
+            self.assertEqual(sql_utf8_res.returncode, 0, sql_utf8_res.stderr or sql_utf8_res.stdout)
             deliv_res2 = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
             self.assertEqual(deliv_res2.returncode, 0, deliv_res2.stderr or deliv_res2.stdout)
             self.assertFalse((deliv / "03-Oracle实施" / "GBK").exists())
             self.assertTrue((deliv / "03-Oracle实施" / "UTF8" / "01_schema.sql").is_file())
             for f in deliv.rglob("*"):
-                if f.is_file():
+                if f.is_file() and f.name != ".practicum-managed":
                     self.assertNotIn(f.suffix.lower(), {".json", ".typ", ".svg", ".tmp"})
 
 

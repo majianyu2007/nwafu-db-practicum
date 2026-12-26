@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.9", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run doctor check
+        run: python scripts/doctor.py --no-network
+
+      - name: Run unit test suites
+        run: |
+          python -B scripts/kb/test_kb.py
+          python -B scripts/qa/test_qa.py
+          python -B scripts/oracle/test_oracle_tools.py
+          python -B scripts/render/test_render.py
+          python -B scripts/chaoxing/test_chaoxing.py
+          python -B scripts/chaoxing/test_chaoxing_sec.py
+          python -B scripts/ppt/test_audit_pptx.py
+          python -B scripts/ppt/test_build_pptx.py
+          python -B tests/test_edraw.py
+
+      - name: Run practicum E2E & T01-T20 regression suite
+        run: |
+          python -B scripts/test_practicum.py
+          python -B tests/test_regression_t01_t20.py
