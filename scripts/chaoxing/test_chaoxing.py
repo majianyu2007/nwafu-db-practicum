@@ -19,10 +19,12 @@ from client import (  # noqa: E402
     ChaoxingClient,
     build_insert_attach_html,
     format_human_size,
+    lint_student_chat_text,
     multipart_encode,
     parse_dowork_html,
     parse_evaluate_stream_sse,
     parse_scene_chat_sse,
+    strip_markdown_for_chat,
 )
 
 
@@ -227,6 +229,131 @@ class ChaoxingPureHttpTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 2, msg=f"args={args} stderr={proc.stderr}")
+
+    def test_lint_student_chat_text_and_strip_markdown(self) -> None:
+        good = (
+            "嗯，这块我按你刚才提醒的改一下。设备登记和巡检我放在 P4 下面，"
+            "主要记设备编号、名称、所在实验室和当前状态，刚入库默认就是“正常”。"
+            "那像维修中、报废这种状态变更，我单独拉一个子加工放 P4 下面行不行？"
+        )
+        self.assertEqual(lint_student_chat_text(good), [])
+
+        bad_md = (
+            "### 修正版草案如下：\n"
+            "1. **P4 设备台账与状态维护**：\n"
+            "- **P4.1 设备登记**：写入 `EquipStatus='正常'`。\n"
+            "2. **P5 借用管理**：\n"
+            "```sql\nSELECT 1 FROM dual;\n```"
+        )
+        warns = lint_student_chat_text(bad_md)
+        joined = "\n".join(warns)
+        self.assertIn("fenced code block", joined)
+        self.assertIn("bold syntax (**)", joined)
+        self.assertIn("inline code backticks", joined)
+        self.assertIn("heading", joined)
+        self.assertIn("bullet list", joined)
+        self.assertIn("numbered outline list", joined)
+
+        stripped = strip_markdown_for_chat(bad_md)
+        self.assertNotIn("**", stripped)
+        self.assertNotIn("`", stripped)
+        self.assertNotIn("###", stripped)
+        self.assertNotIn("- ", stripped)
+        self.assertIn("EquipStatus='正常'", stripped)
+        self.assertIn("P4.1 设备登记", stripped)
+
+        # Wall-of-text length threshold (>450 chars)
+        wall = "嗯，我补充一下想法。" * 50
+        self.assertGreater(len(wall), 450)
+        wall_warns = lint_student_chat_text(wall)
+        self.assertTrue(any("exceeds student-chat threshold" in w for w in wall_warns))
+
+    def test_cli_and_copilot_strict_style_and_strip_markdown(self) -> None:
+        cli = str(SCRIPT_DIR / "cli.py")
+        copilot = str(SCRIPT_DIR.parent / "browser" / "chaoxing_copilot.py")
+        bad_text = "### 修正版\n- **P4.1**：写入 `EquipStatus='正常'`"
+
+        # 1) cli.py dialogue-send --strict-style rejects with rc=2 and STYLE_WARN
+        p_cli = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                cli,
+                "dialogue-send",
+                "--url",
+                "https://example.com/s",
+                "--record-uuid",
+                "r1",
+                "--text",
+                bad_text,
+                "--ack-risk",
+                "--strict-style",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_cli.returncode, 2, msg=p_cli.stderr)
+        self.assertIn("STYLE_WARN:", p_cli.stderr)
+        self.assertIn("--strict-style", p_cli.stderr)
+
+        # 2) chaoxing_copilot.py dialogue-prefill & ai-prefill --strict-style reject with rc=2
+        for subcmd in ("dialogue-prefill", "ai-prefill"):
+            p_cop = subprocess.run(
+                [sys.executable, "-B", copilot, subcmd, "--text", bad_text, "--strict-style"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_cop.returncode, 2, msg=f"{subcmd}: {p_cop.stderr}")
+            self.assertIn("STYLE_WARN:", p_cop.stderr)
+
+        # 3) chaoxing_copilot.py dialogue-send & ai-send --strict-style reject with rc=2
+        for subcmd in ("dialogue-send", "ai-send"):
+            p_send = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    copilot,
+                    subcmd,
+                    "--text",
+                    bad_text,
+                    "--auto-send",
+                    "--ack-risk",
+                    "--strict-style",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p_send.returncode, 2, msg=f"{subcmd}: {p_send.stderr}")
+            self.assertIn("STYLE_WARN:", p_send.stderr)
+
+        # 4) --strip-markdown clears Markdown warnings so strict-style proceeds past style gate
+        # (fails later trying to reach CDP port with rc=1, NOT rc=2 style refusal)
+        p_stripped = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                copilot,
+                "--port",
+                "19999",
+                "dialogue-prefill",
+                "--text",
+                bad_text,
+                "--strip-markdown",
+                "--strict-style",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        self.assertNotIn("STYLE_WARN:", p_stripped.stderr)
+        self.assertNotEqual(p_stripped.returncode, 2, msg=p_stripped.stderr)
 
 
 if __name__ == "__main__":

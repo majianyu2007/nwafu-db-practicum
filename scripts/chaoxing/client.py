@@ -1140,6 +1140,50 @@ def extract_attachments_from_html(page_html: str) -> list[AttachmentItem]:
     return attachments
 
 
+STUDENT_CHAT_MAX_CHARS = 450
+
+
+def lint_student_chat_text(text: str, *, max_chars: int = STUDENT_CHAT_MAX_CHARS) -> list[str]:
+    """Lint drafted Chaoxing AI chat text for copy-pasted LLM/Markdown patterns."""
+    warnings: list[str] = []
+    if not text:
+        return warnings
+    if "```" in text:
+        warnings.append("Contains fenced code block (```); send plain text without Markdown.")
+    if "**" in text:
+        warnings.append("Contains raw Markdown bold syntax (**).")
+    if "`" in text.replace("```", ""):
+        warnings.append("Contains inline code backticks (`); use plain text instead.")
+    if re.search(r"(?m)^#{1,6}\s+\S", text):
+        warnings.append("Contains Markdown heading (# ...).")
+    bullet_lines = re.findall(r"(?m)^\s*[-*]\s+\S", text)
+    if bullet_lines:
+        warnings.append(f"Contains Markdown bullet list ({len(bullet_lines)} line(s) starting with -/* ).")
+    numbered_lines = re.findall(r"(?m)^\s*\d+\.\s+\S", text)
+    if len(numbered_lines) >= 2:
+        warnings.append(f"Contains numbered outline list ({len(numbered_lines)} lines matching '1. ...').")
+    if len(text) > max_chars:
+        warnings.append(
+            f"Message length ({len(text)} chars) exceeds student-chat threshold ({max_chars}); "
+            "split into shorter turns (recommended 80-280 chars)."
+        )
+    return warnings
+
+
+def strip_markdown_for_chat(text: str) -> str:
+    """Normalize drafted chat text to plain text by stripping common Markdown markers."""
+    s = re.sub(r"(?m)^\s*```[a-zA-Z0-9_+-]*\s*$", "", text)
+    s = s.replace("```", "")
+    s = re.sub(r"\*\*(.+?)\*\*", r"\1", s, flags=re.DOTALL)
+    s = s.replace("**", "")
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = s.replace("`", "")
+    s = re.sub(r"(?m)^\s*#{1,6}\s+", "", s)
+    s = re.sub(r"(?m)^\s*[-*]\s+", "", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
 class ChaoxingClient:
     """Read-only HTTP session client for Chaoxing using Python stdlib only."""
 

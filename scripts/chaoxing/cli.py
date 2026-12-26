@@ -38,7 +38,13 @@ from cdp_cookies import (
     parse_netscape_cookies,
     save_cookies_json,
 )
-from client import ChaoxingAuthError, ChaoxingClient, ChaoxingError
+from client import (
+    ChaoxingAuthError,
+    ChaoxingClient,
+    ChaoxingError,
+    lint_student_chat_text,
+    strip_markdown_for_chat,
+)
 
 
 def _emit(data: Any, *, as_json: bool, out_path: str | None = None, human_text: str | None = None) -> None:
@@ -437,8 +443,21 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
         return 2
     print(DIALOGUE_RISK_NOTICE, file=sys.stderr)
     text = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8").strip()
+    if args.strip_markdown:
+        text = strip_markdown_for_chat(text)
+    style_warnings = lint_student_chat_text(text)
+    for w in style_warnings:
+        print(f"STYLE_WARN: {w}", file=sys.stderr)
+    if args.strict_style and style_warnings:
+        print(
+            "REFUSED: --strict-style rejected message due to style warning(s) above. "
+            "Rewrite as short plain-text student message or pass --strip-markdown.",
+            file=sys.stderr,
+        )
+        return 2
     client = _client_with_cookies(args)
     res = client.dialogue_send(args.url, args.record_uuid, text, attachments=args.attachment, model_id=args.model_id)
+    res["style_warnings"] = style_warnings
     _emit(res, as_json=args.json, out_path=args.out, human_text=res["reply"])
     return 0
 
@@ -657,6 +676,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("--attachment", action="append", default=[], help="Optional uploaded objectId (repeatable)")
     p_ds.add_argument("--model-id", default=None, help="Optional modelId")
     p_ds.add_argument("--ack-risk", action="store_true", help="Acknowledge record/quota risks")
+    p_ds.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/sending")
+    p_ds.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_ds.set_defaults(func=cmd_dialogue_send)
 
     p_dsub = sub.add_parser("dialogue-submit", parents=[common], help="[Gated HTTP] Submit situationalDialogue & parse evaluate/stream SSE score")

@@ -27,10 +27,13 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+CHAOXING_DIR = REPO_ROOT / "scripts" / "chaoxing"
+for _p in (SCRIPT_DIR, CHAOXING_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import cdp_client  # noqa: E402
+from client import lint_student_chat_text, strip_markdown_for_chat  # noqa: E402
 
 RISK_NOTICE = (
     "[风险提示 / RISK NOTICE] 即将以全自动模式向超星学习通 AI 界面发送消息。\n"
@@ -671,6 +674,24 @@ def _load_prompt_text(args: argparse.Namespace) -> str:
     raise ValueError("Provide either --text or --file.")
 
 
+def _prepare_chat_text(args: argparse.Namespace) -> tuple[str, list[str], bool]:
+    """Load, optionally strip Markdown, and lint drafted student chat text."""
+    text = _load_prompt_text(args)
+    if getattr(args, "strip_markdown", False):
+        text = strip_markdown_for_chat(text)
+    warnings = lint_student_chat_text(text)
+    for w in warnings:
+        print(f"STYLE_WARN: {w}", file=sys.stderr)
+    blocked = bool(getattr(args, "strict_style", False) and warnings)
+    if blocked:
+        print(
+            "REFUSED: --strict-style rejected message due to style warning(s) above. "
+            "Rewrite as short plain-text student message or pass --strip-markdown.",
+            file=sys.stderr,
+        )
+    return text, warnings, blocked
+
+
 def _wait_for_reply(
     ws_url: str,
     timeout: float,
@@ -801,14 +822,17 @@ def cmd_ai_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_ai_prefill(args: argparse.Namespace) -> int:
+    text, style_warnings, blocked = _prepare_chat_text(args)
+    if blocked:
+        return 2
     port = cdp_client.resolve_port(args.port)
-    text = _load_prompt_text(args)
     tab = _select_ai_tab(port, target_id=args.target, match=args.match)
     result = _eval_json(tab["webSocketDebuggerUrl"], _build_prefill_js(text, args.surface)) or {}
     payload = {
         "mode": "half_auto_prefill_only",
         "sent": False,
         "tab_id": tab["id"],
+        "style_warnings": style_warnings,
         **result,
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -868,8 +892,10 @@ def cmd_ai_send(args: argparse.Namespace) -> int:
 
     print(RISK_NOTICE, file=sys.stderr)
 
+    text, style_warnings, blocked = _prepare_chat_text(args)
+    if blocked:
+        return 2
     port = cdp_client.resolve_port(args.port)
-    text = _load_prompt_text(args)
     tab = _select_ai_tab(port, target_id=args.target, match=args.match)
     ws_url = tab["webSocketDebuggerUrl"]
 
@@ -879,7 +905,13 @@ def cmd_ai_send(args: argparse.Namespace) -> int:
 
     prefill = _eval_json(ws_url, _build_prefill_js(text, args.surface)) or {}
     if not prefill.get("ok"):
-        print(json.dumps({"ok": False, "stage": "prefill", **prefill}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {"ok": False, "stage": "prefill", "style_warnings": style_warnings, **prefill},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 1
 
     # Give reactive UI bindings a moment to enable the Send button.
@@ -888,7 +920,13 @@ def cmd_ai_send(args: argparse.Namespace) -> int:
     if not click_res.get("ok"):
         print(
             json.dumps(
-                {"ok": False, "stage": "send", "prefill": prefill, "click": click_res},
+                {
+                    "ok": False,
+                    "stage": "send",
+                    "style_warnings": style_warnings,
+                    "prefill": prefill,
+                    "click": click_res,
+                },
                 ensure_ascii=False,
                 indent=2,
             )
@@ -900,6 +938,7 @@ def cmd_ai_send(args: argparse.Namespace) -> int:
         "mode": "full_auto_sent",
         "sent": True,
         "tab_id": tab["id"],
+        "style_warnings": style_warnings,
         "prefill": prefill,
         "click": click_res,
     }
@@ -1438,11 +1477,25 @@ def cmd_dialogue_info(args: argparse.Namespace) -> int:
 
 
 def cmd_dialogue_prefill(args: argparse.Namespace) -> int:
+    text, style_warnings, blocked = _prepare_chat_text(args)
+    if blocked:
+        return 2
     port = cdp_client.resolve_port(args.port)
-    text = _load_prompt_text(args)
     tab = _select_tab_prefer(port, ("situationaldialogue",), target_id=args.target, match=args.match)
     res = _dialogue_insert_text_via_cdp(tab["webSocketDebuggerUrl"], text)
-    print(json.dumps({"mode": "half_auto_cdp_insert_text", "sent": False, "tab_id": tab["id"], **res}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "mode": "half_auto_cdp_insert_text",
+                "sent": False,
+                "tab_id": tab["id"],
+                "style_warnings": style_warnings,
+                **res,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0 if res.get("ok") else 1
 
 
@@ -1491,8 +1544,10 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
         )
         return 2
     print(RISK_NOTICE, file=sys.stderr)
+    text, style_warnings, blocked = _prepare_chat_text(args)
+    if blocked:
+        return 2
     port = cdp_client.resolve_port(args.port)
-    text = _load_prompt_text(args)
     tab = _select_tab_prefer(port, ("situationaldialogue",), target_id=args.target, match=args.match)
     ws_url = tab["webSocketDebuggerUrl"]
 
@@ -1502,7 +1557,13 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
 
     prefill = _dialogue_insert_text_via_cdp(ws_url, text)
     if not prefill.get("ok"):
-        print(json.dumps({"ok": False, "stage": "prefill", **prefill}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {"ok": False, "stage": "prefill", "style_warnings": style_warnings, **prefill},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 1
     time.sleep(0.3)
     click_res = _eval_json(
@@ -1516,7 +1577,19 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
         })()""",
     ) or {}
     if not click_res.get("ok"):
-        print(json.dumps({"ok": False, "stage": "send", "prefill": prefill, "click": click_res}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "stage": "send",
+                    "style_warnings": style_warnings,
+                    "prefill": prefill,
+                    "click": click_res,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 1
     payload: dict[str, Any] = {
         "ok": True,
@@ -1524,6 +1597,7 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
         "sent": True,
         "finished": False,
         "tab_id": tab["id"],
+        "style_warnings": style_warnings,
         "prefill": prefill,
         "click": click_res,
     }
@@ -1576,6 +1650,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--surface", choices=("auto", "practice", "practice-chat", "search"), default="auto")
     p_pre.add_argument("--target", help="Target ID prefix")
     p_pre.add_argument("--match", help="Tab title/URL substring")
+    p_pre.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/prefilling")
+    p_pre.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_pre.set_defaults(func=cmd_ai_prefill)
 
     p_read = sub.add_parser("ai-read", help="Read conversation history and latest AI reply (read-only)")
@@ -1606,6 +1682,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--poll", type=float, default=1.0)
     p_send.add_argument("--target", help="Target ID prefix")
     p_send.add_argument("--match", help="Tab title/URL substring")
+    p_send.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/sending")
+    p_send.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_send.set_defaults(func=cmd_ai_send)
 
     # --- Unsubmitted `mooc2/work/dowork` staging (NEVER auto-submits final homework!) ---
@@ -1647,6 +1725,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--file", help="UTF-8 file containing message text")
     p_dp.add_argument("--target", help="Target ID prefix")
     p_dp.add_argument("--match", help="Tab title/URL substring")
+    p_dp.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/prefilling")
+    p_dp.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_dp.set_defaults(func=cmd_dialogue_prefill)
 
     p_dr = sub.add_parser("dialogue-read", help="Read situationalDialogue conversation messages (read-only)")
@@ -1676,6 +1756,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("--poll", type=float, default=1.0)
     p_ds.add_argument("--target", help="Target ID prefix")
     p_ds.add_argument("--match", help="Tab title/URL substring")
+    p_ds.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/sending")
+    p_ds.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_ds.set_defaults(func=cmd_dialogue_send)
 
     return parser

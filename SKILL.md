@@ -46,6 +46,7 @@ description: 西北农林科技大学《数据库综合实践》（Oracle 19c + 
 
 ### 1. 超星与三层浏览器降级
 - **Tier 1（Chrome / Edge / Chromium / Brave CDP）**：`launch_managed_browser.py --nwafu`；查询失效时跑 `sync-cookies && whoami`；AI 交互默认半自动（`ai-prefill` → 用户点击发送 → `ai-wait-reply`/`ai-read`），全自动需 `--auto-send --ack-risk`。
+- **学生口吻规范**：超星 AI 陪练/情景对话须发短纯文本（80–280 字、零 Markdown、带思考口吻），详见 [`db-practicum-adaptation.md`](references/qu-ai-wei/db-practicum-adaptation.md#5-超星-ai-对话学生口吻规范)；`chaoxing_copilot.py` 与 `cli.py` 默认输出 `STYLE_WARN`，支持 `--strip-markdown` / `--strict-style`。
 - **Tier 2（无 Chromium / SSH / CDP 受阻）**：查询/受门控 HTTP 写入改用 `cli.py import-cookies --cookie-header "..."` 或 `--from-file`（非 SSO 可用 `login`）；AI 陪练退化为**文本接力**（Agent 起草提示词 → 用户粘贴发送并贴回回复）。
 - **Tier 3（全离线）**：检索、Edraw、QA、SSOT 渲染、Oracle 校验/打包、`qu-ai-wei`、Typst、`.pptx` 构建与 `practicum.py` 均离线可用。
 - **事实核对**：超星 AI 回复偶有概念混淆（如 `DI`/`DS`/`S`），一律以本地官方文档、`search_kb.py` 与 `check_artifacts.py` 为准。
