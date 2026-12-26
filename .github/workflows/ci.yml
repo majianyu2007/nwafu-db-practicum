@@ -7,14 +7,17 @@ on:
     branches: [main]
 
 jobs:
-  test:
-    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+  base-matrix:
+    name: Base / ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.9", "3.12"]
+        python-version: ["3.10", "3.12", "3.14"]
 
     steps:
       - name: Checkout repository
@@ -25,22 +28,102 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run doctor check
-        run: python scripts/doctor.py --no-network
+      - name: Doctor check (no network)
+        run: python -B scripts/doctor.py --no-network
 
-      - name: Run unit test suites
-        run: |
-          python -B scripts/kb/test_kb.py
-          python -B scripts/qa/test_qa.py
-          python -B scripts/oracle/test_oracle_tools.py
-          python -B scripts/render/test_render.py
-          python -B scripts/chaoxing/test_chaoxing.py
-          python -B scripts/chaoxing/test_chaoxing_sec.py
-          python -B scripts/ppt/test_audit_pptx.py
-          python -B scripts/ppt/test_build_pptx.py
-          python -B tests/test_edraw.py
+      - name: Unit tests - core
+        run: python -B tests/test_core.py
 
-      - name: Run practicum E2E & T01-T20 regression suite
+      - name: Unit tests - kb
+        run: python -B scripts/kb/test_kb.py
+
+      - name: Unit tests - qa
+        run: python -B scripts/qa/test_qa.py
+
+      - name: Unit tests - oracle tools
+        run: python -B scripts/oracle/test_oracle_tools.py
+
+      - name: Unit tests - render
+        run: python -B scripts/render/test_render.py
+
+      - name: Unit tests - edraw
+        run: python -B tests/test_edraw.py
+
+      - name: Unit tests - chaoxing
+        run: python -B scripts/chaoxing/test_chaoxing.py
+
+      - name: Unit tests - chaoxing security
+        run: python -B scripts/chaoxing/test_chaoxing_sec.py
+
+      - name: Unit tests - ppt audit
+        run: python -B scripts/ppt/test_audit_pptx.py
+
+      - name: Unit tests - ppt build
+        run: python -B scripts/ppt/test_build_pptx.py
+
+      - name: Integration tests - practicum
+        run: python -B scripts/test_practicum.py
+
+      - name: Regression tests - T01-T20
+        run: python -B tests/test_regression_t01_t20.py
+
+      - name: Regression tests - T21-T32
+        run: python -B tests/test_regression_t21_t32.py
+
+      - name: Non-UTF-8 regression check (T31 & Chinese KB search)
+        env:
+          PYTHONUTF8: "0"
+          PYTHONIOENCODING: ""
+        run: python -B -m unittest tests.test_regression_t21_t32.TestRegressionT21ToT32.test_t31_chinese_cli_and_io_under_non_utf8_env -v
+
+      - name: Non-UTF-8 CLI smoke - search_kb Chinese query
+        env:
+          PYTHONUTF8: "0"
+          PYTHONIOENCODING: ""
+        run: python -B scripts/kb/search_kb.py "DFD 父子平衡" --json
+
+  full-release-env:
+    name: Full Release Env / Ubuntu / Python 3.12 + Typst
+    runs-on: ubuntu-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Typst
+        uses: typst-community/setup-typst@v4
+
+      - name: Install Noto CJK fonts
         run: |
-          python -B scripts/test_practicum.py
-          python -B tests/test_regression_t01_t20.py
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          fc-cache -f
+
+      - name: Verify Typst version
+        run: typst --version
+
+      - name: Doctor check (no network)
+        run: python -B scripts/doctor.py --no-network
+
+      - name: E2E release pipeline (init -> build both -> check release strict)
+        shell: bash
+        run: |
+          WS="$(mktemp -d)/toy_release_ws"
+          python -B scripts/practicum.py init --title "玩具进销存管理系统" --out "$WS" --with-sample --json
+          python -B scripts/practicum.py build --dir "$WS" --encoding both --json
+          python -B scripts/practicum.py check --dir "$WS" --profile release --strict --json
+          rm -rf "$WS"
+
+      - name: Full T01-T20 regression suite (with Typst)
+        run: python -B tests/test_regression_t01_t20.py
+
+      - name: Full T21-T32 regression suite (with Typst)
+        run: python -B tests/test_regression_t21_t32.py

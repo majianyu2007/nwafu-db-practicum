@@ -83,7 +83,15 @@ class TestRegressionT01ToT20(unittest.TestCase):
 
             r_rel = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "release", "--json")
             self.assertNotEqual(r_rel.returncode, 0)
-            self.assertEqual(json.loads(r_rel.stdout)["status"], "STALE")
+            data_r = json.loads(r_rel.stdout)
+            self.assertFalse(data_r["ok"])
+            st_map_r = {s["stage"]: s["status"] for s in data_r["stages"]}
+            self.assertEqual(st_map_r["freshness"], "STALE")
+            self.assertEqual(st_map_r["oracle"], "STALE")
+            if shutil.which("typst"):
+                self.assertEqual(data_r["status"], "STALE")
+            else:
+                self.assertIn(data_r["status"], ("STALE", "INCOMPLETE"))
 
     # T02: Build failure after prior green build preserves previous 交付成品/ & build_manifest.json
     def test_t02_failed_sql_build_preserves_previous_deliverables(self) -> None:
@@ -213,7 +221,12 @@ class TestRegressionT01ToT20(unittest.TestCase):
 
             r_rel = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "release", "--json")
             self.assertNotEqual(r_rel.returncode, 0)
-            self.assertEqual(json.loads(r_rel.stdout)["status"], "INCOMPLETE")
+            rel_data = json.loads(r_rel.stdout)
+            self.assertFalse(rel_data["ok"])
+            self.assertIn(rel_data["status"], ("MISSING", "INCOMPLETE"))
+            rel_map = {s["stage"]: s["status"] for s in rel_data["stages"]}
+            self.assertEqual(rel_map.get("release"), "INCOMPLETE")
+            self.assertEqual(rel_map.get("artifact_integrity"), "MISSING")
 
     # T08: check wires --tfd-dir and detects TFD-SINGLE-EXIT
     def test_t08_tfd_single_exit_detected_via_practicum_check(self) -> None:
@@ -268,8 +281,16 @@ class TestRegressionT01ToT20(unittest.TestCase):
             r_build = _run_py(PRACTICUM, "build", "--dir", str(ws), "--encoding", "both", "--json")
             self.assertEqual(r_build.returncode, 0, r_build.stderr or r_build.stdout)
             self.assertTrue((ws / "交付成品" / "01-需求分析" / "三层数据流程图.edx").is_file())
-            r_chk = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
-            self.assertEqual(r_chk.returncode, 0, r_chk.stderr or r_chk.stdout)
+            # Base env: verify dfd_bundle.json is wired into QA with all 3 levels.
+            r_draft = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "draft", "--strict", "--json")
+            self.assertEqual(r_draft.returncode, 0, r_draft.stderr or r_draft.stdout)
+            draft_data = json.loads(r_draft.stdout)
+            qa_stage = next(s for s in draft_data["stages"] if s["stage"] == "qa")
+            self.assertEqual(qa_stage["status"], "PASS", qa_stage)
+            self.assertEqual(sorted((qa_stage.get("details") or {}).get("dfd_levels") or []), [0, 1, 2])
+            if shutil.which("typst"):
+                r_chk = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+                self.assertEqual(r_chk.returncode, 0, r_chk.stderr or r_chk.stdout)
 
     # T12: Candidate key budget marks UNKNOWN (no false 2NF/3NF), release fails on UNKNOWN
     def test_t12_ck_budget_unknown_nf_blocks_release(self) -> None:
@@ -329,8 +350,15 @@ class TestRegressionT01ToT20(unittest.TestCase):
             self.assertTrue((ws / "sql" / "dist" / "GBK").is_dir())
             self.assertFalse((ws / "交付成品" / "03-Oracle实施" / "UTF8").exists())
             self.assertTrue((ws / "交付成品" / "03-Oracle实施" / "GBK").is_dir())
-            r_chk = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
-            self.assertEqual(r_chk.returncode, 0, r_chk.stderr or r_chk.stdout)
+            # Base env: verify GBK single-encoding build passes draft --strict (independent of typst).
+            r_draft = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "draft", "--strict", "--json")
+            self.assertEqual(r_draft.returncode, 0, r_draft.stderr or r_draft.stdout)
+            draft_map = {s["stage"]: s["status"] for s in json.loads(r_draft.stdout)["stages"]}
+            for st_name in ("qa", "oracle", "freshness", "artifact_integrity"):
+                self.assertEqual(draft_map.get(st_name), "PASS", draft_map)
+            if shutil.which("typst"):
+                r_chk = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+                self.assertEqual(r_chk.returncode, 0, r_chk.stderr or r_chk.stdout)
 
     # T14: validate_oracle_sql.py --encoding auto respects sql_manifest.json (no spurious ORC-E02/E03)
     def test_t14_validator_auto_encoding_gbk_and_ascii(self) -> None:
@@ -490,14 +518,34 @@ class TestRegressionT01ToT20(unittest.TestCase):
             self.assertEqual(pf_res.status, "READY")
             self.assertEqual(validate_against_schema(pf_res.data, "project-facts"), [])
 
-            # Verify check --profile release --strict passes 0 errors, 0 warnings
-            r_chk = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
-            self.assertEqual(r_chk.returncode, 0, r_chk.stderr or r_chk.stdout)
-            chk = json.loads(r_chk.stdout)
-            self.assertTrue(chk["ok"])
-            self.assertEqual(chk["status"], "PASS")
-            for st in chk["stages"]:
-                self.assertEqual(st["status"], "PASS", st)
+            if shutil.which("typst"):
+                # Full env: check --profile release --strict passes 0 errors, 0 warnings (incl. paper PDF)
+                self.assertTrue((ws / "交付成品" / "04-论文与汇报" / "课程论文.pdf").is_file())
+                r_chk = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+                self.assertEqual(r_chk.returncode, 0, r_chk.stderr or r_chk.stdout)
+                chk = json.loads(r_chk.stdout)
+                self.assertTrue(chk["ok"])
+                self.assertEqual(chk["status"], "PASS")
+                for st in chk["stages"]:
+                    self.assertEqual(st["status"], "PASS", st)
+            else:
+                # Base env (no typst): all pure-Python stages PASS; release reports INCOMPLETE only for typst/paper PDF
+                r_draft = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "draft", "--strict", "--json")
+                self.assertEqual(r_draft.returncode, 0, r_draft.stderr or r_draft.stdout)
+                draft = json.loads(r_draft.stdout)
+                self.assertTrue(draft["ok"])
+                self.assertEqual(draft["status"], "PASS")
+                for st in draft["stages"]:
+                    self.assertEqual(st["status"], "PASS", st)
+
+                r_rel = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+                self.assertNotEqual(r_rel.returncode, 0)
+                rel = json.loads(r_rel.stdout)
+                self.assertEqual(rel["status"], "INCOMPLETE")
+                rel_st = next(s for s in rel["stages"] if s["stage"] == "release")
+                missing = (rel_st.get("details") or {}).get("missing") or []
+                self.assertTrue(missing)
+                self.assertTrue(all(("typst" in m.lower() or "report/" in m.lower()) for m in missing), missing)
 
             # Verify single business domain across TFD, DFD, ER, deck, facts
             for p in (
