@@ -88,7 +88,11 @@
 
 - **页面路由**：`/situationalDialogue`（预启动页，`button.start-button`）→ `/situationalDialogue/chat`（对话页）。
 - **对话 DOM（静态核验，0 次配额消耗）**：输入框 `textarea.input-textarea`（若 `notAllowPaste=1` 会拦截 DOM `paste` 事件，Co-Pilot 改用标准 CDP `Input.insertText` 键盘输入，不篡改页面事件监听器）；发送按钮 `button.send-button`；消息列表 `.message-list .message-row`（AI 气泡 `.message-bubble--ai` / `.message-bubble__markdown`，用户气泡 `.message-bubble--user`，加载态 `.message-bubble__loading`）；结束评分按钮 `button.finish-button`（**绝不自动点击**）。
-- **后端接口**：只读为 `answer-data-json`、`load-data`、`scene-chat/models`；写/流式（仅供文档记录）为 `POST .../answer/init`、`POST .../scene-chat`、`POST .../answer/submit`、`GET/SSE .../evaluate/stream`。
+- **后端接口（静态核验，纯 Cookie + `aiEnc` 即可调用，无额外前端签名！）**：
+  - 只读：`GET /mooc2-ans/ai-evaluate/v2/answer/answer-data-json`、`GET /mooc2-ans/ai-evaluate/v2/answer/load-data`（取 `aiEnc`/`scene`/`publishSetting`）、`GET /ai-ans/ai-evaluate/v2/scene-chat/models`。
+  - 初始化会话：`POST /mooc2-ans/ai-evaluate/v2/answer/init`（`application/x-www-form-urlencoded`：`courseid`、`clazzid`、`cpi`、`publishRelationUuid`、`scene`）→ 返回 `data.recordUuid`。
+  - 发送单轮对话（SSE 流式）：`POST /ai-ans/ai-evaluate/v2/scene-chat?<query>`（query：`courseId`、`clazzId`、`cpi`、`aiEnc`、`recordUuid`、`isPreview=0`、`isUseJson=true`、可选 `modelId`；urlencoded body：`userMessage`、可选 JSON 字符串 `attachment` `[objectId,...]`）。
+  - 结束并评分（**仅人类确认后执行**）：`POST /mooc2-ans/ai-evaluate/v2/answer/submit`（`application/x-www-form-urlencoded`：`courseid`、`clazzid`、`cpi`、`recordUuid`）→ `EventSource` 订阅 `GET /ai-ans/ai-evaluate/v2/evaluate/stream?courseId=...&clazzId=...&cpi=...&aiEnc=...&recordUuid=...&isPreview=0&useJsonScheme=true`（事件：`message`/`status`/`step`/`file`）。
 
 ---
 
