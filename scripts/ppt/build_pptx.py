@@ -24,7 +24,7 @@ Notes & compatibility:
     slide omits `image`/`diagram`/`callout`, text expands cleanly full-width.
 
 CLI:
-  python3 scripts/ppt/build_pptx.py --spec <deck.json> --out <deck.pptx> [--no-audit] [--json]
+  python3 scripts/ppt/build_pptx.py --spec <deck.json> --out <deck.pptx> [--workspace <ws>] [--no-audit] [--json]
 """
 
 from __future__ import annotations
@@ -648,9 +648,25 @@ def table_shape(
 # Slide layout builders
 # ---------------------------------------------------------------------------
 class DeckBuilder:
-    def __init__(self, spec: dict[str, Any], spec_dir: Path) -> None:
+    def __init__(
+        self,
+        spec: dict[str, Any],
+        spec_dir: Path,
+        workspace: Path | None = None,
+        spec_path: Path | None = None,
+    ) -> None:
         self.spec = spec
-        self.spec_dir = spec_dir
+        self.spec_dir = Path(spec_dir).expanduser().resolve()
+        self.spec_path = (
+            Path(spec_path).expanduser().resolve()
+            if spec_path is not None
+            else (self.spec_dir / "deck.json")
+        )
+        self.workspace = (
+            Path(workspace).expanduser().resolve()
+            if workspace is not None
+            else None
+        )
         self.theme = dict(DEFAULT_THEME)
         raw_theme = spec.get("theme") or {}
         if isinstance(raw_theme, dict):
@@ -687,13 +703,41 @@ class DeckBuilder:
         self.media_bytes: dict[str, bytes] = {}
         self.media_exts: dict[str, str] = {}
 
-    def _register_image(self, raw_path: str) -> tuple[str, int, int]:
+    def _resolve_asset_path(self, raw_path: str) -> Path:
+        _scripts_dir = Path(__file__).resolve().parent.parent
+        if str(_scripts_dir) not in sys.path:
+            sys.path.insert(0, str(_scripts_dir))
+        try:
+            from core.lifecycle import resolve_ppt_asset  # type: ignore
+        except ImportError:
+            resolve_ppt_asset = None
+
+        if resolve_ppt_asset is not None:
+            return resolve_ppt_asset(self.workspace, self.spec_path, raw_path)
+
         cand = Path(raw_path)
-        if not cand.is_absolute():
-            rel_spec = (self.spec_dir / cand).resolve()
-            cand = rel_spec if rel_spec.exists() else cand.resolve()
+        if cand.is_absolute():
+            return cand.resolve()
+        rel_spec = (self.spec_dir / cand).resolve()
+        if rel_spec.exists():
+            return rel_spec
+        if self.workspace is not None:
+            rel_ws = (self.workspace / cand).resolve()
+            if rel_ws.exists():
+                return rel_ws
+            # Never fall back to process Path.cwd() when workspace is specified.
+            return rel_spec
+        return cand.resolve()
+
+    def _register_image(self, raw_path: str) -> tuple[str, int, int]:
+        cand = self._resolve_asset_path(raw_path)
         if not cand.exists():
-            raise FileNotFoundError(f"Referenced image not found: {raw_path} (checked {cand})")
+            checked = (
+                f"{cand} or {(self.workspace / raw_path).resolve()}"
+                if self.workspace is not None and not Path(raw_path).is_absolute()
+                else str(cand)
+            )
+            raise FileNotFoundError(f"Referenced image not found: {raw_path} (checked {checked})")
         if cand in self.media_map:
             zip_name, _, _, w, h = self.media_map[cand]
             return zip_name, w, h
@@ -2130,6 +2174,42 @@ class DeckBuilder:
         }
 
 
+def build_pptx(
+    spec: dict[str, Any] | str | Path,
+    out_path: str | Path,
+    *,
+    spec_dir: Path | None = None,
+    spec_path: Path | None = None,
+    workspace: Path | None = None,
+) -> dict[str, Any]:
+    """Build an editable .pptx deck programmatically with optional workspace asset resolution."""
+    if isinstance(spec, (str, Path)):
+        sp = Path(spec).expanduser().resolve()
+        loaded_spec = json.loads(sp.read_text(encoding="utf-8"))
+        resolved_spec_path = Path(spec_path).expanduser().resolve() if spec_path is not None else sp
+        resolved_spec_dir = Path(spec_dir).expanduser().resolve() if spec_dir is not None else sp.parent
+    else:
+        loaded_spec = spec
+        resolved_spec_dir = (
+            Path(spec_dir).expanduser().resolve()
+            if spec_dir is not None
+            else (Path(spec_path).expanduser().resolve().parent if spec_path is not None else Path.cwd())
+        )
+        resolved_spec_path = (
+            Path(spec_path).expanduser().resolve()
+            if spec_path is not None
+            else (resolved_spec_dir / "deck.json")
+        )
+    resolved_ws = Path(workspace).expanduser().resolve() if workspace is not None else None
+    builder = DeckBuilder(
+        loaded_spec,
+        spec_dir=resolved_spec_dir,
+        workspace=resolved_ws,
+        spec_path=resolved_spec_path,
+    )
+    return builder.build(Path(out_path))
+
+
 def run_quality_audit(pptx_path: Path, expected_minutes: float) -> dict[str, Any]:
     script_dir = Path(__file__).resolve().parent
     if str(script_dir) not in sys.path:
@@ -2145,6 +2225,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--spec", type=Path, required=True, help="Path to deck JSON specification.")
     parser.add_argument("--out", type=Path, required=True, help="Output .pptx file path.")
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="Optional workspace root for resolving relative image paths without falling back to CWD.",
+    )
     parser.add_argument(
         "--no-audit",
         action="store_true",
@@ -2171,8 +2257,14 @@ def main() -> int:
         return 1
 
     try:
-        spec = json.loads(args.spec.read_text(encoding="utf-8"))
-        builder = DeckBuilder(spec, spec_dir=args.spec.resolve().parent)
+        spec_path = args.spec.expanduser().resolve()
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        builder = DeckBuilder(
+            spec,
+            spec_dir=spec_path.parent,
+            workspace=args.workspace,
+            spec_path=spec_path,
+        )
         summary = builder.build(args.out)
     except Exception as exc:
         print(f"ERROR: failed to build PPTX: {exc}", file=sys.stderr)

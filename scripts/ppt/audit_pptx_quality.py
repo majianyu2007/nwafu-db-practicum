@@ -161,7 +161,7 @@ META_CRAFT_BRAG_PATTERNS = [
     ("三线表排版", re.compile(r"三线表排版")),
 ]
 
-# Unfilled student/teacher template placeholders (low in draft profile, high in release unless --anonymous)
+# Unfilled student/teacher template placeholders (low in draft/sample, high in identified+release)
 UNFILLED_TEMPLATE_PATTERNS = [
     ("姓名 · 班级 / 学号", re.compile(r"姓名\s*[·•]\s*班级\s*/\s*学号")),
     ("教师姓名", re.compile(r"教师姓名")),
@@ -169,7 +169,30 @@ UNFILLED_TEMPLATE_PATTERNS = [
     ("占位学号 XXXXXXXX", re.compile(r"\b20\d{0,2}[Xx]{4,}\b|\b[Xx]{6,}\b")),
 ]
 
+# Explicit sample identity markers (low in draft/sample, high in identified+release, ignored in anonymous)
+SAMPLE_IDENTITY_PATTERNS = [
+    ("示例学生", re.compile(r"示例学生")),
+    ("示例同学", re.compile(r"示例同学")),
+    ("软工示例班", re.compile(r"软工示例班")),
+    ("示例学号 2025000000", re.compile(r"(?<!\d)2025000000(?!\d)")),
+    ("示例指导教师", re.compile(r"示例指导教师")),
+    ("示例署名 王一明", re.compile(r"王一明")),
+    ("示例署名 陈立峰", re.compile(r"陈立峰")),
+    ("示例学号 2025010001", re.compile(r"(?<!\d)2025010001(?!\d)")),
+]
+
 VALID_PROFILES = ("draft", "release")
+VALID_SUBMISSION_MODES = ("sample", "identified", "anonymous")
+
+
+def _resolve_submission_mode(submission_mode: str | None, anonymous: bool) -> str:
+    if submission_mode is not None and submission_mode not in VALID_SUBMISSION_MODES:
+        raise ValueError(
+            f"Unsupported submission_mode {submission_mode!r}; expected one of {VALID_SUBMISSION_MODES}."
+        )
+    if anonymous:
+        return "anonymous"
+    return submission_mode if submission_mode is not None else "identified"
 
 # Hard HIGH-severity blockers: corporate / AI-architect buzzwords
 BUZZWORD_PATTERNS = [
@@ -517,7 +540,9 @@ def add_content_policy_findings(
     *,
     profile: str = "draft",
     anonymous: bool = False,
+    submission_mode: str | None = None,
 ) -> None:
+    effective_mode = _resolve_submission_mode(submission_mode, anonymous)
     _scan_pattern_group(findings, slide_no, text, source, LEAK_PATTERNS, "high", "internal_artifact_leak", "Internal script/skill leak")
     _scan_pattern_group(findings, slide_no, text, source, META_JUNK_PATTERNS, "high", "slide_meta_junk", "Slide meta-junk")
     if source == "slide":
@@ -525,17 +550,27 @@ def add_content_policy_findings(
     _scan_pattern_group(findings, slide_no, text, source, META_CRAFT_BRAG_PATTERNS, "high", "meta_craft_brag", "Drawing/export meta-craft brag")
     _scan_pattern_group(findings, slide_no, text, source, BUZZWORD_PATTERNS, "high", "banned_buzzword", "Banned AI/architect buzzword")
     _scan_pattern_group(findings, slide_no, text, source, AI_PATTERNS, "medium", "ai_template_phrase", "AI/template phrase found")
-    if not anonymous:
-        placeholder_sev = "high" if profile == "release" else "low"
+    if effective_mode != "anonymous":
+        identity_sev = "high" if (profile == "release" and effective_mode == "identified") else "low"
         _scan_pattern_group(
             findings,
             slide_no,
             text,
             source,
             UNFILLED_TEMPLATE_PATTERNS,
-            placeholder_sev,
+            identity_sev,
             "unfilled_template_field",
             "Unfilled student/teacher template field",
+        )
+        _scan_pattern_group(
+            findings,
+            slide_no,
+            text,
+            source,
+            SAMPLE_IDENTITY_PATTERNS,
+            identity_sev,
+            "sample_identity_not_replaced",
+            "Unreplaced sample identity marker",
         )
 
 
@@ -584,11 +619,20 @@ def add_text_and_font_findings(
     *,
     profile: str = "draft",
     anonymous: bool = False,
+    submission_mode: str | None = None,
 ) -> None:
     for shape in shapes:
         if not shape.text:
             continue
-        add_content_policy_findings(findings, slide_no, shape.text, "slide", profile=profile, anonymous=anonymous)
+        add_content_policy_findings(
+            findings,
+            slide_no,
+            shape.text,
+            "slide",
+            profile=profile,
+            anonymous=anonymous,
+            submission_mode=submission_mode,
+        )
         density = chars_per_square_inch(shape.text, shape.width, shape.height)
         if not shape.is_code and len(shape.text) >= 65 and density > 85:
             findings.append(
@@ -720,9 +764,12 @@ def audit_pptx(
     *,
     profile: str = "draft",
     anonymous: bool = False,
+    submission_mode: str | None = None,
 ) -> dict:
     if profile not in VALID_PROFILES:
         raise ValueError(f"Unsupported audit profile {profile!r}; expected one of {VALID_PROFILES}.")
+    effective_mode = _resolve_submission_mode(submission_mode, anonymous)
+    effective_anonymous = effective_mode == "anonymous"
     if expected_minutes is None:
         expected_minutes = float(load_course_config(course_config).defense_minutes)
     recommended_units_min = int(round(expected_minutes * 0.65 * DEFAULT_SPEAKING_RATE_PER_MIN))
@@ -751,14 +798,30 @@ def audit_pptx(
             notes_by_no[note_no] = note_text
             if note_text:
                 total_notes_units += count_spoken_units(note_text)
-                add_content_policy_findings(findings, note_no, note_text, "speaker_note", profile=profile, anonymous=anonymous)
+                add_content_policy_findings(
+                    findings,
+                    note_no,
+                    note_text,
+                    "speaker_note",
+                    profile=profile,
+                    anonymous=effective_anonymous,
+                    submission_mode=effective_mode,
+                )
 
         for slide_path in slide_paths:
             slide_no = slide_number_from_path(slide_path)
             root = parse_xml(zf.read(slide_path), slide_path)
             shapes = extract_shapes(root)
             add_bounds_findings(findings, slide_no, shapes, slide_cx, slide_cy)
-            add_text_and_font_findings(findings, slide_no, shapes, slide_cy, profile=profile, anonymous=anonymous)
+            add_text_and_font_findings(
+                findings,
+                slide_no,
+                shapes,
+                slide_cy,
+                profile=profile,
+                anonymous=effective_anonymous,
+                submission_mode=effective_mode,
+            )
             add_image_findings(findings, slide_no, shapes, slide_cx, slide_cy)
             add_alignment_findings(findings, slide_no, shapes)
             note_text = notes_by_no.get(slide_no, "")
@@ -802,7 +865,8 @@ def audit_pptx(
     return {
         "file": str(path),
         "profile": profile,
-        "anonymous": anonymous,
+        "submission_mode": effective_mode,
+        "anonymous": effective_anonymous,
         "slide_count": len(slide_summaries),
         "media_count": media_count,
         "notes_count": len(notes_paths),
@@ -897,9 +961,15 @@ def parse_args() -> argparse.Namespace:
         help="Audit profile: 'draft' reports unfilled template fields as low hints; 'release' blocks them as high.",
     )
     parser.add_argument(
+        "--submission-mode",
+        choices=list(VALID_SUBMISSION_MODES),
+        default=None,
+        help="Submission identity mode: 'identified' (default, blocks placeholders and sample identities in release), 'sample' (allows explicit sample identity markers), or 'anonymous' (suppresses identity checks).",
+    )
+    parser.add_argument(
         "--anonymous",
         action="store_true",
-        help="Allow anonymous submission (suppress unfilled student/teacher identity placeholder checks).",
+        help="Allow anonymous submission (equivalent to --submission-mode anonymous).",
     )
     parser.add_argument("--fail-on", choices=["high", "medium", "low", "none"], default="high")
     return parser.parse_args()
@@ -916,6 +986,7 @@ def main() -> int:
         course_config=args.course_config,
         profile=args.profile,
         anonymous=args.anonymous,
+        submission_mode=args.submission_mode,
     )
     report = markdown_report(result)
     json_text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"

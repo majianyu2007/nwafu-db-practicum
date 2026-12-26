@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 import struct
 import subprocess
@@ -374,6 +375,106 @@ def test_image_object_contract_and_hidden_dir(tmp: Path) -> None:
             raise AssertionError(f"Expected ValueError for invalid image spec: {bad_spec}")
 
 
+def test_workspace_asset_resolution_beats_cwd(tmp: Path) -> None:
+    """T75/T76/T77: --workspace resolves from ws root and NEVER falls back to CWD."""
+    sys.path.insert(0, str(SCRIPT_DIR))
+    import build_pptx  # type: ignore
+
+    ws = tmp / "ws"
+    deck_dir = ws / "ppt"
+    deck_dir.mkdir(parents=True, exist_ok=True)
+    fake_cwd = tmp / "fake_cwd"
+    fake_cwd.mkdir(parents=True, exist_ok=True)
+
+    ws_png_bytes = make_tiny_png(512, 512, rgb=(27, 94, 32))
+    cwd_png_bytes = make_tiny_png(256, 256, rgb=(180, 30, 30))
+    (ws / "figure.png").write_bytes(ws_png_bytes)
+    (fake_cwd / "figure.png").write_bytes(cwd_png_bytes)
+
+    spec = {
+        "title": "工作区资源解析测试",
+        "expected_minutes": 1,
+        "slides": [
+            {
+                "type": "two_col",
+                "kicker": "测试 · workspace",
+                "title": "工作区图片优先且绝不回退到进程当前目录",
+                "bullets": [
+                    "workspace/figure.png 为 512x512",
+                    "CWD/figure.png 为 256x256 同名干扰图",
+                ],
+                "image": "figure.png",
+                "seconds": 30,
+                "notes": "验证指定工作区时严格嵌入工作区根目录图片，绝不误用当前目录同名图片。" * 2,
+            },
+        ],
+    }
+    spec_path = deck_dir / "deck.json"
+    spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+    out_cli = tmp / "ws_cli.pptx"
+
+    # 1. CLI --workspace must embed ws/figure.png (512x512), NOT fake_cwd/figure.png (256x256)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(BUILD_SCRIPT),
+            "--spec", str(spec_path),
+            "--out", str(out_cli),
+            "--workspace", str(ws),
+            "--no-audit",
+            "--json",
+        ],
+        cwd=str(fake_cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, f"build_pptx --workspace failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+    with zipfile.ZipFile(out_cli, "r") as zf:
+        embedded = zf.read("ppt/media/image1.png")
+    assert embedded == ws_png_bytes, "Embedded image did not match workspace/figure.png!"
+    embedded_path = tmp / "embedded_check.png"
+    embedded_path.write_bytes(embedded)
+    _, _, ew, eh = build_pptx.detect_image_info(embedded_path)
+    assert (ew, eh) == (512, 512), f"Expected 512x512 from workspace, got {(ew, eh)}"
+
+    # 2. Programmatic build_pptx(..., workspace=ws) matches CLI behavior
+    out_api = tmp / "ws_api.pptx"
+    prev_cwd = Path.cwd()
+    try:
+        os.chdir(fake_cwd)
+        build_pptx.build_pptx(spec_path, out_api, workspace=ws)
+    finally:
+        os.chdir(prev_cwd)
+    with zipfile.ZipFile(out_api, "r") as zf:
+        assert zf.read("ppt/media/image1.png") == ws_png_bytes
+
+    # 3. Missing image in workspace must FAIL instead of falling back to CWD decoy
+    (ws / "figure.png").unlink()
+    out_missing = tmp / "ws_missing.pptx"
+    proc_missing = subprocess.run(
+        [
+            sys.executable,
+            str(BUILD_SCRIPT),
+            "--spec", str(spec_path),
+            "--out", str(out_missing),
+            "--workspace", str(ws),
+            "--no-audit",
+            "--json",
+        ],
+        cwd=str(fake_cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc_missing.returncode != 0, "Expected failure when image is missing in workspace even if CWD has decoy!"
+    assert not out_missing.exists(), "Output PPTX should not be created when asset is missing in workspace!"
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nwafu-build-pptx-") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -381,7 +482,8 @@ def main() -> int:
         test_legacy_takeaway_ignored_and_no_empty_placeholder(tmp)
         test_embedded_png_and_jpeg_parser(tmp)
         test_image_object_contract_and_hidden_dir(tmp)
-    print("OK: sample 9-slide deck, closing banner, legacy compatibility, embedded PNG/JPEG, image object contract, XML escaping, and auto-audit tests passed.")
+        test_workspace_asset_resolution_beats_cwd(tmp)
+    print("OK: sample 9-slide deck, closing banner, legacy compatibility, embedded PNG/JPEG, image object contract, workspace asset resolution, XML escaping, and auto-audit tests passed.")
     return 0
 
 

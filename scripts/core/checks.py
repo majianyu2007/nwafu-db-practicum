@@ -28,6 +28,7 @@ from .builders import (
     is_ppt_png_stale,
     list_json_files,
     list_recursive_typ_files,
+    list_top_typ_files,
     load_json_strict_file,
     pick_paper_pdf,
     pick_pptx_file,
@@ -42,9 +43,12 @@ from .lifecycle import (
     compute_course_config_sha256,
     discover_diagram_specs,
     discover_global_er_spec,
+    extract_typst_deps,
 )
 from .manifest import load_manifest_strict, sha256_file
 from .status import Status, aggregate_status, coerce_status
+
+VALID_SUBMISSION_MODES: tuple[str, ...] = ("sample", "identified", "anonymous")
 
 UNFILLED_TEMPLATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("姓名 · 班级 / 学号", re.compile(r"姓名\s*[·•]\s*班级\s*/\s*学号")),
@@ -53,8 +57,153 @@ UNFILLED_TEMPLATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("占位学号 XXXXXXXX", re.compile(r"\b20\d{0,2}[Xx]{4,}\b|\b[Xx]{6,}\b")),
 )
 
+# Must stay aligned with scripts/ppt/audit_pptx_quality.py SAMPLE_IDENTITY_PATTERNS.
+SAMPLE_IDENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("示例学生", re.compile(r"示例学生")),
+    ("示例同学", re.compile(r"示例同学")),
+    ("软工示例班", re.compile(r"软工示例班")),
+    ("示例学号 2025000000", re.compile(r"(?<!\d)2025000000(?!\d)")),
+    ("示例指导教师", re.compile(r"示例指导教师")),
+    ("示例署名 王一明", re.compile(r"王一明")),
+    ("示例署名 陈立峰", re.compile(r"陈立峰")),
+    ("示例学号 2025010001", re.compile(r"(?<!\d)2025010001(?!\d)")),
+)
 
-def scan_typst_unfilled_templates(ws_root: Path, paths: dict[str, str]) -> list[str]:
+
+def resolve_submission_mode(
+    cli_mode: str | None = None,
+    anonymous_flag: bool = False,
+    manifest_data: dict[str, Any] | None = None,
+) -> str:
+    """Resolve submission identity mode with strict precedence (P2-08 / T80).
+
+    Priority:
+      1. Explicit CLI ``--submission-mode``
+      2. Explicit CLI ``--anonymous`` flag (maps to ``"anonymous"``)
+      3. ``practicum.json["submission"]["mode"]``
+      4. Legacy ``practicum.json["anonymous_submission"]`` (``True`` -> ``"anonymous"``)
+      5. Default ``"identified"``
+    """
+    if cli_mode is not None:
+        norm = str(cli_mode).strip().lower()
+        if norm not in VALID_SUBMISSION_MODES:
+            raise ValueError(
+                f"Unsupported submission_mode {cli_mode!r}; expected one of {VALID_SUBMISSION_MODES}"
+            )
+        return norm
+    if anonymous_flag:
+        return "anonymous"
+    data = manifest_data if isinstance(manifest_data, dict) else {}
+    sub = data.get("submission")
+    if isinstance(sub, dict):
+        mode_val = sub.get("mode")
+        if isinstance(mode_val, str) and mode_val.strip().lower() in VALID_SUBMISSION_MODES:
+            return mode_val.strip().lower()
+    if bool(data.get("anonymous_submission", False)):
+        return "anonymous"
+    return "identified"
+
+
+def _scan_single_typ_file(
+    ws_root: Path,
+    typ_fp: Path,
+    *,
+    include_sample_identity: bool = False,
+) -> list[str]:
+    try:
+        text = read_text_utf8(typ_fp, errors="replace")
+    except OSError:
+        return []
+    rel = typ_fp.resolve().relative_to(ws_root).as_posix()
+    patterns = (
+        UNFILLED_TEMPLATE_PATTERNS + SAMPLE_IDENTITY_PATTERNS
+        if include_sample_identity
+        else UNFILLED_TEMPLATE_PATTERNS
+    )
+    hits: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("//"):
+            continue
+        for label, pat in patterns:
+            m = pat.search(line)
+            if m:
+                hits.append(f"{rel}:{lineno}: unfilled template field '{label}' ({m.group(0)!r})")
+    return hits
+
+
+def _pick_report_entry_typ(ws_root: Path, paths: dict[str, str]) -> Path | None:
+    report_dir = ws_root / paths["report_dir"]
+    if not report_dir.is_dir():
+        return None
+    preferred = report_dir / "report.typ"
+    if preferred.is_file():
+        return preferred
+    top_typs = [p for p in list_top_typ_files(report_dir) if not p.name.startswith("_")]
+    paper_pdf = pick_paper_pdf(report_dir)
+    if paper_pdf is not None:
+        for cand in top_typs:
+            if cand.stem == paper_pdf.stem:
+                return cand
+    if top_typs:
+        return sorted(top_typs)[0]
+    all_top = list_top_typ_files(report_dir)
+    return sorted(all_top)[0] if all_top else None
+
+
+def scan_typst_unfilled_templates_scoped(
+    ws_root: Path,
+    paths: dict[str, str],
+    *,
+    include_sample_identity: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Scan main paper ``.typ`` and its transitive ``extract_typst_deps`` closure (P2-07 / T79).
+
+    Returns ``(blocking_hits, unrelated_info_hits)``. Unreferenced draft files (e.g.
+    ``report/_unrelated.typ``) never block release.
+    """
+    root = ws_root.resolve()
+    tables_dir = root / paths["tables_dir"]
+    diagrams_dir = root / paths["diagrams_dir"]
+    deliv_dir = root / paths["deliverables_dir"]
+    all_typs = list_recursive_typ_files(
+        root / paths["report_dir"],
+        exclude_dirs=(tables_dir, diagrams_dir, deliv_dir),
+    )
+    if not all_typs:
+        return [], []
+
+    main_typ = _pick_report_entry_typ(root, paths)
+    blocking_set: set[Path] = set()
+    if main_typ is not None and main_typ.is_file():
+        blocking_set.add(main_typ.resolve())
+        deps_res = extract_typst_deps(root, main_typ)
+        for dep_rel in deps_res.deps:
+            dep_fp = (root / dep_rel).resolve()
+            if dep_fp.suffix.lower() == ".typ" and dep_fp.is_file():
+                blocking_set.add(dep_fp)
+    else:
+        blocking_set.update(p.resolve() for p in all_typs)
+
+    blocking_hits: list[str] = []
+    unrelated_info_hits: list[str] = []
+    for typ_fp in all_typs:
+        hits = _scan_single_typ_file(root, typ_fp, include_sample_identity=include_sample_identity)
+        if not hits:
+            continue
+        if typ_fp.resolve() in blocking_set:
+            blocking_hits.extend(hits)
+        else:
+            unrelated_info_hits.extend(hits)
+    return blocking_hits, unrelated_info_hits
+
+
+def scan_typst_unfilled_templates(
+    ws_root: Path,
+    paths: dict[str, str],
+    *,
+    include_sample_identity: bool = False,
+) -> list[str]:
     """Scan ``report/**/*.typ`` (excluding generated ``tables_dir``) for unfilled template placeholders."""
     root = ws_root.resolve()
     tables_dir = root / paths["tables_dir"]
@@ -66,19 +215,7 @@ def scan_typst_unfilled_templates(ws_root: Path, paths: dict[str, str]) -> list[
     )
     hits: list[str] = []
     for typ_fp in typ_files:
-        try:
-            text = read_text_utf8(typ_fp, errors="replace")
-        except OSError:
-            continue
-        rel = typ_fp.resolve().relative_to(root).as_posix()
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            stripped = line.lstrip()
-            if stripped.startswith("//"):
-                continue
-            for label, pat in UNFILLED_TEMPLATE_PATTERNS:
-                m = pat.search(line)
-                if m:
-                    hits.append(f"{rel}:{lineno}: unfilled template field '{label}' ({m.group(0)!r})")
+        hits.extend(_scan_single_typ_file(root, typ_fp, include_sample_identity=include_sample_identity))
     return hits
 
 
@@ -618,6 +755,7 @@ def check_ppt(
     strict: bool,
     profile: str,
     anonymous: bool = False,
+    submission_mode: str | None = None,
     config: CourseConfig | None = None,
 ) -> dict[str, Any]:
     if not PPT_AUDIT_SCRIPT.is_file():
@@ -631,6 +769,7 @@ def check_ppt(
         return stage_result("ppt", Status.SKIPPED, f"No built .pptx found under {paths['ppt_dir']}/")
 
     cfg = config if config is not None else load_course_config()
+    eff_mode = resolve_submission_mode(cli_mode=submission_mode, anonymous_flag=anonymous)
     fail_on = "medium" if (strict or profile == "release") else "high"
     expected_minutes = str(ppt_cfg.get("expected_minutes", cfg.defense_minutes))
     cmd = [
@@ -643,10 +782,10 @@ def check_ppt(
         profile,
         "--fail-on",
         fail_on,
+        "--submission-mode",
+        eff_mode,
         "--json",
     ]
-    if anonymous:
-        cmd.append("--anonymous")
     proc = run_cmd(cmd)
     parsed = None
     try:
@@ -664,7 +803,7 @@ def check_ppt(
         status = Status.PASS if proc.returncode == 0 else Status.FAIL
         summary = (
             f"{pptx_file.relative_to(ws_root).as_posix()} ({slides} slides, ~{est} min): "
-            f"high={high}, medium={med}, low={low} (fail-on={fail_on})"
+            f"high={high}, medium={med}, low={low} (fail-on={fail_on}, mode={eff_mode})"
         )
         detail_lines: list[str] = []
         if status is Status.FAIL:
@@ -675,7 +814,12 @@ def check_ppt(
             "ppt",
             status,
             summary,
-            details={"file": pptx_file.relative_to(ws_root).as_posix(), "finding_counts": fc, "estimated_minutes": est},
+            details={
+                "file": pptx_file.relative_to(ws_root).as_posix(),
+                "finding_counts": fc,
+                "estimated_minutes": est,
+                "submission_mode": eff_mode,
+            },
             output=trim_output("\n".join(detail_lines), max_lines=12),
         )
 
@@ -694,14 +838,17 @@ def check_release_completeness(
     qa_stage: dict[str, Any],
     *,
     anonymous: bool = False,
+    submission_mode: str | None = None,
     config: CourseConfig | None = None,
 ) -> dict[str, Any]:
     """Verify full deliverable completeness, global E-R delivery, unfilled templates, and required tools."""
     ws_root = ws_dir.resolve()
     cfg = config if config is not None else load_course_config()
+    eff_mode = resolve_submission_mode(cli_mode=submission_mode, anonymous_flag=anonymous)
     req_dfd = cfg.dfd_levels
     missing: list[str] = []
     unfilled_fields: list[str] = []
+    unrelated_info: list[str] = []
 
     diag_specs = discover_diagram_specs(ws_root, paths)
     if manifest_res.status != "READY":
@@ -740,18 +887,31 @@ def check_release_completeness(
     if not global_er_deliv.is_file():
         missing.append(f"{paths['deliverables_dir']}/02-概念设计/全局E-R图.edx")
 
-    # P2-09 / T67 & T68: block unfilled template fields in report/**/*.typ unless anonymous.
-    if not anonymous:
-        unfilled_fields = scan_typst_unfilled_templates(ws_root, paths)
+    # P2-07 / T79 + P2-08 / T80: scan ONLY real entry Typst file and transitive deps.
+    if eff_mode != "anonymous":
+        unfilled_fields, unrelated_info = scan_typst_unfilled_templates_scoped(
+            ws_root,
+            paths,
+            include_sample_identity=(eff_mode == "identified"),
+        )
 
+    info_details = {"unrelated_template_info": unrelated_info} if unrelated_info else {}
     if unfilled_fields:
         out_lines = [f"- {m}" for m in missing] + [f"- UNFILLED_TEMPLATE: {u}" for u in unfilled_fields]
+        if unrelated_info:
+            out_lines.extend(f"- INFO (unreferenced): {u}" for u in unrelated_info)
         return stage_result(
             "release",
             Status.FAIL,
             f"Release blocked: {len(unfilled_fields)} unfilled template field(s) in report/"
             + (f" and {len(missing)} missing item(s)" if missing else ""),
-            details={"missing": missing, "unfilled_fields": unfilled_fields, "anonymous": anonymous},
+            details={
+                "missing": missing,
+                "unfilled_fields": unfilled_fields,
+                "anonymous": eff_mode == "anonymous",
+                "submission_mode": eff_mode,
+                **info_details,
+            },
             output=trim_output("\n".join(out_lines), max_lines=20),
         )
     if missing:
@@ -759,14 +919,32 @@ def check_release_completeness(
             "release",
             Status.INCOMPLETE,
             f"Release incomplete: {len(missing)} required item(s) or tool(s) missing",
-            details={"missing": missing, "unfilled_fields": [], "anonymous": anonymous},
+            details={
+                "missing": missing,
+                "unfilled_fields": [],
+                "anonymous": eff_mode == "anonymous",
+                "submission_mode": eff_mode,
+                **info_details,
+            },
             output="\n".join(f"- {m}" for m in missing),
         )
+    info_lines = [f"INFO (unreferenced): {u}" for u in unrelated_info]
+    summary = f"All required release deliverables and tools are present (mode={eff_mode})"
+    if unrelated_info:
+        summary += f"; {len(unrelated_info)} info notice(s) in unreferenced draft file(s)"
     return stage_result(
         "release",
         Status.PASS,
-        "All required release deliverables and tools are present",
-        details={"missing": [], "unfilled_fields": [], "anonymous": anonymous, "global_er": global_er_sel.rel_path},
+        summary,
+        details={
+            "missing": [],
+            "unfilled_fields": [],
+            "anonymous": eff_mode == "anonymous",
+            "submission_mode": eff_mode,
+            "global_er": global_er_sel.rel_path,
+            **info_details,
+        },
+        output=trim_output("\n".join(info_lines), max_lines=10),
     )
 
 

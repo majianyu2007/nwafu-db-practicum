@@ -101,6 +101,7 @@ def run_audit(
     fail_on: str = "high",
     profile: str | None = None,
     anonymous: bool = False,
+    submission_mode: str | None = None,
 ) -> tuple[int, dict]:
     cmd = [sys.executable, str(AUDIT_SCRIPT), str(pptx_path), "--json"]
     if json_out is not None:
@@ -110,6 +111,8 @@ def run_audit(
         cmd.extend(["--expected-minutes", str(expected_minutes)])
     if profile is not None:
         cmd.extend(["--profile", profile])
+    if submission_mode is not None:
+        cmd.extend(["--submission-mode", submission_mode])
     if anonymous:
         cmd.append("--anonymous")
     proc = subprocess.run(
@@ -364,6 +367,101 @@ def test_unfilled_template_field_profiles_and_anonymous(tmp: Path) -> None:
     assert data_anon["anonymous"] is True
 
 
+def test_submission_modes_sample_identified_anonymous(tmp: Path) -> None:
+    """T80: submission_mode tri-state (sample | identified | anonymous) gating on sample identities."""
+    slide = make_slide_xml(
+        make_text_shape(500000, 400000, 10000000, 600000, "汇报人：示例学生 · 软工示例班 / 2025000000", sz_pt=18.0)
+        + make_text_shape(500000, 1100000, 10000000, 600000, "指导教师：示例指导教师  协作：示例同学 学号2025000000", sz_pt=16.0)
+        + make_text_shape(500000, 1800000, 10000000, 600000, "旧样例残留：王一明 / 2025010001 / 陈立峰", sz_pt=16.0)
+        + make_text_shape(500000, 2500000, 10000000, 600000, "模板变量：{{student_name}}", sz_pt=16.0)
+        + make_pic_shape(500000, 3200000, 6800000, 3000000)
+        + make_text_shape(10200000, 6440000, 1400000, 290000, "1 / 1", name="FooterPageNum", sz_pt=12.0)
+    )
+    note = make_notes_xml("各位老师好，这是样例身份三态门禁测试。", 1)
+    pptx = tmp / "sample_identity.pptx"
+    build_pptx(pptx, [slide], [note])
+
+    # 1. identified (default) + release -> blocks both unfilled placeholders and sample identities as high
+    rc_id_rel, data_id_rel = run_audit(pptx, None, fail_on="high", profile="release")
+    assert rc_id_rel == 1, f"identified+release must block sample identities: {data_id_rel['findings']}"
+    assert data_id_rel["submission_mode"] == "identified"
+    assert data_id_rel["anonymous"] is False
+    id_sample_hits = [f for f in data_id_rel["findings"] if f["code"] == "sample_identity_not_replaced"]
+    id_unfilled_hits = [f for f in data_id_rel["findings"] if f["code"] == "unfilled_template_field"]
+    assert id_sample_hits and all(f["severity"] == "high" for f in id_sample_hits), id_sample_hits
+    assert id_unfilled_hits and all(f["severity"] == "high" for f in id_unfilled_hits), id_unfilled_hits
+    joined_msgs = " ".join(f["message"] for f in id_sample_hits)
+    for token in ("示例学生", "示例同学", "软工示例班", "2025000000", "示例指导教师", "王一明", "陈立峰", "2025010001"):
+        assert token in joined_msgs, f"missing sample identity pattern {token!r} in {joined_msgs}"
+
+    # 2. identified + draft -> low hints, non-blocking
+    rc_id_draft, data_id_draft = run_audit(pptx, None, fail_on="high", profile="draft", submission_mode="identified")
+    assert rc_id_draft == 0, f"identified+draft must not block: {data_id_draft['findings']}"
+    assert all(
+        f["severity"] == "low"
+        for f in data_id_draft["findings"]
+        if f["code"] in {"sample_identity_not_replaced", "unfilled_template_field"}
+    )
+
+    # 3. sample + release -> allows explicit sample identities (low/non-blocking)
+    rc_sample, data_sample = run_audit(pptx, None, fail_on="high", profile="release", submission_mode="sample")
+    assert rc_sample == 0, f"sample+release must allow sample identity markers: {data_sample['findings']}"
+    assert data_sample["submission_mode"] == "sample"
+    assert data_sample["anonymous"] is False
+    assert data_sample["finding_counts"]["high"] == 0, data_sample["findings"]
+    assert data_sample["finding_counts"]["medium"] == 0, data_sample["findings"]
+    assert all(
+        f["severity"] == "low"
+        for f in data_sample["findings"]
+        if f["code"] in {"sample_identity_not_replaced", "unfilled_template_field"}
+    )
+
+    # 4. anonymous + release via --submission-mode anonymous -> passes with zero identity findings
+    rc_anon, data_anon = run_audit(pptx, None, fail_on="high", profile="release", submission_mode="anonymous")
+    assert rc_anon == 0, f"anonymous+release must pass cleanly: {data_anon['findings']}"
+    assert data_anon["submission_mode"] == "anonymous"
+    assert data_anon["anonymous"] is True
+    assert not [
+        f for f in data_anon["findings"]
+        if f["code"] in {"sample_identity_not_replaced", "unfilled_template_field"}
+    ], data_anon["findings"]
+
+    # 5. Real templates/sample_toy/deck.json end-to-end check
+    sample_toy_deck = SCRIPT_DIR.parent.parent / "templates" / "sample_toy" / "deck.json"
+    sample_toy_pptx = tmp / "sample_toy.pptx"
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT_DIR / "build_pptx.py"), "--spec", str(sample_toy_deck), "--out", str(sample_toy_pptx), "--no-audit"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, f"sample_toy build failed:\n{proc.stdout}\n{proc.stderr}"
+
+    rc_toy_id, toy_id = run_audit(sample_toy_pptx, None, expected_minutes=5.0, fail_on="high", profile="release", submission_mode="identified")
+    assert rc_toy_id == 1, f"sample_toy must be blocked under identified+release: {toy_id['findings']}"
+    assert any(f["code"] == "sample_identity_not_replaced" and f["severity"] == "high" for f in toy_id["findings"]), toy_id["findings"]
+
+    rc_toy_sample, toy_sample = run_audit(sample_toy_pptx, None, expected_minutes=5.0, fail_on="high", profile="release", submission_mode="sample")
+    assert rc_toy_sample == 0, f"sample_toy must pass under sample+release: {toy_sample['findings']}"
+    assert toy_sample["finding_counts"]["high"] == 0, toy_sample["findings"]
+
+    rc_toy_anon, toy_anon = run_audit(sample_toy_pptx, None, expected_minutes=5.0, fail_on="high", profile="release", submission_mode="anonymous")
+    assert rc_toy_anon == 0, f"sample_toy must pass under anonymous+release: {toy_anon['findings']}"
+    assert not [f for f in toy_anon["findings"] if f["code"] in {"sample_identity_not_replaced", "unfilled_template_field"}]
+
+    # 6. Validate schemas/practicum.schema.json accepts submission object & rejects invalid mode
+    schema_path = SCRIPT_DIR.parent.parent / "schemas" / "practicum.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    sub_schema = schema["properties"]["submission"]
+    assert sub_schema["additionalProperties"] is False
+    assert sub_schema["properties"]["mode"]["enum"] == ["sample", "identified", "anonymous"]
+    for field in ("student_name", "student_id", "class_name", "instructor"):
+        assert sub_schema["properties"][field]["type"] == ["string", "null"]
+    assert "anonymous_submission" in schema["properties"]
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nwafu-ppt-audit-") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -374,7 +472,8 @@ def main() -> int:
         test_r2_qa_cheatsheet_template_prompt_and_number_mismatch(tmp)
         test_context_aware_dev_trace_vs_domain_topics(tmp)
         test_unfilled_template_field_profiles_and_anonymous(tmp)
-    print("OK: clean, defective, anti-leak, meta-junk, meta-craft-brag, buzzword, font-size, Q/A, consistency, context-aware, and profile/anonymous audit self-tests passed.")
+        test_submission_modes_sample_identified_anonymous(tmp)
+    print("OK: clean, defective, anti-leak, meta-junk, meta-craft-brag, buzzword, font-size, Q/A, consistency, context-aware, profile/anonymous, and submission-mode audit self-tests passed.")
     return 0
 
 

@@ -24,6 +24,17 @@
     "anonymous_submission": {
       "type": "boolean"
     },
+    "submission": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "type": "string", "enum": ["sample", "identified", "anonymous"] },
+        "student_name": { "type": ["string", "null"] },
+        "student_id": { "type": ["string", "null"] },
+        "class_name": { "type": ["string", "null"] },
+        "instructor": { "type": ["string", "null"] }
+      }
+    },
     "paths": {
       "type": "object",
       "required": ["tfd_dir", "dfd_dir", "er_dir", "dd_file", "relations_file"],
