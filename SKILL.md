@@ -1,6 +1,6 @@
 ---
 name: nwafu-db-practicum
-description: 西农数据库实践实训助手（NWAFU Database Practicum Assistant）。实用型、按需切入的西北农林科技大学《数据库综合实践》辅助技能，面向 Oracle 19c 与 PL/SQL Developer。内置官方技术交付标准、超星 4 份官方教学文档与 4 节实践视频精读、18 篇课堂笔记、《数据库系统概论（第6版）》全书可检索文本、Edraw 7.0/8–14 原生 .edx + SVG 绘图生成器（三层 DFD 与 Chen E-R）、跨产出物 QA 校验器（DFD/五表 DD/E-R→3NF）、Oracle 19c SQL 静态校验与分步打包器、跨平台托管浏览器与双模式超星只读 CLI / AI 副驾、Typst 教师模板转换、内嵌 5 分钟答辩 PPT（含强制 qu-ai-wei 双端门禁与 Typst 16:9 幻灯片）、qu-ai-wei 去 AI 味润色，以及跨平台安装与环境体检脚本。用户只需用自然语言下达指令，Agent 自动查库、跑工具并推进，不死板卡进度，也不要求用户读文档。
+description: 西农数据库实践实训助手（NWAFU Database Practicum Assistant）。实用型、按需切入的西北农林科技大学《数据库综合实践》辅助技能，面向 Oracle 19c 与 PL/SQL Developer。内置官方技术交付标准、超星 4 份官方教学文档与 4 节实践视频精读、18 篇课堂笔记、《数据库系统概论（第6版）》全书可检索文本、统一工作区 CLI（init/build/check）、Edraw 7.0/8–14 原生 .edx + SVG 生成器（TFD 业务流程图、三层 DFD 与 Chen E-R）、SSOT Typst/Markdown 表格渲染器、跨产出物 QA 校验器（DFD/五表 DD/E-R→3NF）、Oracle 19c SQL 静态校验与跨系统 UTF-8/GBK 分步打包器、跨平台托管浏览器与双模式超星只读 CLI / AI 副驾、Typst 教师模板转换、零依赖可编辑 5 分钟答辩 PPTX 构建器（含强制 qu-ai-wei 双端门禁与 Typst 16:9 幻灯片）、qu-ai-wei 去 AI 味润色，以及跨平台安装与环境体检脚本。用户只需用自然语言下达指令，Agent 自动查库、跑工具并推进，不死板卡进度，也不要求用户读文档。
 ---
 
 # 西农数据库实践实训助手（`nwafu-db-practicum`）
@@ -32,17 +32,19 @@ description: 西农数据库实践实训助手（NWAFU Database Practicum Assist
 
 | 用户需求场景 | Agent 先读的权威参考 | 配套执行脚本 / 工具 |
 |---|---|---|
+| **初始化外部工作区 / 一键构建与总检** | [`references/workspace.md`](references/workspace.md) | `python3 scripts/practicum.py init --title "<课题名>" --out <dir>` / `build --dir <dir> --encoding both` / `check --dir <dir> --strict` |
 | **选题评估 / 查产出规范与权重** | [`references/practicum-requirements/README.md`](references/practicum-requirements/README.md)、[`references/official-docs/practicum-briefing.md`](references/official-docs/practicum-briefing.md) | — |
-| **需求分析（TFD / 三层 DFD / 五表 DD）** | [`references/official-docs/requirements-analysis-guide.md`](references/official-docs/requirements-analysis-guide.md)、[`references/official-docs/practicum-videos.md`](references/official-docs/practicum-videos.md)、[`references/edraw/README.md`](references/edraw/README.md) | `python3 scripts/edraw/generate_edraw.py --mode dfd --spec <json> --out-edx <out.edx> --out-svg <out.svg>` |
+| **需求分析（TFD / 三层 DFD / 五表 DD）** | [`references/official-docs/requirements-analysis-guide.md`](references/official-docs/requirements-analysis-guide.md)、[`references/official-docs/practicum-videos.md`](references/official-docs/practicum-videos.md)、[`references/edraw/README.md`](references/edraw/README.md) | `python3 scripts/edraw/generate_edraw.py --mode tfd\|dfd --spec <json> --out-edx <out.edx> --out-svg <out.svg>` |
 | **概念设计（自底向上分/全局 E-R）** | [`references/official-docs/ch07-database-design-slides.md`](references/official-docs/ch07-database-design-slides.md)、[`references/edraw/README.md`](references/edraw/README.md)、[`references/textbook/chapters/appendix-高校本科教务管理ER与关系模式.md`](references/textbook/chapters/appendix-高校本科教务管理ER与关系模式.md) | `python3 scripts/edraw/generate_edraw.py --mode er --spec <json> --out-edx <out.edx> --out-svg <out.svg>` |
 | **逻辑与物理设计 + 跨产出物 QA 校验（DFD/DD/E-R→3NF）** | [`references/qa/README.md`](references/qa/README.md)、[`references/official-docs/ch07-database-design-slides.md`](references/official-docs/ch07-database-design-slides.md)、[`references/textbook/chapters/ch06-关系数据理论.md`](references/textbook/chapters/ch06-关系数据理论.md) | `python3 scripts/qa/check_artifacts.py --dfd-dir <dir> --dd <dd.json> --er <er.json> --relations <rel.json> --strict` |
-| **Oracle 19c SQL 编写、静态校验与分步打包** | [`references/oracle/README.md`](references/oracle/README.md)、[`references/course-notes/README.md`](references/course-notes/README.md) | `python3 scripts/oracle/validate_oracle_sql.py <dir> --strict`、`python3 scripts/oracle/package_sql.py --from-dir <src> --out-dir <out>` |
+| **SSOT 表格渲染（DD 五表 / 物理表结构 / 3NF → Typst & MD）** | [`references/render/README.md`](references/render/README.md)、[`references/qa/README.md`](references/qa/README.md) | `python3 scripts/render/render_tables.py --dd <dd.json> --relations <rel.json> --format both --out-dir <dir>` |
+| **Oracle 19c SQL 编写、静态校验与跨系统 UTF-8/GBK 打包** | [`references/oracle/README.md`](references/oracle/README.md)、[`references/course-notes/README.md`](references/course-notes/README.md) | `python3 scripts/oracle/validate_oracle_sql.py <dir> --strict`、`python3 scripts/oracle/package_sql.py --from-dir <src> --out-dir <out> --encoding both` |
 | **Oracle 19c `exp`/`imp` 导出备份或跨用户导入** | [`references/official-docs/oracle-import-export.md`](references/official-docs/oracle-import-export.md) | 按指南输出交互应答步骤或单行 `exp`/`imp` 命令 |
 | **超星只读查询（课程/须知/章节/资料/作业/考试/签到/AI）** | [`scripts/chaoxing/README.md`](scripts/chaoxing/README.md)、[`references/chaoxing-api/README.md`](references/chaoxing-api/README.md) | `python3 scripts/chaoxing/cli.py <子命令>`（先 `sync-cookies`） |
 | **托管浏览器登录 / 超星 AI 陪练副驾（半自动/全自动）** | [`references/browser/managed-browser.md`](references/browser/managed-browser.md) | `python3 scripts/browser/launch_managed_browser.py --nwafu`、`python3 scripts/browser/chaoxing_copilot.py` |
 | **课程论文 Typst 排版 / 教师 Word·PDF 模板 1:1 转 Typst** | [`references/typst/guide.md`](references/typst/guide.md)、[`templates/typst/README.md`](templates/typst/README.md) | `typst compile templates/typst/starter.typ /tmp/out.pdf` |
 | **中文报告去 AI 味润色（内嵌定稿或单章审计）** | [`references/qu-ai-wei/README.md`](references/qu-ai-wei/README.md)、[`references/qu-ai-wei/db-practicum-adaptation.md`](references/qu-ai-wei/db-practicum-adaptation.md) | 先读 [`upstream-rules.md`](references/qu-ai-wei/upstream-rules.md)，按需查 `pattern-catalog.md` / `editing-boundaries.md` |
-| **5 分钟答辩 PPT / 讲稿 / 离线 Typst 16:9 幻灯片** | [`references/ppt/README.md`](references/ppt/README.md)（含 `nature-paper2ppt` + 强制 `qu-ai-wei` 双端门禁） | `python3 scripts/ppt/audit_pptx_quality.py <deck.pptx> --expected-minutes 5`、`typst compile scripts/ppt/typst_slides_starter.typ /tmp/slides.pdf` |
+| **5 分钟答辩 PPT / 讲稿 / 离线 Typst 16:9 幻灯片** | [`references/ppt/README.md`](references/ppt/README.md)（含 `nature-paper2ppt` + 强制 `qu-ai-wei` 双端门禁） | `python3 scripts/ppt/build_pptx.py --spec <deck.json> --out <deck.pptx>`（自动审计）、`typst compile scripts/ppt/typst_slides_starter.typ /tmp/slides.pdf` |
 | **跨平台安装、多客户端迁移与环境体检** | [`references/install.md`](references/install.md) | `python3 scripts/doctor.py`、`./scripts/install.sh` / `scripts/install.ps1` |
 
 ---
@@ -53,11 +55,12 @@ description: 西农数据库实践实训助手（NWAFU Database Practicum Assist
 - **只读查询**：先跑 `python3 scripts/chaoxing/cli.py whoami` → 失效时跑 `sync-cookies && whoami` → 浏览器未开或未登录时跑 `python3 scripts/browser/launch_managed_browser.py --nwafu`（macOS/Windows/Linux 通用，亦保留 `launch_managed_browser.sh`），提示用户在窗口完成登录后继续查询 `courses --filter 数据库` 及各子命令。
 - **AI 助教 / AI 陪练交互**：通过 `scripts/browser/chaoxing_copilot.py` 操作，**默认半自动**（`ai-open` → `ai-prefill --text "..."` 停在发送前，用户确认点击后用 `ai-wait-reply` / `ai-read` 回收回复）；仅在用户明确授权全自动并知悉风险后才启用 `ai-send --auto-send --ack-risk --wait-reply`。注意：实测超星 AI 对 `DI`/`DS`/`S` 概念偶有混淆，一切规范仍以本地权威文档与 `scripts/qa/check_artifacts.py` 为准。
 
-### 2. 绘图、跨产出物 QA 与 Oracle 19c 校验流水线
-- **Edraw 绘图**：按 [`references/edraw/README.md`](references/edraw/README.md) 写 JSON 规格，跑 `scripts/edraw/generate_edraw.py` 同时产出 **Edraw 7.0 与 EdrawMax 8–14 均可原生打开的 `.edx`** 及可直接嵌入 Typst/PPT 的高清 `.svg`。
-- **交付前双校验**：图/表/模式定稿前自动跑 `scripts/qa/check_artifacts.py --strict`（复核 DFD 平衡、五表 DD 一致性与 Armstrong 3NF）；Oracle 脚本定稿前自动跑 `scripts/oracle/validate_oracle_sql.py --strict` 并用 `package_sql.py` 打包为 PL/SQL Developer Command Window 可一键运行的脚本集。
+### 2. 统一工作区、绘图、SSOT 渲染、QA 与 Oracle 19c 流水线
+- **外部工作区编排**：所有学生项目产出落在技能仓库**之外**；用 `scripts/practicum.py init/build/check` 一键建脚手架、自动检测并构建图表/SQL/PPT、并统一汇总 QA/Oracle/PPT 审计仪表盘（详见 [`references/workspace.md`](references/workspace.md)）。
+- **Edraw 绘图**：按 [`references/edraw/README.md`](references/edraw/README.md) 写 JSON 规格，跑 `scripts/edraw/generate_edraw.py --mode tfd|dfd|er` 同时产出 **Edraw 7.0 与 EdrawMax 8–14 均可原生打开的 `.edx`** 及高清 `.svg`（TFD 多业务可打包多页 `.edx`）。
+- **SSOT 表格与双校验**：用 `scripts/render/render_tables.py` 将 `dd.json`/`relations.json` 直出零漂移 Typst 三线表与 Markdown 表；定稿前自动跑 `scripts/qa/check_artifacts.py --strict`（复核 DFD 平衡、五表 DD 一致性与 Armstrong 3NF）与 `scripts/oracle/validate_oracle_sql.py --strict`（含编码 hygiene 检查），再用 `package_sql.py --encoding both` 打包 UTF-8 主包 + 无损 GBK/CRLF 镜像及带 `NLS_LANG` 的 Windows `.bat` 运行脚本。
 
 ### 3. Typst 排版、5 分钟答辩 PPT 与 `qu-ai-wei` 门禁
 - **Typst 论文**：教师正式模板未下发前不臆造封面版式；收到 Word/PDF 模板后按 [`references/typst/guide.md`](references/typst/guide.md) 1:1 重建并逐页视觉比对。
-- **5 分钟 PPT**：默认走 [`references/ppt/README.md`](references/ppt/README.md) 生成 8–10 页可编辑 `.pptx`（带逐页讲稿），用户指定时可改出 `scripts/ppt/typst_slides_starter.typ` 16:9 PDF；**幻灯片正文与讲稿双端均须过 `qu-ai-wei` 内嵌模式与 `audit_pptx_quality.py` 审计**。
+- **5 分钟 PPT**：默认用零依赖 `scripts/ppt/build_pptx.py` 由 JSON 直出 8–10 页可编辑 16:9 `.pptx`（含原生讲稿并自动跑 `audit_pptx_quality.py`）；用户指定时可改出 `scripts/ppt/typst_slides_starter.typ` 16:9 PDF。**幻灯片正文与讲稿双端均须过 `qu-ai-wei` 内嵌模式与审计门禁**。
 - **`qu-ai-wei` 润色**：论文/PPT 流水线使用**内嵌模式**（绝不把 `【门检】`/`【打磨报告】` 写入正文或 `.typ`）；用户点名润色单章时用**普通模式**。严格保护 Oracle 19c SQL/PL-SQL、对象名、E-R 基数、3NF 推导、实测结果与 Typst 标记；仅用于提升可读性，不用于规避查重或 AIGC 规范。
