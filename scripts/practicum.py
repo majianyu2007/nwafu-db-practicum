@@ -1351,20 +1351,25 @@ def _check_qa(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[str, An
 
     dfd_dir = ws_dir / paths["dfd_dir"]
     has_dfd = bool(_list_json_files(dfd_dir))
+    tfd_dir = ws_dir / paths["tfd_dir"]
+    has_tfd = bool(_list_json_files(tfd_dir))
     dd_path = ws_dir / paths["dd_file"]
     has_dd = _dd_has_content(dd_path)
     er_file = _pick_er_file(ws_dir / paths["er_dir"])
     rel_path = ws_dir / paths["relations_file"]
     has_rel = _relations_has_content(rel_path)
 
-    if not any((has_dfd, has_dd, er_file, has_rel)):
-        return _stage_result("qa", "SKIPPED", "No DFD/DD/ER/relations specs authored yet")
+    if not any((has_dfd, has_tfd, has_dd, er_file, has_rel)):
+        return _stage_result("qa", "SKIPPED", "No DFD/TFD/DD/ER/relations specs authored yet")
 
     cmd = [sys.executable, str(QA_SCRIPT), "--json"]
     checked: list[str] = []
     if has_dfd:
         cmd.extend(["--dfd-dir", str(dfd_dir)])
         checked.append("DFD")
+    if has_tfd:
+        cmd.extend(["--tfd-dir", str(tfd_dir)])
+        checked.append("TFD")
     if has_dd:
         cmd.extend(["--dd", str(dd_path)])
         checked.append("DD")

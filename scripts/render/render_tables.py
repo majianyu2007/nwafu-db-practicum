@@ -1281,7 +1281,7 @@ def _format_constraints_and_meta(
     if di_row is not None and not col_meta.get("check") and not extra_constraint:
         rng = _clean_text(di_row.get("range"), empty="")
         if rng and rng not in ("—", "-"):
-            if "非空" in rng and "NOT NULL" not in tokens:
+            if "非空" in rng and col_meta.get("nullable") is not True and "NOT NULL" not in tokens:
                 tokens.append("NOT NULL")
             if "唯一" in rng and "PK" not in tokens and "UNIQUE" not in tokens and col not in fk_by_col:
                 tokens.append("UNIQUE")

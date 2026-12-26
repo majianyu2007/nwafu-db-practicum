@@ -1504,14 +1504,25 @@ def _check_semantic_quality_rules(summary: BundleSummary) -> list[Issue]:
     for tname, schema in sorted(summary.schemas.items()):
         if not schema.declared or not schema.unique_keys:
             continue
-        t_pat = re.compile(rf"\b{re.escape(tname)}\b", flags=re.IGNORECASE)
+        t_pat = re.compile(
+            rf"\b(?:FROM|INTO|UPDATE|DELETE\s+FROM)\s+{re.escape(tname)}\b",
+            flags=re.IGNORECASE,
+        )
         matched_unit: tuple[str, int, str, str] | None = None
         for fname, u_line, u_type, u_name, u_raw in summary.plsql_units:
             if not t_pat.search(u_raw):
                 continue
+            # Require the cancel filter to appear in the same statement/query context as the table
             if _CANCEL_FILTER_RE.search(u_raw):
-                matched_unit = (fname, u_line, u_type, u_name)
-                break
+                # Narrow check: avoid false match when the cancel filter targets a different table in the same unit
+                stmt_pat = re.compile(
+                    rf"\b(?:FROM|INTO|UPDATE)\s+{re.escape(tname)}\b[^;]*?{_CANCEL_FILTER_RE.pattern}",
+                    flags=re.IGNORECASE | re.DOTALL,
+                )
+                insert_pat = re.compile(rf"\bINSERT\s+INTO\s+{re.escape(tname)}\b", flags=re.IGNORECASE)
+                if stmt_pat.search(u_raw) or (insert_pat.search(u_raw) and _CANCEL_FILTER_RE.search(u_raw)):
+                    matched_unit = (fname, u_line, u_type, u_name)
+                    break
         if matched_unit is not None:
             fname, u_line, u_type, u_name = matched_unit
             for uk in schema.unique_keys:
