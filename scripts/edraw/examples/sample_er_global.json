@@ -1,0 +1,55 @@
+{
+  "title": "玩具进销存管理系统——全局 E-R 图（实体-联系骨架）",
+  "page_name": "全局E-R图",
+  "show_attributes": false,
+  "entities": [
+    {"id": "supplier", "name": "供应商"},
+    {"id": "purchase", "name": "采购单"},
+    {"id": "toy", "name": "玩具商品"},
+    {"id": "damage", "name": "报损单"},
+    {"id": "sale", "name": "销售单"},
+    {"id": "customer", "name": "顾客"}
+  ],
+  "relationships": [
+    {
+      "id": "r_supply",
+      "name": "供货",
+      "ends": [
+        {"entity": "supplier", "card": "1"},
+        {"entity": "purchase", "card": "n"}
+      ]
+    },
+    {
+      "id": "r_buy",
+      "name": "采购明细",
+      "ends": [
+        {"entity": "purchase", "card": "m"},
+        {"entity": "toy", "card": "n"}
+      ]
+    },
+    {
+      "id": "r_loss",
+      "name": "报损登记",
+      "ends": [
+        {"entity": "toy", "card": "1"},
+        {"entity": "damage", "card": "n"}
+      ]
+    },
+    {
+      "id": "r_sell_item",
+      "name": "销售明细",
+      "ends": [
+        {"entity": "toy", "card": "m"},
+        {"entity": "sale", "card": "n"}
+      ]
+    },
+    {
+      "id": "r_order",
+      "name": "购买",
+      "ends": [
+        {"entity": "customer", "card": "1"},
+        {"entity": "sale", "card": "n"}
+      ]
+    }
+  ]
+}

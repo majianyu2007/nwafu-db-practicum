@@ -1,0 +1,38 @@
+{
+  "title": "玩具进销存管理系统——第二层数据流程图（1层图）",
+  "page_name": "1层DFD",
+  "process_style": "rounded",
+  "boundary": {
+    "id": "P0",
+    "label": "P0 玩具进销存管理系统"
+  },
+  "externals": [
+    {"id": "E1", "name": "供应商", "side": "left"},
+    {"id": "E2", "name": "顾客", "side": "right"}
+  ],
+  "processes": [
+    {"id": "P1", "name": "采购管理"},
+    {"id": "P2", "name": "盘存与报损"},
+    {"id": "P3", "name": "销售管理"}
+  ],
+  "stores": [
+    {"id": "S2", "name": "采购记录"},
+    {"id": "S1", "name": "库存账目"},
+    {"id": "S3", "name": "报损记录"},
+    {"id": "S4", "name": "销售记录"}
+  ],
+  "flows": [
+    {"id": "F1", "from": "P1", "to": "E1", "label": "采购订货单"},
+    {"id": "F2", "from": "E1", "to": "P1", "label": "送货单与发票"},
+    {"id": "F3", "from": "P1", "to": "S2", "label": "采购明细"},
+    {"id": "F4", "from": "P1", "to": "S1", "label": "入库数量"},
+    {"id": "F5", "from": "S1", "to": "P2", "label": "当前库存清单"},
+    {"id": "F6", "from": "P2", "to": "S1", "label": "盘点修正量"},
+    {"id": "F7", "from": "P2", "to": "S3", "label": "报损记录单"},
+    {"id": "F8", "from": "E2", "to": "P3", "label": "购货请求与货款"},
+    {"id": "F9", "from": "P3", "to": "E2", "label": "销售小票"},
+    {"id": "F10", "from": "S1", "to": "P3", "label": "库存校验"},
+    {"id": "F11", "from": "P3", "to": "S1", "label": "出库扣减"},
+    {"id": "F12", "from": "P3", "to": "S4", "label": "销售明细"}
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "title": "教学选课模块——Chen 氏分 E-R 图",
+  "page_name": "分E-R图",
+  "show_attributes": true,
+  "entities": [
+    {
+      "id": "student",
+      "name": "学生",
+      "attributes": [
+        {"name": "学号", "pk": true},
+        {"name": "姓名"},
+        {"name": "性别"},
+        {"name": "专业"}
+      ]
+    },
+    {
+      "id": "course",
+      "name": "课程",
+      "attributes": [
+        {"name": "课程号", "pk": true},
+        {"name": "课程名"},
+        {"name": "学分"}
+      ]
+    },
+    {
+      "id": "teacher",
+      "name": "教师",
+      "attributes": [
+        {"name": "工号", "pk": true},
+        {"name": "教师姓名"},
+        {"name": "职称"}
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "sc",
+      "name": "选课",
+      "ends": [
+        {"entity": "student", "card": "m"},
+        {"entity": "course", "card": "n"}
+      ],
+      "attributes": [
+        {"name": "成绩"}
+      ]
+    },
+    {
+      "id": "teach",
+      "name": "讲授",
+      "ends": [
+        {"entity": "teacher", "card": "1"},
+        {"entity": "course", "card": "n"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,185 @@
+"""Shared scene-graph dataclasses for Edraw 7.0 (.edx) and SVG rendering."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+ShapeKind = Literal[
+    "dfd_external",      # Rectangle (E1 供应商)
+    "dfd_process",       # Gane-Sarson rounded rectangle with top ID band (P1 / 采购管理)
+    "dfd_process_circle",# Yourdon-DeMarco circle process
+    "dfd_store",         # Open-ended right rectangle with left ID compartment (S1 | 库存账目)
+    "dfd_boundary",      # Dashed rectangle enclosing decomposed parent process
+    "er_entity",         # Rectangle (optionally weak double rectangle)
+    "er_relationship",   # Diamond (optionally identifying double diamond)
+    "er_attribute",      # Ellipse (optionally pk underlined, multivalued double, derived dashed)
+    "label",             # Borderless title / annotation text box
+]
+
+ConnectorStyle = Literal["orthogonal", "straight"]
+
+
+@dataclass
+class CPoint:
+    """Connection point in local shape coordinates (origin = top-left of shape)."""
+
+    id: int        # 1-based Edraw CPoint ID -> ToPart = 100 + id
+    x: float       # Local X (0..width)
+    y: float       # Local Y (0..height)
+    fx: str = ""   # Optional Edraw formula e.g. Width*0.5
+    fy: str = ""   # Optional Edraw formula e.g. Height*0.5
+    side: str = "" # Hint: top, right, bottom, left, center
+
+
+@dataclass
+class NodeShape:
+    """A visual node on a diagram page (Edraw internal units: 4 units = 1 mm)."""
+
+    uid: str                 # Logical user ID (e.g., "P1", "E1", "ent_student")
+    edraw_id: int            # Unique positive integer ID in the .edx document
+    kind: ShapeKind
+    x: float                 # Center X (GPinX) in page coordinates
+    y: float                 # Center Y (GPinY) in page coordinates
+    width: float
+    height: float
+    label: str               # Main display label
+    code: str = ""           # Optional prefix ID (e.g., "P1.1", "S1", "E1")
+    fill: str = "#FFFFFF"
+    stroke: str = "#1E293B"
+    stroke_width: float = 1.4
+    dashed: bool = False
+    double_border: bool = False
+    underline: bool = False
+    bold: bool = False
+    font_size: float = 10.5  # Font size in pt (Edraw FontHeight)
+    header_ratio: float = 0.30  # For dfd_process top band or dfd_store left compartment
+    cpoints: list[CPoint] = field(default_factory=list)
+
+    @property
+    def left(self) -> float:
+        return self.x - self.width / 2.0
+
+    @property
+    def right(self) -> float:
+        return self.x + self.width / 2.0
+
+    @property
+    def top(self) -> float:
+        return self.y - self.height / 2.0
+
+    @property
+    def bottom(self) -> float:
+        return self.y + self.height / 2.0
+
+    def cpoint_world(self, cp_id: int) -> tuple[float, float]:
+        for cp in self.cpoints:
+            if cp.id == cp_id:
+                return (self.left + cp.x, self.top + cp.y)
+        return (self.x, self.y)
+
+
+@dataclass
+class EdgeConnector:
+    """A connector between two shapes (glued in Edraw 7.0 via Connects)."""
+
+    edraw_id: int
+    from_uid: str
+    to_uid: str
+    from_shape_id: int
+    to_shape_id: int
+    from_cp_id: int
+    to_cp_id: int
+    points: list[tuple[float, float]]  # Page-coordinate polyline (first=begin, last=end)
+    style: ConnectorStyle = "orthogonal"
+    label: str = ""                    # Middle label (e.g., "F1 库存清单")
+    begin_label: str = ""              # Near-start label (e.g., cardinality "1")
+    end_label: str = ""                # Near-end label (e.g., cardinality "n")
+    label_pos: tuple[float, float] | None = None
+    end_arrow: bool = True
+    begin_arrow: bool = False
+    stroke: str = "#334155"
+    stroke_width: float = 1.25
+    dashed: bool = False
+    font_size: float = 9.5
+
+
+@dataclass
+class DiagramPage:
+    """One page/tab of an Edraw 7.0 document (and one standalone SVG preview)."""
+
+    name: str
+    title: str
+    width: float             # Page width in Edraw units (e.g. 1188 = A4 landscape 297mm)
+    height: float            # Page height in Edraw units (e.g. 840 = A4 landscape 210mm)
+    nodes: list[NodeShape] = field(default_factory=list)
+    edges: list[EdgeConnector] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def estimate_text_width(text: str, font_pt: float = 10.5) -> float:
+    """Estimate rendered width in Edraw units (4 units = 1 mm ~= 2.835 pt; ~1.33 px/pt)."""
+    if not text:
+        return 0.0
+    max_w = 0.0
+    for line in text.splitlines():
+        w = 0.0
+        for ch in line:
+            o = ord(ch)
+            if o >= 0x2E80:  # CJK ideographs & full-width punctuation
+                w += font_pt * 1.42
+            elif ch in "WM@#%&":
+                w += font_pt * 1.05
+            elif ch in "ilI1.,:;|! ":
+                w += font_pt * 0.45
+            else:
+                w += font_pt * 0.78
+        if w > max_w:
+            max_w = w
+    return max_w
+
+
+def build_standard_cpoints(width: float, height: float, kind: ShapeKind) -> list[CPoint]:
+    """Create well-positioned Edraw CPoints with formulas matching Edraw 7.0 stencils."""
+    if kind == "er_relationship":
+        # Diamond: 4 vertices + center (matches Chen ERD.edt Relationship)
+        return [
+            CPoint(1, width * 0.5, 0.0, "Width*0.5", "0", "top"),
+            CPoint(2, width, height * 0.5, "Width*1", "Height*0.5", "right"),
+            CPoint(3, width * 0.5, height, "Width*0.5", "Height*1", "bottom"),
+            CPoint(4, 0.0, height * 0.5, "0", "Height*0.5", "left"),
+            CPoint(5, width * 0.5, height * 0.5, "Width*0.5", "Height*0.5", "center"),
+        ]
+
+    if kind in ("er_attribute", "dfd_process_circle"):
+        # Ellipse / circle: 4 cardinal + 4 diagonal points on ellipse perimeter
+        rx, ry = width * 0.5, height * 0.5
+        d = 0.70710678  # cos(45)
+        return [
+            CPoint(1, rx, 0.0, "Width*0.5", "0", "top"),
+            CPoint(2, width, ry, "Width*1", "Height*0.5", "right"),
+            CPoint(3, rx, height, "Width*0.5", "Height*1", "bottom"),
+            CPoint(4, 0.0, ry, "0", "Height*0.5", "left"),
+            CPoint(5, rx * (1.0 + d), ry * (1.0 - d), "Width*0.85355", "Height*0.14645", "tr"),
+            CPoint(6, rx * (1.0 + d), ry * (1.0 + d), "Width*0.85355", "Height*0.85355", "br"),
+            CPoint(7, rx * (1.0 - d), ry * (1.0 + d), "Width*0.14645", "Height*0.85355", "bl"),
+            CPoint(8, rx * (1.0 - d), ry * (1.0 - d), "Width*0.14645", "Height*0.14645", "tl"),
+        ]
+
+    # Rectangles / Rounded Processes / Data Stores: 4 cardinal + 8 offset ports
+    # Side ports at 0.38 / 0.74 stay cleanly below dfd_process top ID band (0.28).
+    return [
+        CPoint(1, width * 0.5, 0.0, "Width*0.5", "0", "top"),
+        CPoint(2, width, height * 0.56, "Width*1", "Height*0.56", "right"),
+        CPoint(3, width * 0.5, height, "Width*0.5", "Height*1", "bottom"),
+        CPoint(4, 0.0, height * 0.56, "0", "Height*0.56", "left"),
+        CPoint(5, width * 0.28, 0.0, "Width*0.28", "0", "top_l"),
+        CPoint(6, width * 0.72, 0.0, "Width*0.72", "0", "top_r"),
+        CPoint(7, width, height * 0.38, "Width*1", "Height*0.38", "right_t"),
+        CPoint(8, width, height * 0.76, "Width*1", "Height*0.76", "right_b"),
+        CPoint(9, width * 0.28, height, "Width*0.28", "Height*1", "bottom_l"),
+        CPoint(10, width * 0.72, height, "Width*0.72", "Height*1", "bottom_r"),
+        CPoint(11, 0.0, height * 0.38, "0", "Height*0.38", "left_t"),
+        CPoint(12, 0.0, height * 0.76, "0", "Height*0.76", "left_b"),
+    ]

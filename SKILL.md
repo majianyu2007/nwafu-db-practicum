@@ -1,152 +1,70 @@
 ---
 name: nwafu-db-practicum
-description: 西农数据库实践实训助手（NWAFU Database Practicum Assistant）。实用型、按需切入的西北农林科技大学《数据库综合实践》辅助技能，面向 Oracle 19c 与 PL/SQL Developer，内置官方质量标准（三层 DFD 与五表数据字典、自底向上分/全局 E-R 图、3NF 关系模式与视图索引、Oracle 19c SQL/PL-SQL 实施与 10-20 行真实数据、课程论文与 5 分钟 PPT 汇报）、《数据库原理与应用》18 篇课堂笔记、《数据库系统概论（第6版）》全书可检索文本、托管浏览器与已完成实测校准的超星学习通只读 CLI、Typst 教师模板转换与编译指南，以及基于 qu-ai-wei 的简体中文去 AI 味润色。听从用户指令随时从任意模块切入并推荐可执行操作，不死板卡时间节点或阶段顺序。
+description: 西农数据库实践实训助手（NWAFU Database Practicum Assistant）。实用型、按需切入的西北农林科技大学《数据库综合实践》辅助技能，面向 Oracle 19c 与 PL/SQL Developer。内置官方技术交付标准与 4 份超星官方教学文档汇编（选题约束、三层 DFD 与五表数据字典、自底向上分/全局 E-R、6 条转换规则与 3NF/视图/索引、Oracle 19c SQL/PL-SQL 与 exp/imp 导出导入、课程论文与 5 分钟 PPT）、零依赖 Edraw 7.0 原生 .edx + SVG 绘图生成器（三层 DFD 与 Chen E-R）、《数据库原理与应用》18 篇课堂笔记、《数据库系统概论（第6版）》全书可检索文本、可见托管浏览器与已校准超星学习通只读 CLI、Typst 教师模板转换指南，以及基于 qu-ai-wei 的去 AI 味润色。用户只需用自然语言下达指令，Agent 自动查库、跑工具并推进，不死板卡进度，也不要求用户读文档。
 ---
 
 # 西农数据库实践实训助手（`nwafu-db-practicum`）
 
-面向西北农林科技大学（NWAFU）《数据库综合实践》的**实用型、可迁移** Agent Skill，目标运行环境锁定为 **Oracle 19c** 与 **PL/SQL Developer**。
-
-> **协作原则（指令优先、按需切入）**
-> - **听从用户指令，不死板卡时间节点或固定顺序**：用户要求做什么就直接切入对应模块（例如直接写 Oracle 19c DDL/PL-SQL、校核 3NF、拉取超星课程资料与作业、转换教师模板或润色某章论文），不必强制按课程日历或从头走完前置步骤。
-> - **主动推荐可执行操作**：每次完成当前任务后，结合官方质量标准与成绩权重，简明给出 1–3 个可选的下一步操作供用户选择，由用户拍板推进。
-> - **便携迁移约定**：全部路径使用相对路径与 `$HOME` / 环境变量，零第三方 Python 依赖，不硬编码本机绝对路径，可跨 macOS / Linux / Windows 无缝迁移。
+面向西北农林科技大学（NWAFU）《数据库综合实践》的 **Agent-First、只聚焦干活、零文档负担**实训技能。**用户只需直接说出需求，不需要翻手册或记命令**——由 Agent 静默查阅权威资料、自动执行脚本，并直接交付产出与下一步建议。
 
 ---
 
-## 高优先级规则：主动查阅本地知识库（优先于模型通用记忆）
+## 一、核心执行规则（最高优先级）
 
-在进行任何 DFD / 数据字典 / E-R 建模 / 关系模式与 3NF 论证 / 视图与索引设计 / Oracle 19c SQL 与 PL-SQL 编写 / 理论答疑或论文撰写前，**必须先主动检索并读取本技能内置的三层权威资料**，而不是直接依赖模型通用记忆：
-
-1. **第一优先 — 官方要求与质量清单**：[`references/practicum-requirements/README.md`](references/practicum-requirements/README.md)（交付标准、硬性约束、成绩权重、机房与分组信息）。
-2. **第二优先 — 西农课堂笔记与 Oracle 19c 口径**：[`references/course-notes/README.md`](references/course-notes/README.md) 及 `references/course-notes/数据库原理与应用/`（18 篇完整课堂笔记与 227 张板书截图；凡涉及 **Oracle 19c / PL-SQL Developer** 具体语法、数据类型与触发器写法，均以课堂口径为准）。
-3. **第三优先 — 配套教材全书检索**：[`references/textbook/README.md`](references/textbook/README.md) 及 `references/textbook/chapters/`（王珊、杜小勇、陈红《数据库系统概论（第6版）》全书 20 个按章拆分 Markdown 文件，共 500 页并保留 `<!-- page N (book p. M) -->` 页码标记）。
-
-### 标准查阅步骤
-
-1. **按任务定位文件**：先查 `references/course-notes/README.md` 与 `references/textbook/README.md` 的「按实践任务快速映射表」（例如：DFD/DD/E-R/逻辑与物理设计 → `ch07-数据库设计.md` + 完整教务样例 `appendix-高校本科教务管理ER与关系模式.md`；3NF/无损连接/保持依赖 → `ch06-关系数据理论.md` + 第 10–11 周笔记；完整性与触发器 → `ch05-数据库完整性.md` + 第 9–10 周笔记；游标与存储过程 → `ch08-数据库编程.md` + 第 9 周笔记）。
-2. **关键词检索与精读**：在 `references/course-notes/数据库原理与应用/` 与 `references/textbook/chapters/` 中用关键字检索（如 `数据字典`、`冲突`、`3NF`、`无损连接`、`触发器`、`游标`），读取命中上下文并按需标注教材页码 `book p. M`。
-3. **交叉校对口径**：理论定义、设计方法论与术语表述以教材 + 课堂笔记为准；因教材示例默认面向标准 SQL / KingbaseES 且文本提取自扫描 OCR（极少数符号偶有 OCR 噪声），生成任何 **Oracle 19c SQL / PL-SQL** 代码与公式前须与课堂笔记交叉核对。
-
----
-
-## P0 质量标准与按需切入地图
-
-### 成绩构成（供精力分配参考）
-
-$$\text{课程总评成绩} = \text{论文及成果} \times 50\% + \text{交流汇报} \times 20\% + \text{超星} \times 20\% + \text{考勤} \times 10\%$$
-
-其中 **超星平台（20%）** = 阶段成果（60%，折合总评 12%）+ 任务点（20%，折合 4%）+ AI 实践（20%，折合 4%）。可据此优先帮用户把关高权重产出（设计质量、Oracle 19c 实装、论文与汇报 PPT），顺带提醒核对考勤、任务点与 AI 实践。
-
-### 六大核心模块（随时按需切入，参考进度仅作背景）
-
-| 模块 | 官方质量要求与核心产出 | 推荐切入/后续操作 | 课程参考进度（仅作背景） |
-|---|---|---|---|
-| **需求分析** | 自顶向下**三层 DFD**（顶层/二层/三层，父子图数据流守恒）+ **五类二维表数据字典（DD）**（数据项、数据结构、数据存储、数据处理、数据流）且与 DFD 逐一对应 | 根据选题起草三层 DFD 与五表 DD；对照 `ch07` 核查“黑洞/无源流”与命名一致 | *12/28–12/30（参考：12/30 下午交超星）* |
-| **概念结构设计** | **自底向上**：先抽实体/属性/主码/联系画**分 E-R 图**，再消除属性/命名/结构冲突合成**全局 E-R 图**（标明 `1:1`/`1:n`/`m:n`） | 从需求或表结构梳理分/全局 E-R，参照教材 `ch07` 与 `appendix` 撰写冲突消解说明 | *12/31–1/1（参考：1/1 下午交超星）* |
-| **逻辑与物理设计** | ① 全局 E-R 转关系模式（标 PK/FK）；② 逐表写出函数依赖并证明**达到 3NF**（分解保证无损连接与保持依赖）；③ 设计外模式**视图（View）**；④ 规划物理**索引（Index）** | 参照 `ch06` 与第 10–11 周笔记逐表做 3NF 审计与“一事一地”分解；补全视图与索引理由 | *1/4* |
-| **Oracle 19c 实施** | 严格用 **Oracle 19c SQL / PL-SQL** 建表及三类完整性约束，导入**每表 10–20 行真实自收集原始数据**（显式 `COMMIT`），建立并验证**索引、视图、存储过程、触发器** | 生成可直接运行于 **PL/SQL Developer** 的分层脚本与违约/触发测试用例 | *1/5–1/6* |
-| **课程论文撰写** | 汇总全套设计、SQL 脚本与实测结果；按教师官方格式转 Typst 排版编译，并用 `qu-ai-wei` 去 AI 味审校 | 收到教师模板后转 Typst；逐章起草/去 AI 味润色；导出 PDF 检查版式 | *1/7* |
-| **汇报交流与完善** | 准备约 **5 分钟汇报 PPT**（建议 8–10 页，突出选题、E-R、3NF 与 Oracle 19c 演示），汇报后修订论文并打包提交材料 | 提炼 5 分钟讲稿与 PPT 页面大纲；按答辩反馈快速修订终稿 | *1/8（参考：1/8 下午分班汇报）* |
+1. **指令优先、按需切入、聚焦产出**
+   - 用户要求做什么就立即切入对应模块（例如直接画 DFD/DD、写 Oracle 19c DDL/PL-SQL、审 3NF、拉超星资料/作业、转教师 Word 模板或润色论文），不按固定顺序卡步骤。
+   - 每次完成当前任务后，结合产出权重（论文及成果 **50%**、汇报 **20%**、超星阶段成果/任务点/AI 实践 **20%**）主动给出 **1–3 个可执行下一步**，由用户拍板。
+2. **先静默查本地四层权威资料，再干活（优先于模型记忆）**
+   - 任何设计、代码、理论校验或文档撰写前，Agent 须静默读取对应参考，绝不把文档链接甩给用户让其自查：
+     1. **官方技术交付标准**：[`references/practicum-requirements/README.md`](references/practicum-requirements/README.md)（选题约束、6 大交付模块硬规范、质量权重、交稿自检清单）。
+     2. **超星 4 份官方教学文档汇编**：[`references/official-docs/README.md`](references/official-docs/README.md)（课程目标与选题约束、DFD/五表 DD 标准、第 7 章设计课件、Oracle 19c `exp`/`imp`）。
+     3. **西农课堂笔记与 Oracle 19c 口径**：[`references/course-notes/README.md`](references/course-notes/README.md)（18 篇笔记 + 227 张板书截图 + **Oracle 19c / PL-SQL Developer 唯一语法与排错口径**）。
+     4. **配套教材全书检索**：[`references/textbook/README.md`](references/textbook/README.md)（王珊《数据库系统概论（第6版）》20 个按章拆分 Markdown，500 页含 `book p. M` 页码标记；注意教材默认标准 SQL/KingbaseES 且含极少量 OCR 噪声，生成代码须以课堂 Oracle 19c 口径核对）。
+3. **运行环境硬锁定：Oracle 19c + PL/SQL Developer**
+   - 所有 DDL/DML/PL-SQL 必须严格遵循 **Oracle 19c** 语法（`VARCHAR2`/`NUMBER`/`DATE`+`TO_DATE`/`FETCH FIRST N ROWS ONLY`/`GENERATED BY DEFAULT AS IDENTITY`/独立行 `/` / 显式 `COMMIT` / `BEFORE ... FOR EACH ROW` 改 `:NEW` 避开 `ORA-04091`），**严禁出现任何 MySQL 方言**（`AUTO_INCREMENT`、`DATETIME`、`ENUM`、`LIMIT`、`DELIMITER`）。完整口径见 [`references/course-notes/README.md`](references/course-notes/README.md#三nwafu-课堂-oracle-19c-与-plsql-developer-口径备忘)。
+4. **读写与安全红线（不可违背）**
+   - **凭证隔离**：绝不索要、打印或提交密码、验证码、Cookie、UID/`cpi` 或 PII；运行态 Profile 与 Cookie 仅存放在 `$HOME/.nwafu-db-practicum/`（权限 `0600`），全部路径保持相对路径 / `$HOME` 可迁移。
+   - **超星严格只读**：CLI 仅做只读查询与附件下载；**登录、扫码/SSO、验证码、提交作业、AI 实践交互及带前端签名的统计图表页（`stat2-ans`）**一律由 Agent 拉起可见托管浏览器，由用户在窗口中亲自完成，严禁绕过门禁或代刷代交。
+   - **数据与结果真实**：每表 **10–20 行**原始数据须贴合真实业务语境（拒绝 `user1`/`张三`/`test` 占位数据）；SQL 与测试结论须基于 Oracle 19c 实测，绝不伪造运行结果或踩坑心得。
 
 ---
 
-## 目标运行环境：Oracle 19c + PL/SQL Developer 实操规范
+## 二、单跳任务路由表（Agent 查库与调用入口）
 
-完整口径见 [`references/course-notes/README.md`](references/course-notes/README.md#三nwafu-课堂-oracle-19c-与-plsql-developer-口径备忘)：
+收到用户请求后，按任务类型 **1 跳直达**对应权威文档或脚本：
 
-- **Oracle 19c 语法红线（严禁 MySQL 方言）**：
-  - 数据类型用 `VARCHAR2(n)`、`CHAR(n)`、`NUMBER(p,s)`、`DATE`（配 `TO_DATE('YYYY-MM-DD', 'YYYY-MM-DD')`）、`CLOB`；行数限制用 Oracle 19c 原生 `FETCH FIRST N ROWS ONLY` 或 `ROWNUM`；自增可用 `GENERATED BY DEFAULT AS IDENTITY` 或 `SEQUENCE`。严禁使用 `AUTO_INCREMENT`、`DATETIME`、`ENUM`、`LIMIT`、`DELIMITER`。
-  - 组合主键用表级 `CONSTRAINT pk_xxx PRIMARY KEY (...)`；删表遇外键依赖用 `DROP TABLE ... CASCADE CONSTRAINTS`；DML 批量插入后必须显式执行 `COMMIT;`。
-  - 修改触发器所在本表字段必须使用 `BEFORE INSERT OR UPDATE ON tbl FOR EACH ROW` 并直接给 `:NEW.列名` 赋值，严禁在 `AFTER` 触发器中 `UPDATE` 本表（避免 `ORA-04091` mutating-table 报错）。
-- **PL/SQL Developer 窗口与调试习惯**：
-  - **SQL Window**：运行单条或少量 DDL/DML/查询，直接以网格查看与截取结果表。
-  - **Command Window**：批量执行整份脚本（支持 `@script.sql`、独立行 `/`、`SET SERVEROUTPUT ON`、`SHOW ERRORS`）；所有 `CREATE OR REPLACE PROCEDURE/FUNCTION/TRIGGER` 及匿名 PL/SQL 块末尾**必须独占一行写 `/`** 才会提交编译。
-  - **Test Window**：右键存储过程/函数选择 *Test*，填入 `IN` 参数并查看 `OUT` 参数与 **DBMS Output** 标签页输出。
-  - **编译排错**：遇编译警告时在 Command Window 运行 `SHOW ERRORS`，或查询 `SELECT name, type, line, text FROM USER_ERRORS;` 定位报错行。
-
----
-
-## 实用工具模块（按需调用）
-
-### 1. 托管浏览器与超星学习通只读 CLI（已完成实测校准）
-
-详细接口文档见 [`references/browser/managed-browser.md`](references/browser/managed-browser.md)、[`references/chaoxing-api/README.md`](references/chaoxing-api/README.md) 与 [`scripts/chaoxing/README.md`](scripts/chaoxing/README.md)（纯 Bash + Python 3.10+ 标准库，零额外依赖）。
-
-1. **启动/复用可见托管浏览器**（独立 Profile `$HOME/.nwafu-db-practicum/chrome-profile`，状态文件 `$HOME/.nwafu-db-practicum/browser-state.json`，自动分配本地 CDP 端口 `9222..9239`）：
-   ```bash
-   bash scripts/browser/launch_managed_browser.sh           # 超星通用登录页
-   bash scripts/browser/launch_managed_browser.sh --nwafu   # 西农机构登录页（fid=2298）
-   ```
-   **登录必须由用户在可见浏览器窗口中亲自完成，助手严禁绕过验证码或登录门禁。**
-
-2. **同步 Cookie 并查询课程、须知、章节任务点、资料、作业、考试、签到与 AI 实践（严格只读）**：
-   ```bash
-   python3 scripts/browser/cdp_client.py status
-   python3 scripts/chaoxing/cli.py sync-cookies
-   python3 scripts/chaoxing/cli.py whoami
-   python3 scripts/chaoxing/cli.py courses --filter 数据库
-
-   # 同课号存在合班/分班时，可直接传入具体 classId 或班级名关键字消歧：
-   python3 scripts/chaoxing/cli.py notices --course <classId或班级名>
-   python3 scripts/chaoxing/cli.py chapters --course <classId或班级名>
-   python3 scripts/chaoxing/cli.py materials --course <classId或班级名> [--folder <dataId>]
-   python3 scripts/chaoxing/cli.py homeworks --course <classId或班级名>
-   python3 scripts/chaoxing/cli.py homework-detail --course <classId或班级名> --work <作业名或workId> --json --out /tmp/task.json
-   python3 scripts/chaoxing/cli.py exams --course <classId或班级名>
-   python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type sign   # 签到记录（all|sign|ai）
-   python3 scripts/chaoxing/cli.py ai-workbench --course <classId或班级名>
-   python3 scripts/chaoxing/cli.py download --objectid <objectId> --dir ./materials
-   ```
-   **与托管浏览器分工边界**：上述 CLI 覆盖全部只读查询与附件下载（自动修复中文文件名编码）；涉及签名校验的统计图表页（`stat2-ans/study-data/*`）以及一切提交作业、签到、发帖等写操作，一律在托管浏览器中由用户亲自查看与确认。
-
-### 2. Typst 排版与「教师官方模板 → Typst」转换
-
-详细指南见 [`references/typst/guide.md`](references/typst/guide.md)，模板目录见 [`templates/typst/README.md`](templates/typst/README.md)。
-
-- **不提前臆造官方版式**：在教师正式下发课程论文 Word/PDF 模板前，[`templates/typst/starter.typ`](templates/typst/starter.typ) 仅作离线零告警的最小起步/冒烟脚手架。
-- **收到教师官方模板后**：按 [`references/typst/guide.md`](references/typst/guide.md) 提取页面尺寸、页边距、字号 `pt` 映射、封面网格、标题编号（`1.1` 或 `一、（一）1.`）、页眉页脚与图表编号规则，在 `templates/typst/` 中重建正式模板并逐页比对。
-- **跨平台字体预设编译**（PDF 输出至临时目录，不提交进仓库）：
-  ```bash
-  typst compile templates/typst/starter.typ /tmp/nwafu-typst-starter.pdf
-  typst compile --input platform=windows templates/typst/starter.typ /tmp/nwafu-typst-starter.pdf
-  typst compile --input platform=linux templates/typst/starter.typ /tmp/nwafu-typst-starter.pdf
-  typst compile --input platform=source-han templates/typst/starter.typ /tmp/nwafu-typst-starter.pdf
-  ```
-
-### 3. 中文去 AI 味润色（`qu-ai-wei` 自包含规则集）
-
-完整规则与适配见 [`references/qu-ai-wei/README.md`](references/qu-ai-wei/README.md)（vendored 上游 `v0.12.0`，MIT License）。
-
-- **流程内嵌模式（Embedded Mode）**：写入 `.typ` 编译前调用时，先读 [`references/qu-ai-wei/db-practicum-adaptation.md`](references/qu-ai-wei/db-practicum-adaptation.md) 与 [`references/qu-ai-wei/upstream-rules.md`](references/qu-ai-wei/upstream-rules.md)（按需查阅 [`pattern-catalog.md`](references/qu-ai-wei/pattern-catalog.md) 与 [`editing-boundaries.md`](references/qu-ai-wei/editing-boundaries.md)），仅输出干净正文，**不得向 `.typ` 注入 `【门检】` 或 `【打磨报告】`**。
-- **交互式单章审校（Normal Mode）**：用户主动要求润色或审计某段文字时，输出 `【门检】`、终稿、`【打磨报告】`（及必要时的 `【需作者确认】`）。
-- **受保护内容**：Oracle 19c SQL/PL-SQL 代码、表名/列名/约束与对象标识符、E-R 基数、1NF–3NF 推导、实测截图与耗时数据、Typst 标记及术语原样保留；缺乏真实实测数据或个人踩坑事实时**暂停向用户确认，绝不编造数据或心得**。
-- **合规边界**：仅用于提升工程实录感与可读性，不用于规避学校查重或 AIGC 规范。
+| 用户需求场景 | Agent 先读的权威参考 | 配套执行脚本 / 工具 |
+|---|---|---|
+| **选题技术评估 / 查产出交付规范与权重** | [`references/practicum-requirements/README.md`](references/practicum-requirements/README.md)、[`references/official-docs/practicum-briefing.md`](references/official-docs/practicum-briefing.md) | — |
+| **需求分析（三层 DFD + 五表数据字典 DD + 平衡/守恒审查）** | [`references/official-docs/requirements-analysis-guide.md`](references/official-docs/requirements-analysis-guide.md)、[`references/edraw/README.md`](references/edraw/README.md)、[`references/textbook/chapters/ch07-数据库设计.md`](references/textbook/chapters/ch07-数据库设计.md) | `python3 scripts/edraw/generate_edraw.py --mode dfd --spec <json> --out-edx <out.edx> --out-svg <out.svg>` |
+| **概念设计（自底向上分 E-R → 冲突消解 → 全局 E-R）** | [`references/official-docs/ch07-database-design-slides.md`](references/official-docs/ch07-database-design-slides.md)、[`references/edraw/README.md`](references/edraw/README.md)、[`references/textbook/chapters/appendix-高校本科教务管理ER与关系模式.md`](references/textbook/chapters/appendix-高校本科教务管理ER与关系模式.md) | `python3 scripts/edraw/generate_edraw.py --mode er --spec <json> --out-edx <out.edx> --out-svg <out.svg>` |
+| **逻辑与物理设计（6 条转换规则、3NF/无损/保依赖证明、视图、索引）** | [`references/official-docs/ch07-database-design-slides.md`](references/official-docs/ch07-database-design-slides.md)、[`references/course-notes/README.md`](references/course-notes/README.md)、[`references/textbook/chapters/ch06-关系数据理论.md`](references/textbook/chapters/ch06-关系数据理论.md) | — |
+| **Oracle 19c 建表/约束/真实数据/视图/索引/过程/触发器** | [`references/course-notes/README.md`](references/course-notes/README.md)、[`references/practicum-requirements/README.md`](references/practicum-requirements/README.md#模块四oracle-19c-数据库实施) | 生成 5 层 `.sql` 脚本供 PL/SQL Developer 运行 |
+| **Oracle 19c `exp`/`imp` 导出备份或跨机/跨用户导入** | [`references/official-docs/oracle-import-export.md`](references/official-docs/oracle-import-export.md) | 提供对应 `exp`/`imp` 步骤或单行命令 |
+| **登录超星 / 查看统计图表 / 手动提交成果** | [`references/browser/managed-browser.md`](references/browser/managed-browser.md) | `bash scripts/browser/launch_managed_browser.sh --nwafu`、`python3 scripts/browser/cdp_client.py` |
+| **拉取超星课程、须知、章节任务点、资料、作业、考试、AI 实践** | [`scripts/chaoxing/README.md`](scripts/chaoxing/README.md)、[`references/chaoxing-api/README.md`](references/chaoxing-api/README.md) | `python3 scripts/chaoxing/cli.py <子命令>`（先 `sync-cookies`） |
+| **课程论文 Typst 排版 / 教师 Word·PDF 模板 1:1 转 Typst** | [`references/typst/guide.md`](references/typst/guide.md)、[`templates/typst/README.md`](templates/typst/README.md) | `typst compile templates/typst/starter.typ /tmp/out.pdf` |
+| **中文报告去 AI 味润色（内嵌定稿或交互式单章审计）** | [`references/qu-ai-wei/README.md`](references/qu-ai-wei/README.md)、[`references/qu-ai-wei/db-practicum-adaptation.md`](references/qu-ai-wei/db-practicum-adaptation.md) | 先读 [`upstream-rules.md`](references/qu-ai-wei/upstream-rules.md)，按需查 `pattern-catalog.md` / `editing-boundaries.md` |
+| **5 分钟汇报 PPT 大纲、讲稿与答辩后修订** | [`references/practicum-requirements/README.md`](references/practicum-requirements/README.md#模块六汇报交流与完善提交占总评-20) | — |
 
 ---
 
-## 安全与学术诚信红线
+## 三、工具链的 Agent 自动执行协议
 
-1. **严禁索要、输出或提交凭证与个人隐私**：绝不让用户在聊天中发送密码、验证码、Cookie 或 Token；浏览器 Profile 与 Cookie 仅存放在 `$HOME/.nwafu-db-practicum/`（权限 `0600`），严禁将 Cookie、账号 UID/`cpi` 或个人身份信息写入或提交到仓库。
-2. **严禁绕过平台门禁或执行未授权写操作**：超星脚本严格只读，绝不绕过验证码、不代签考勤、不自动刷任务点/AI 实践、不代为提交作业。
-3. **坚持真实设计与真实数据**：每表 10–20 行原始数据须贴合真实业务语境，SQL、存储过程、触发器与测试结论须基于 Oracle 19c 实测验证，不伪造运行结果。
+### 1. 超星学习通查询闭环（浏览器 + 只读 CLI）
+当用户要求查超星作业、资料、任务点、活动或 AI 实践时，Agent 按序自动执行（零第三方 Python 依赖）：
+1. 先跑 `python3 scripts/chaoxing/cli.py whoami`；若未登录或已过期，尝试 `python3 scripts/chaoxing/cli.py sync-cookies && python3 scripts/chaoxing/cli.py whoami`。
+2. 若托管浏览器未启动或浏览器内未登录，直接运行 `bash scripts/browser/launch_managed_browser.sh --nwafu`，简明提示用户在弹出窗口中亲自完成登录，登录完回复即可继续。
+3. 登录有效后静默查询 `courses --filter 数据库`（注意同课号多 `classId` 消歧），执行对应子命令（详见 [`scripts/chaoxing/README.md`](scripts/chaoxing/README.md)），仅向用户汇报整理后的关键信息。
 
----
+### 2. Edraw 7.0 原生 `.edx` + SVG 绘图（三层 DFD / Chen 氏 E-R）
+- 机房 `亿图7.0` 原生格式为 **`.edx`**（不支持 `.eddx` 且不可导入 SVG）；Agent 依据 [`references/edraw/README.md`](references/edraw/README.md) 组织 JSON 规格并调用 `scripts/edraw/generate_edraw.py` 自动校验 DFD 四大红线、同步生成可编辑 `.edx`（含 GBK 中文、主码下划线、连线吸附，支持多页打包）与高清 `.svg`（供本地视觉自检及直接嵌入 Typst/PPT）。
 
-## 仓库目录索引
+### 3. Typst 排版与教师模板转换
+- 教师下发正式 Word/PDF 模板前，不臆造封面与版式，[`templates/typst/starter.typ`](templates/typst/starter.typ) 仅作跨平台零告警冒烟脚手架。
+- 收到正式模板后，Agent 按 [`references/typst/guide.md`](references/typst/guide.md) 自动提取几何/字号/封面/标题编号/页眉页脚并在 `templates/typst/` 中重建，编译输出至 `/tmp/` 并转图逐页视觉核对。
 
-| 路径 | 用途 |
-|---|---|
-| [`references/practicum-requirements/README.md`](references/practicum-requirements/README.md) | 官方质量标准与按需模块清单（6 大模块、成绩权重、Oracle 19c 要求、参考进度与机房信息） |
-| [`references/course-notes/README.md`](references/course-notes/README.md) | 《数据库原理与应用》18 篇课堂笔记按模块索引与 Oracle 19c / PL-SQL Developer 口径备忘 |
-| [`references/course-notes/数据库原理与应用/`](references/course-notes/数据库原理与应用/00-课堂笔记索引.md) | 完整 18 篇课堂笔记与配套 227 张离线截图（全相对路径，可迁移） |
-| [`references/textbook/README.md`](references/textbook/README.md) | 《数据库系统概论（第6版）》全书检索索引与按实践任务章节映射 |
-| [`references/textbook/chapters/`](references/textbook/chapters/ch07-数据库设计.md) | 全书 20 个按章拆分可检索 Markdown 文件（500 页逐页保留书本页码标记，含附录完整教务案例） |
-| [`references/browser/managed-browser.md`](references/browser/managed-browser.md) | 可见持久化托管浏览器与 CDP 使用说明 |
-| [`scripts/browser/launch_managed_browser.sh`](scripts/browser/launch_managed_browser.sh) | 跨平台托管浏览器启动/复用脚本（支持 `--nwafu`） |
-| [`scripts/browser/cdp_client.py`](scripts/browser/cdp_client.py) | 零依赖 Python 3 CDP 控制工具（状态/标签页/正文/截图/Cookie 导出） |
-| [`references/chaoxing-api/README.md`](references/chaoxing-api/README.md) | 已完成实测校准的超星学习通只读接口规范、令牌规则与浏览器分工边界 |
-| [`scripts/chaoxing/cli.py`](scripts/chaoxing/cli.py) | 零依赖超星学习通只读 CLI（配套 `cdp_cookies.py`、`client.py`、[`README.md`](scripts/chaoxing/README.md)） |
-| [`references/typst/guide.md`](references/typst/guide.md) | Typst 跨平台字体预设、数据库排版片段与**教师模板转 Typst 重建指南** |
-| [`templates/typst/starter.typ`](templates/typst/starter.typ) | 离线零告警最小 Typst 起步/冒烟脚手架（说明见 [`templates/typst/README.md`](templates/typst/README.md)） |
-| [`references/qu-ai-wei/README.md`](references/qu-ai-wei/README.md) | 自包含 `qu-ai-wei` v0.12.0 规则集入口与数据库实践专项适配指南 [`db-practicum-adaptation.md`](references/qu-ai-wei/db-practicum-adaptation.md) |
+### 4. 去 AI 味润色（`qu-ai-wei` 自包含 `v0.12.0`）
+- **内嵌模式（写入 `.typ` 前自动定稿）**：静默读取 [`db-practicum-adaptation.md`](references/qu-ai-wei/db-practicum-adaptation.md) + [`upstream-rules.md`](references/qu-ai-wei/upstream-rules.md)，仅输出干净正文，**绝不向 `.typ` 写入 `【门检】` 或 `【打磨报告】`**。
+- **普通模式（用户点名润色/审计段落）**：输出 `【门检】`、终稿、`【打磨报告】`（缺实测数据时附 `【需作者确认】`）。
+- 严格逐字保护 Oracle 19c SQL/PL-SQL、对象标识、E-R 基数、3NF 推导、实测结果与 Typst 标记；仅提升可读性，不用于规避查重或 AIGC 规范。
