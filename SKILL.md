@@ -25,6 +25,7 @@ description: 西北农林科技大学《数据库综合实践》（Oracle 19c + 
    - **零 Skill 内部泄漏**：论文、PPT、讲稿及超星提交物**严禁**出现内部脚本（`check_artifacts.py`/`validate_oracle_sql.py`/`package_sql.py`/`render_tables.py`/`generate_edraw.py`/`build_pptx.py`/`practicum.py`/`search_kb.py`）、中间文件（`dd.json`/`relations.json`/`deck.json`）、工具/元术语（`Typst`/`SSOT`/`qu-ai-wei`/`Skill`/`Agent`）或开发批注（`微调间距`/`待补截图`/`占位`）；改写为学生工程表达（详见 [`db-practicum-adaptation.md`](references/qu-ai-wei/db-practicum-adaptation.md#6-交付物零泄漏学生口吻与实机截图协议)）。
    - **大学生口吻**：禁用架构/大厂黑话（`下沉库内`/`收敛`/`赋能`/`抓手`/`闭环`/`颗粒度`/`痛点 01`/`消解`/`演进`）；PPT 页面**禁现 `建议用时`、`本页要点` 及小于 14pt 正文**（计时仅放讲稿）。
    - **实机截图协作**：无法直连 Oracle 19c / PL/SQL Developer 时**禁放空 `[待补截图]` 占位框**；须先给出 **3–4 张截图清单**（文件名 + 截取内容），并暂用**真实核心 SQL + 格式化预期结果表**填实对应章节/幻灯片，同时在对话中注明待用户发图后可替换的页码。
+6. **干净上下文与多子代理并行**：Harness 支持子代理时，Wave 2（`SQL` ∥ `论文` ∥ `PPT`）按独占目录并行，且**撰写论文/PPT 必须启动只拿业务产物与写作指南的干净上下文子代理**（禁传构建/QA 日志或脚本细节）；单代理 Harness 按相同目录边界顺序执行，详见 [`references/orchestration.md`](references/orchestration.md)。
 
 ## 二、任务路由表
 
@@ -32,6 +33,7 @@ description: 西北农林科技大学《数据库综合实践》（Oracle 19c + 
 |---|---|---|
 | 查规范 / 课堂口径 / 教材 / 排错 | [`references/kb/README.md`](references/kb/README.md) | `python3 scripts/kb/search_kb.py "<关键词>" [--tier p0\|p1\|p2] [--top 5]` |
 | 初始化外部工作区 / 构建 / 总检 | [`references/workspace.md`](references/workspace.md) | `python3 scripts/practicum.py init\|build\|check` |
+| 多子代理并行与干净上下文隔离（论文 / PPT） | [`references/orchestration.md`](references/orchestration.md) | Wave 2 并行（`sql/src/` ∥ `report/` ∥ `ppt/`）+ 5 行交接模板 |
 | 选题评估 / 交付规范与权重 | [`references/practicum-requirements/README.md`](references/practicum-requirements/README.md)、[`references/official-docs/practicum-briefing.md`](references/official-docs/practicum-briefing.md) | — |
 | 需求分析（TFD / 三层 DFD / 五表 DD） | [`references/official-docs/requirements-analysis-guide.md`](references/official-docs/requirements-analysis-guide.md)、[`references/official-docs/practicum-videos.md`](references/official-docs/practicum-videos.md)、[`references/edraw/README.md`](references/edraw/README.md) | `python3 scripts/edraw/generate_edraw.py --mode tfd\|dfd --spec <json> --out-edx <out.edx> --out-svg <out.svg>` |
 | 概念设计（分/全局 E-R） | [`references/official-docs/ch07-database-design-slides.md`](references/official-docs/ch07-database-design-slides.md)、[`references/edraw/README.md`](references/edraw/README.md)、[`references/textbook/chapters/appendix-高校本科教务管理ER与关系模式.md`](references/textbook/chapters/appendix-高校本科教务管理ER与关系模式.md) | `python3 scripts/edraw/generate_edraw.py --mode er --spec <json> --out-edx <out.edx> --out-svg <out.svg>` |
