@@ -44,10 +44,10 @@ def make_minimal_jpeg_bytes(width: int = 400, height: int = 300) -> bytes:
     """Minimal synthetic JPEG header carrying SOF0 dimensions for parser testing."""
     sof0_payload = struct.pack(">BHHB", 8, height, width, 3) + b"\x01\x11\x00\x02\x11\x00\x03\x11\x00"
     return (
-        b"\xff\xd8"  # SOI
+        b"\xff\xd8"
         b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
         b"\xff\xc0" + struct.pack(">H", len(sof0_payload) + 2) + sof0_payload
-        + b"\xff\xd9"  # EOI
+        + b"\xff\xd9"
     )
 
 
@@ -59,12 +59,10 @@ def validate_ooxml_package(pptx_path: Path, expected_slides: int, expected_notes
         assert bad is None, f"Corrupt ZIP entry: {bad}"
         names = set(zf.namelist())
 
-        # 1. Every XML / .rels file must parse cleanly
         for name in sorted(names):
             if name.endswith(".xml") or name.endswith(".rels"):
                 ET.fromstring(zf.read(name))
 
-        # 2. Required core parts exist
         for req in (
             "[Content_Types].xml",
             "_rels/.rels",
@@ -79,7 +77,6 @@ def validate_ooxml_package(pptx_path: Path, expected_slides: int, expected_notes
         ):
             assert req in names, f"Missing required OOXML part: {req}"
 
-        # 3. Slide / note / media counts
         slides = sorted(n for n in names if n.startswith("ppt/slides/slide") and n.endswith(".xml"))
         notes = sorted(n for n in names if n.startswith("ppt/notesSlides/notesSlide") and n.endswith(".xml"))
         media = sorted(n for n in names if n.startswith("ppt/media/"))
@@ -87,26 +84,17 @@ def validate_ooxml_package(pptx_path: Path, expected_slides: int, expected_notes
         assert len(notes) == expected_notes, f"expected {expected_notes} notes, got {len(notes)}"
         assert len(media) == expected_media, f"expected {expected_media} media, got {len(media)}"
 
-        # 4. Every relationship target exists inside the package
         for rel_file in sorted(n for n in names if n.endswith(".rels")):
             root = ET.fromstring(zf.read(rel_file))
-            if rel_file == "_rels/.rels":
-                base_dir = ""
-            else:
-                # e.g. ppt/slides/_rels/slide1.xml.rels -> ppt/slides
-                base_dir = posixpath.dirname(posixpath.dirname(rel_file))
+            base_dir = "" if rel_file == "_rels/.rels" else posixpath.dirname(posixpath.dirname(rel_file))
             for rel in root.findall("r:Relationship", RELS_NS):
                 if rel.get("TargetMode") == "External":
                     continue
                 target = rel.get("Target", "")
                 assert target, f"Empty target in {rel_file}"
-                if target.startswith("/"):
-                    resolved = target.lstrip("/")
-                else:
-                    resolved = posixpath.normpath(posixpath.join(base_dir, target))
+                resolved = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join(base_dir, target))
                 assert resolved in names, f"Broken relationship in {rel_file}: {target} -> {resolved}"
 
-        # 5. [Content_Types].xml covers every slide, notesSlide, and media extension
         ct_root = ET.fromstring(zf.read("[Content_Types].xml"))
         defaults = {d.get("Extension", "").lower() for d in ct_root.findall("ct:Default", CT_NS)}
         overrides = {o.get("PartName", "") for o in ct_root.findall("ct:Override", CT_NS)}
@@ -127,14 +115,22 @@ def test_sample_defense_deck(tmp: Path) -> None:
     )
     assert proc.returncode == 0, f"build_pptx failed ({proc.returncode}):\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
     summary = json.loads(proc.stdout)
-    assert summary["slide_count"] == 8, summary
-    assert summary["notes_count"] == 8, summary
+    assert summary["slide_count"] == 9, summary
+    assert summary["notes_count"] == 9, summary
     assert summary["media_count"] == 0, summary
     assert summary["audit"]["finding_counts"] == {"high": 0, "medium": 0, "low": 0}, summary["audit"]["findings"]
 
-    validate_ooxml_package(out, expected_slides=8, expected_notes=8, expected_media=0)
+    validate_ooxml_package(out, expected_slides=9, expected_notes=9, expected_media=0)
 
-    # Run standalone audit CLI explicitly with --expected-minutes 5 --fail-on medium
+    # Confirm zero pacing tags / takeaway banners / placeholder boxes inside slide XML
+    with zipfile.ZipFile(out, "r") as zf:
+        for i in range(1, 10):
+            raw = zf.read(f"ppt/slides/slide{i}.xml").decode("utf-8")
+            for forbidden in ("建议用时", "本页要点", "待补截图", "PlaceholderBox", "TakeawayStrip", "PaceHint"):
+                assert forbidden not in raw, f"Forbidden token '{forbidden}' found on slide {i}"
+        closing_raw = zf.read("ppt/slides/slide9.xml").decode("utf-8")
+        assert "请各位老师批评指正！" in closing_raw, "Closing banner missing on slide 9"
+
     audit_json = tmp / "audit.json"
     audit_proc = subprocess.run(
         [
@@ -154,8 +150,54 @@ def test_sample_defense_deck(tmp: Path) -> None:
     assert 3.5 <= audit_data["estimated_speaking_minutes"] <= 5.75, audit_data["estimated_speaking_minutes"]
 
 
+def test_legacy_takeaway_ignored_and_no_empty_placeholder(tmp: Path) -> None:
+    spec = {
+        "title": "兼容性测试",
+        "expected_minutes": 1,
+        "slides": [
+            {
+                "type": "two_col",
+                "kicker": "01 · 测试",
+                "title": "没有右图时自动铺满且不画空白框",
+                "left_title": "说明",
+                "bullets": [
+                    { "lead": "自动全宽", "text": "没有图片或图表时自动使用全宽排版。" },
+                    { "lead": "忽略旧字段", "text": "即使传入旧版底部总结条字段也不再绘制。" },
+                ],
+                "takeaway": "本页要点：这一句不应出现在幻灯片 XML 里",
+                "seconds": 30,
+                "notes": "这一页验证没有右侧配图时，正文能自动排成整洁的全宽页面，并且字号足够清晰。" * 2,
+            },
+            {
+                "type": "closing",
+                "title": "请各位老师批评指正！",
+                "seconds": 15,
+                "notes": "感谢各位老师和同学，汇报到此结束，请各位老师批评指正。",
+            },
+        ],
+    }
+    spec_path = tmp / "compat.json"
+    spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+    out_pptx = tmp / "compat.pptx"
+    proc = subprocess.run(
+        [sys.executable, str(BUILD_SCRIPT), "--spec", str(spec_path), "--out", str(out_pptx), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"compat build failed:\n{proc.stdout}\n{proc.stderr}"
+    summary = json.loads(proc.stdout)
+    assert summary["audit"]["finding_counts"]["high"] == 0, summary["audit"]["findings"]
+    assert summary["audit"]["finding_counts"]["medium"] == 0, summary["audit"]["findings"]
+
+    with zipfile.ZipFile(out_pptx, "r") as zf:
+        s1 = zf.read("ppt/slides/slide1.xml").decode("utf-8")
+        assert "建议用时" not in s1
+        assert "本页要点" not in s1
+        assert "prstDash val=\"dash\"" not in s1
+
+
 def test_embedded_png_and_jpeg_parser(tmp: Path) -> None:
-    # Verify pure stdlib PNG + JPEG header parser directly
     sys.path.insert(0, str(SCRIPT_DIR))
     import build_pptx  # type: ignore
 
@@ -169,7 +211,6 @@ def test_embedded_png_and_jpeg_parser(tmp: Path) -> None:
     ext, ctype, w, h = build_pptx.detect_image_info(jpg_path)
     assert (ext, ctype, w, h) == ("jpeg", "image/jpeg", 400, 300), (ext, ctype, w, h)
 
-    # Build a deck embedding the real synthetic PNG inside a two_col slide + SQL special chars (<>&')
     spec = {
         "title": "含插图与转义字符测试",
         "expected_minutes": 1,
@@ -179,13 +220,13 @@ def test_embedded_png_and_jpeg_parser(tmp: Path) -> None:
                 "kicker": "测试 · 嵌入 PNG",
                 "title": "全局 E-R 图原生嵌入与等比缩放",
                 "bullets": [
-                    "PNG 宽高由纯标准库解析",
-                    "居中放置且不写入 srcRect 裁剪",
+                    "PNG 宽高由标准库解析",
+                    "居中放置且不写入裁剪属性",
                 ],
                 "image": str(png_path.name),
                 "caption": "图 1：合成 640x360 PNG 测试图",
                 "seconds": 30,
-                "notes": "这一页测试在纯标准库环境下嵌入真实 PNG 图片，并按宽高比等比缩放，同时确认没有触发任何裁剪警告或越界问题。" * 2,
+                "notes": "这一页测试嵌入真实 PNG 图片并按宽高比等比缩放，同时确认没有触发任何裁剪或越界问题。" * 2,
             },
             {
                 "type": "code",
@@ -201,7 +242,7 @@ def test_embedded_png_and_jpeg_parser(tmp: Path) -> None:
                     { "lead": "字符安全", "text": "自动转义 <、>、& 与引号，保证 XML 严格合法。" }
                 ],
                 "seconds": 30,
-                "notes": "这一页验证 SQL 片段包含小于号、大于号、与符号和单引号时，生成的幻灯片 XML 依然能够被标准解析器无错读取。" * 2,
+                "notes": "这一页验证 SQL 片段包含小于号、大于号、与符号和单引号时，生成的幻灯片 XML 依然合法。" * 2,
             },
         ],
     }
@@ -228,8 +269,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nwafu-build-pptx-") as tmp_dir:
         tmp = Path(tmp_dir)
         test_sample_defense_deck(tmp)
+        test_legacy_takeaway_ignored_and_no_empty_placeholder(tmp)
         test_embedded_png_and_jpeg_parser(tmp)
-    print("OK: sample 8-slide deck, OOXML integrity, embedded PNG/JPEG parsing, XML escaping, and auto-audit tests passed.")
+    print("OK: sample 9-slide deck, closing banner, legacy compatibility, embedded PNG/JPEG, XML escaping, and auto-audit tests passed.")
     return 0
 
 

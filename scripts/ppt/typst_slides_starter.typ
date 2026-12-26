@@ -1,33 +1,30 @@
-// 16:9 Typst 汇报幻灯片起步模板（零外部 @preview 依赖，跨平台零警告）
-// 用途：当用户明确选择 Typst 产出《数据库综合实践》5 分钟答辩幻灯片时使用。
-// 默认交付仍为可编辑 .pptx（见 references/ppt/README.md）；本文件提供轻量离线 PDF 备选。
+// 16:9 Typst 汇报幻灯片起步模板（零外部依赖，跨平台字体预设）
+// 视觉风格与 scripts/ppt/build_pptx.py 保持一致：
+//   - 大字号后排可读（正文 16pt、表格 14–15pt、标题 24–28pt、封面/封底横幅 34–38pt）
+//   - 不在页面写“建议用时”、不放“本页要点”底条、不画虚线空白截图框
 //
-// 跨平台字体预设（与 templates/typst/starter.typ 保持同一 sys.inputs 约定）：
-//   macOS（默认）: typst compile scripts/ppt/typst_slides_starter.typ /tmp/nwafu-ppt-test.pdf
-//   Windows:      typst compile --input platform=windows scripts/ppt/typst_slides_starter.typ /tmp/nwafu-ppt-test.pdf
-//   Linux:        typst compile --input platform=linux scripts/ppt/typst_slides_starter.typ /tmp/nwafu-ppt-test.pdf
-//   思源字体:      typst compile --input platform=source-han scripts/ppt/typst_slides_starter.typ /tmp/nwafu-ppt-test.pdf
+// 跨平台编译命令：
+//   macOS（默认）: typst compile scripts/ppt/typst_slides_starter.typ /tmp/nwafu-slides.pdf
+//   Windows:      typst compile --input platform=windows scripts/ppt/typst_slides_starter.typ /tmp/nwafu-slides.pdf
+//   Linux:        typst compile --input platform=linux scripts/ppt/typst_slides_starter.typ /tmp/nwafu-slides.pdf
+//   思源字体:      typst compile --input platform=source-han scripts/ppt/typst_slides_starter.typ /tmp/nwafu-slides.pdf
 
 #let platform = sys.inputs.at("platform", default: "macos")
 
 #let font-presets = (
   macos: (
-    serif: ((name: "Times New Roman", covers: "latin-in-cjk"), "Songti SC", "STSong"),
     sans: ((name: "Helvetica Neue", covers: "latin-in-cjk"), "Arial", "PingFang SC", "Heiti SC"),
     mono: ("Menlo", "DejaVu Sans Mono", "PingFang SC"),
   ),
   windows: (
-    serif: ((name: "Times New Roman", covers: "latin-in-cjk"), "SimSun"),
     sans: ((name: "Arial", covers: "latin-in-cjk"), "Microsoft YaHei", "SimHei"),
     mono: ("Consolas", "DejaVu Sans Mono", "Microsoft YaHei"),
   ),
   linux: (
-    serif: ((name: "Liberation Serif", covers: "latin-in-cjk"), "Noto Serif CJK SC"),
     sans: ((name: "Liberation Sans", covers: "latin-in-cjk"), "DejaVu Sans", "Noto Sans CJK SC"),
     mono: ("DejaVu Sans Mono", "Noto Sans CJK SC"),
   ),
   source-han: (
-    serif: ((name: "Times New Roman", covers: "latin-in-cjk"), "Source Han Serif SC"),
     sans: ((name: "Helvetica Neue", covers: "latin-in-cjk"), "Arial", "DejaVu Sans", "Source Han Sans SC"),
     mono: ("DejaVu Sans Mono", "Source Han Sans SC"),
   ),
@@ -37,45 +34,42 @@
 #let font-sans = fonts.sans
 #let font-mono = fonts.mono
 
-// 克制学术配色（白底 + 深灰正文 + 墨蓝主色 + 浅灰辅助）
 #let c-bg = rgb("#FFFFFF")
-#let c-ink = rgb("#1F2933")
-#let c-muted = rgb("#5B6670")
-#let c-accent = rgb("#1D4E6E")
-#let c-accent-soft = rgb("#EEF4F8")
-#let c-line = rgb("#D5DCE2")
-#let c-warn = rgb("#9A5B13")
+#let c-primary = rgb("#1B5E20")
+#let c-primary-dark = rgb("#144618")
+#let c-primary-soft = rgb("#E8F5E9")
+#let c-accent = rgb("#B7791F")
+#let c-ink = rgb("#1E293B")
+#let c-body = rgb("#334155")
+#let c-muted = rgb("#475569")
+#let c-card = rgb("#F8FAFC")
+#let c-border = rgb("#CBD5E1")
+#let c-warn-bg = rgb("#FFF7ED")
+#let c-warn = rgb("#C2410C")
 
 #let slide-total = 8
-#let deck-title = "[选题名称] 数据库设计与 Oracle 19c 实现"
-#let deck-meta = "西北农林科技大学《数据库综合实践》汇报  ·  Oracle 19c / PL/SQL Developer"
+#let deck-title = "教学实验室耗材申领与库存管理系统"
+#let school-header = "西北农林科技大学 · 《数据库综合实践》课程汇报"
 
 #set document(title: deck-title)
 #set page(
   width: 29.7cm,
   height: 16.70625cm, // 精确 16:9
-  margin: (top: 1.55cm, bottom: 1.15cm, left: 1.6cm, right: 1.6cm),
+  margin: (top: 1.25cm, bottom: 1.05cm, left: 1.35cm, right: 1.35cm),
   fill: c-bg,
   header: none,
   footer: context {
     let p = counter(page).get().first()
-    if p > 1 [
-      #line(length: 100%, stroke: 0.5pt + c-line)
-      #v(0.18em)
-      #grid(
-        columns: (1fr, auto),
-        align: (left + horizon, right + horizon),
-        text(font: font-sans, size: 8.5pt, fill: c-muted)[#deck-title],
-        text(font: font-sans, size: 8.5pt, fill: c-muted)[#p / #slide-total],
-      )
+    if p > 1 and p < slide-total [
+      #align(right + bottom, text(font: font-sans, size: 12pt, weight: "bold", fill: c-muted)[#p / #slide-total])
     ]
   },
 )
 
 #set text(
   font: font-sans,
-  size: 13pt,
-  fill: c-ink,
+  size: 16pt,
+  fill: c-body,
   lang: "zh",
   region: "cn",
   cjk-latin-spacing: auto,
@@ -83,348 +77,357 @@
 
 #set par(leading: 0.65em, spacing: 0.65em, justify: false)
 
-#show raw: set text(font: font-mono, size: 10.5pt, ligatures: false)
-#show raw.where(block: true): it => {
-  block(
-    width: 100%,
-    fill: rgb("#F6F8FA"),
-    stroke: (left: 2.5pt + c-accent, rest: 0.5pt + c-line),
-    inset: (x: 10pt, y: 8pt),
-    radius: (right: 2pt),
-    it,
-  )
+#show raw: set text(font: font-mono, size: 12.5pt, ligatures: false)
+
+// 内容页统一顶部标题栏（大字号、不写时长、不加底条）
+#let slide-head(section, title) = {
+  place(top + left, dx: -1.35cm, dy: -1.25cm, rect(width: 29.7cm, height: 0.16cm, fill: c-primary))
+  text(size: 14pt, weight: "bold", fill: c-primary)[#section]
+  v(-0.25em)
+  text(size: 24pt, weight: "bold", fill: c-ink)[#title]
+  v(0.2em)
+  box(width: 100%, height: 2pt, fill: c-border)[
+    #align(left, rect(width: 4.2cm, height: 3.5pt, fill: c-primary))
+  ]
+  v(0.55cm)
 }
 
-// 统一幻灯片标题头（结论式标题 + 右上角时长提示）
-#let slide-head(section, title, pace: "") = {
-  grid(
-    columns: (1fr, auto),
-    align: (left + bottom, right + bottom),
-    [
-      #text(size: 9.5pt, weight: "bold", fill: c-accent)[#section]
-      #v(-0.4em)
-      #text(size: 21pt, weight: "bold", fill: c-ink)[#title]
-    ],
-    if pace != "" {
-      text(size: 9.5pt, fill: c-muted)[建议用时 #pace]
-    },
-  )
-  v(0.25em)
-  line(length: 100%, stroke: 1.2pt + c-accent)
-  v(0.55em)
-}
-
-// 底部单行要点条（保持克制，不堆叠多余卡片）
-#let takeaway-strip(body) = {
-  v(1fr)
-  block(
-    width: 100%,
-    fill: c-accent-soft,
-    stroke: (left: 3pt + c-accent),
-    inset: (x: 10pt, y: 6pt),
-    text(size: 11pt, fill: c-ink)[#body],
-  )
-}
-
-// 图片/截图占位框（正式汇报替换为 #image("assets/...", width: 100%)）
-#let asset-frame(label, detail, height: 9.5cm) = {
-  box(
-    width: 100%,
-    height: height,
-    fill: rgb("#FAFBFC"),
-    stroke: (dash: "dashed", paint: c-line, thickness: 1pt),
-    radius: 3pt,
-    align(center + horizon)[
-      #text(size: 13pt, weight: "bold", fill: c-accent)[#label]
-      #v(0.35em)
-      #text(size: 10pt, fill: c-muted)[#detail]
-    ],
-  )
-}
-
-// 简洁三线表
-#let compact-table(columns: auto, align: left + horizon, inset: (x: 7pt, y: 4.5pt), header: (), ..rows) = {
+// 简洁表格（14.5pt 正文，15.5pt 表头）
+#let defense-table(columns: auto, align: left + horizon, inset: (x: 10pt, y: 9pt), header: (), ..rows) = {
   let cells = rows.pos().map(r => if type(r) == array { r } else { (r,) }).flatten()
-  set text(size: 10pt)
+  set text(size: 14pt)
   table(
     columns: columns,
     align: align,
     inset: inset,
-    stroke: none,
-    table.hline(stroke: 1.2pt + c-accent),
-    table.header(..header.map(h => text(weight: "bold", fill: c-accent, h))),
-    table.hline(stroke: 0.6pt + c-line),
+    fill: (x, y) => if y == 0 { c-primary } else if calc.odd(y) { c-card } else { white },
+    stroke: (x, y) => (
+      bottom: if y == 0 { 1.5pt + c-primary } else { 0.6pt + c-border },
+      top: none, left: none, right: none,
+    ),
+    table.header(..header.map(h => text(size: 15pt, weight: "bold", fill: white, h))),
     ..cells,
-    table.hline(stroke: 1.2pt + c-accent),
   )
 }
 
 // ============================================================
-// 第 1 页：封面（~15 s）
+// 第 1 页：封面（全宽深绿横幅）
 // ============================================================
-#page(margin: (x: 2.2cm, y: 2.2cm))[
+#page(margin: 0cm)[
+  #rect(width: 100%, height: 0.16cm, fill: c-primary)
+  #pad(x: 1.4cm, top: 0.6cm, bottom: 0.35cm)[
+    #text(size: 17pt, weight: "bold", fill: c-primary)[#school-header]
+  ]
+  #rect(width: 100%, height: 1.2pt, fill: c-primary)
   #v(1.6cm)
-  #line(length: 2.6cm, stroke: 3.5pt + c-accent)
-  #v(0.6cm)
-  #text(size: 32pt, weight: "bold", fill: c-ink)[#deck-title]
-  #v(0.45cm)
-  #text(size: 15pt, fill: c-muted)[[一句具体业务场景说明，例如：覆盖预约、发放与核销的数据管理]]
-  #v(1fr)
-  #line(length: 100%, stroke: 0.6pt + c-line)
-  #v(0.35cm)
-  #grid(
-    columns: (1fr, auto),
-    text(size: 11.5pt, fill: c-muted)[汇报人：[姓名]  ·  学号：[学号占位]  ·  指导教师：[教师占位]],
-    text(size: 11pt, weight: "bold", fill: c-accent)[Oracle 19c · orcl · AL32UTF8],
-  )
+  #block(width: 100%, fill: c-primary, inset: (x: 1.6cm, y: 1.9cm))[
+    #align(center)[
+      #text(size: 36pt, weight: "bold", fill: white)[#deck-title]
+      #v(0.45cm)
+      #text(size: 19pt, fill: c-primary-soft)[面向学院实验教学场景的关系建模与 Oracle 19c 实现]
+    ]
+  ]
+  #rect(width: 100%, height: 0.2cm, fill: c-accent)
+  #v(1.0cm)
+  #align(center)[
+    #set text(size: 17pt, fill: c-ink)
+    #text(weight: "bold", fill: c-muted)[汇报人：] 姓名 · 班级 / 学号
+    #v(0.35cm)
+    #text(weight: "bold", fill: c-muted)[指导教师：] 教师姓名
+    #v(0.35cm)
+    #text(weight: "bold", fill: c-muted)[运行环境：] Oracle 19c（orcl / AL32UTF8）
+  ]
 ]
 
 // ============================================================
-// 第 2 页：选题背景与核心业务需求（~30 s）
+// 第 2 页：选题背景与范围
 // ============================================================
-#slide-head("01 · 选题背景", "[用结论句概括要解决的具体数据管理痛点]", pace: "30 s")
+#pagebreak()
+#slide-head("01 · 选题背景与范围", "手工登记容易超领错账，用数据库约束拦住")
+
+#text(size: 17pt, fill: c-body)[聚焦中小型实验室日常耗材流转，不做前端页面，把校验规则写进数据库层。]
+#v(0.55cm)
 
 #grid(
-  columns: (1.15fr, 0.85fr),
-  column-gutter: 1.1cm,
-  [
-    #text(size: 12pt, weight: "bold", fill: c-accent)[原有流程问题]
-    - [痛点 1：如手工登记导致编号重复或状态不一致]
-    - [痛点 2：如跨表核对依赖人工，统计容易漏算]
-    - [痛点 3：如权限与修改痕迹缺失，难追溯]
-
-    #v(0.8cm)
-    #text(size: 12pt, weight: "bold", fill: c-accent)[本次实践范围]
-    - 核心定位：以数据库设计为主，不做前端界面
-    - 角色覆盖：[角色 A] / [角色 B] / [管理员]
-    - 关键约束：每表 10–20 行真实业务数据
-  ],
-  [
-    #block(
+  columns: (1fr, 1fr, 1fr),
+  column-gutter: 0.65cm,
+  ..(("领用不查库存", "手工填写纸质领用单，库存余量全靠管理员估算。"),
+     ("月底难对账", "申领单与出入库本分开记录，盘点时经常漏算。"),
+     ("容易重复审批", "同一张单子被反复确认或扣成负数，事后难查。")).enumerate().map(((i, pair)) => {
+    let accent = if calc.even(i) { c-primary } else { c-accent }
+    block(
       width: 100%,
-      fill: c-accent-soft,
-      inset: 12pt,
-      radius: 3pt,
-      [
-        #text(size: 11.5pt, weight: "bold", fill: c-accent)[交付闭环概览]
-        #v(0.4em)
-        #compact-table(
-          columns: (0.9fr, 1.3fr),
-          header: ([阶段], [关键产物]),
-          ([需求分析], [三层 DFD + 五类 DD]),
-          ([概念设计], [分 E-R → 全局 E-R]),
-          ([逻辑/物理], [关系模式 · 3NF · 视图 · 索引]),
-          ([Oracle 实施], [表/约束/数据/过程/触发器]),
-        )
+      height: 6.4cm,
+      fill: c-card,
+      stroke: (top: 3.5pt + accent, rest: 0.75pt + c-border),
+      inset: 16pt,
+    )[
+      #v(0.6cm)
+      #text(size: 19pt, weight: "bold", fill: c-ink)[#pair.at(0)]
+      #v(0.45cm)
+      #text(size: 16pt, fill: c-body)[#pair.at(1)]
+    ]
+  }),
+)
+
+#v(0.65cm)
+#block(
+  width: 100%,
+  fill: c-primary-soft,
+  stroke: (left: 4pt + c-primary, rest: 0.75pt + c-border),
+  inset: (x: 16pt, y: 14pt),
+)[
+  - *角色范围*：教师/学生申领人、实验管理员、部门审核员三类角色。
+  - *数据规模*：设计 6 张核心关系表，每表录入 10–20 行真实业务样本。
+]
+
+// ============================================================
+// 第 3 页：需求分析
+// ============================================================
+#pagebreak()
+#slide-head("02 · 需求分析", "三层数据流程图理清流向，配齐五类数据字典")
+
+#grid(
+  columns: (0.9fr, 1.3fr),
+  column-gutter: 0.85cm,
+  [
+    #grid(
+      columns: (1fr, 1fr),
+      column-gutter: 0.4cm,
+      block(width: 100%, fill: c-card, stroke: (top: 3.5pt + c-primary, rest: 0.75pt + c-border), inset: 14pt)[
+        #align(center)[
+          #text(size: 28pt, weight: "bold", fill: c-primary)[3 层]
+          #v(0.15cm)
+          #text(size: 14pt, fill: c-muted)[顶层 / 0 层 / 细化]
+        ]
+      ],
+      block(width: 100%, fill: c-card, stroke: (top: 3.5pt + c-primary, rest: 0.75pt + c-border), inset: 14pt)[
+        #align(center)[
+          #text(size: 28pt, weight: "bold", fill: c-primary)[5 类]
+          #v(0.15cm)
+          #text(size: 14pt, fill: c-muted)[DI · DS · F · P · S]
+        ]
       ],
     )
+    #v(0.7cm)
+    - *无孤立流*：每条数据流至少一端连处理逻辑 P，避免外部实体直连存储。
+    - *读写分明*：数据存储 S 区分查询与更新扣减方向。
+    - *字段对齐*：DI 的类型和长度与后续建表脚本逐项一致。
+  ],
+  [
+    #block(width: 100%, fill: c-card, stroke: 0.75pt + c-border, inset: 16pt)[
+      #align(center, text(size: 16.5pt, weight: "bold", fill: c-primary)[核心业务链路（L1 简化视图）])
+      #v(0.35cm)
+      #for (idx, item) in (
+        ("P1 耗材申领登记", "申领人提交 → 写入 t_apply 与 t_apply_item", false),
+        ("P2 审批与库存核验", "读取 t_consumable 余量并锁住单据状态", true),
+        ("P3 出库扣减与记账", "更新库存余量，同步追加 t_stock_log 流水", false),
+        ("P4 低库存预警查询", "筛选 stock_qty < safe_qty，提醒管理员补货", false),
+      ).enumerate() {
+        let bg = if item.at(2) { c-primary } else { white }
+        let fg = if item.at(2) { white } else { c-ink }
+        let sg = if item.at(2) { c-primary-soft } else { c-muted }
+        block(width: 100%, fill: bg, stroke: 1.2pt + c-primary, radius: 4pt, inset: (x: 12pt, y: 11pt))[
+          #align(center)[
+            #text(size: 16pt, weight: "bold", fill: fg)[#item.at(0)]
+            #v(0.12cm)
+            #text(size: 14pt, fill: sg)[#item.at(1)]
+          ]
+        ]
+        if idx < 3 {
+          align(center, text(size: 16pt, weight: "bold", fill: c-accent)[▼])
+        }
+      }
+    ]
   ],
 )
 
-#takeaway-strip[本页讲清：题目规模适中、业务边界明确，重点落在关系建模与库内一致性控制。]
-
 // ============================================================
-// 第 3 页：需求分析（~40 s）
+// 第 4 页：概念设计
 // ============================================================
 #pagebreak()
-#slide-head("02 · 需求分析", "三层 DFD 边界清楚，五类数据字典一一对应", pace: "40 s")
-
-#asset-frame(
-  "顶层 / 细化 DFD 示意图占位",
-  "正式汇报替换为 scripts/edraw/ 导出的 SVG 或高清 PNG：#image(\"assets/dfd_l1.svg\", width: 100%)",
-  height: 6.0cm,
-)
-
-#v(0.3cm)
-#compact-table(
-  columns: (0.8fr, 0.7fr, 1.6fr, 1.3fr),
-  align: (left, center, left, left),
-  inset: (x: 7pt, y: 3.8pt),
-  header: ([DD 类别], [示例编号], [记录核心], [对应校验]),
-  ([数据项 DI], [`DI-1`], [类型、长度、取值范围], [与建表字段一致]),
-  ([数据结构 DS], [`DS-1`], [复用公共字段组], [引用已定义 `DI`]),
-  ([数据流 F], [`F1`], [来源、去向、流量], [均有一端接 `P`]),
-  ([处理逻辑 P], [`P1.1`], [仅写最底层基本处理], [无黑洞/无源流]),
-  ([数据存储 S], [`S1`], [组成与关联处理], [读写方向 `S→P`/`P→S`]),
-)
-
-// ============================================================
-// 第 4 页：概念设计（~40 s）
-// ============================================================
-#pagebreak()
-#slide-head("03 · 概念设计", "自底向上合并分 E-R，消解三类冲突", pace: "40 s")
+#slide-head("03 · 概念设计", "合并各子业务 E-R 图，处理三类常见冲突")
 
 #grid(
-  columns: (1.55fr, 0.85fr),
-  column-gutter: 0.9cm,
+  columns: (0.95fr, 1.25fr),
+  column-gutter: 0.85cm,
   [
-    #asset-frame(
-      "全局 E-R 图占位（Chen 氏表示法）",
-      "替换为 #image(\"assets/er_global.svg\", width: 100%)；主码下划线，标清 1:1 / 1:n / m:n 基数",
-      height: 10.1cm,
-    )
-    #v(0.15em)
-    #text(size: 8.5pt, fill: c-muted)[来源：整理自课程论文概念设计章节（Edraw 7.0 原生 `.edx` 导出）]
-  ],
-  [
-    #text(size: 12pt, weight: "bold", fill: c-accent)[冲突消解摘要]
-    #v(0.2em)
-    - *属性冲突*：[例如：日期统一为 `DATE`]
-    - *命名冲突*：[例如：统一编号命名]
-    - *结构冲突*：[例如：某实体合并/拆出]
-
-    #v(0.6cm)
-    #text(size: 12pt, weight: "bold", fill: c-accent)[冗余取舍]
-    #v(0.2em)
-    - [说明是否保留冗余字段；如保留，由触发器或约束同步维护]
-
-    #v(0.6cm)
-    #text(size: 12pt, weight: "bold", fill: c-accent)[核心联系]
-    #v(0.2em)
-    - [示例：`实体 A — 联系 — 实体 B`（`m:n`）]
-    - [示例：`实体 C — 联系 — 实体 D`（`1:n`）]
-  ],
-)
-
-// ============================================================
-// 第 5 页：逻辑与物理设计（~45 s）
-// ============================================================
-#pagebreak()
-#slide-head("04 · 逻辑与物理设计", "核心模式均达 3NF，并按查询特征配置视图与索引", pace: "45 s")
-
-#compact-table(
-  columns: (1.05fr, 1.75fr, 0.95fr, 0.9fr),
-  header: ([关系模式], [主要属性与约束], [函数依赖亮点], [范式]),
-  ([`t_parent`], [`parent_id` (PK), `name` (NN)], [`parent_id -> ...`], [3NF]),
-  ([`t_child`], [`child_id` (PK), `parent_id` (FK)], [无传递依赖], [3NF]),
-  ([`t_rel`], [`(a_id, b_id)` (PK/FK), `created_at`], [`m:n` 拆独立表], [3NF]),
-)
-
-#v(0.55cm)
-#grid(
-  columns: (1fr, 1fr),
-  column-gutter: 0.9cm,
-  [
-    #text(size: 12pt, weight: "bold", fill: c-accent)[外模式视图（View）]
-    - `v_[role_query]`：简化多表连接，隔离敏感列
-    - `v_[active_list]`：带 `WITH CHECK OPTION` 约束写入范围
-  ],
-  [
-    #text(size: 12pt, weight: "bold", fill: c-accent)[物理索引（Index）]
-    - 高频 `WHERE` / 外键 `JOIN` / `ORDER BY` 列建 B+树索引
-    - `PK` 与 `UNIQUE` 已自动建唯一索引，不重复创建
-  ],
-)
-
-#takeaway-strip[3NF 核查要点：先找候选码与基本函数依赖集，消除部分依赖与传递依赖；必要时说明分解无损连接。]
-
-// ============================================================
-// 第 6 页：Oracle 19c 实施亮点（~45 s）
-// ============================================================
-#pagebreak()
-#slide-head("05 · Oracle 19c 实施", "约束、真实数据与核心 PL/SQL 对象均在库内落地", pace: "45 s")
-
-#grid(
-  columns: (0.85fr, 1.45fr),
-  column-gutter: 0.9cm,
-  [
-    #text(size: 12pt, weight: "bold", fill: c-accent)[对象与数据规模]
-    #v(0.2em)
-    #compact-table(
-      columns: (1.2fr, 0.8fr),
-      align: (left, center),
-      header: ([交付项], [规模/状态]),
-      ([核心表与约束], [`[N]` 张表]),
-      ([真实数据量], [每表 10–20 行]),
-      ([索引 / 视图], [`[I]` / `[V]` 个]),
-      ([存储过程], [`[P]` 个（含异常）]),
-      ([触发器], [`[T]` 个]),
-    )
+    #text(size: 18pt, weight: "bold", fill: c-primary)[全局 E-R 合并要点]
     #v(0.45cm)
-    #text(size: 10.5pt, fill: c-muted)[建表按父子顺序执行，脚本末尾显式 `COMMIT;`，PL/SQL 对象后带独立行 `/`。]
+    - *属性冲突*：申请日期和流水时间统一为 `DATE` / `TIMESTAMP`。
+    - *命名冲突*：不同视图里的耗材编号统一叫 `item_id`。
+    - *结构冲突*：申领单和耗材是多对多关系，单独抽成联系实体并挂 `req_qty`。
+    - *冗余取舍*：`stock_qty` 留在耗材表方便查询，由触发器和过程保证一致。
   ],
   [
-    #text(size: 11.5pt, weight: "bold", fill: c-accent)[核心触发器 / 存储过程片段示例（替换实际代码）]
-    ```sql
-    CREATE OR REPLACE TRIGGER trg_demo_check
-      BEFORE INSERT ON t_rel
-      FOR EACH ROW
-    DECLARE
-      v_cnt NUMBER;
-    BEGIN
-      -- 示例：校验业务条件，违规抛出自定义错误
-      SELECT COUNT(*) INTO v_cnt FROM t_parent
-       WHERE parent_id = :NEW.parent_id;
-      IF v_cnt = 0 THEN
-        RAISE_APPLICATION_ERROR(-20001, '父记录不存在');
-      END IF;
-    END;
-    /
-    ```
+    #block(width: 100%, fill: c-card, stroke: (top: 3.5pt + c-primary, rest: 0.75pt + c-border), inset: 16pt)[
+      #text(size: 17pt, weight: "bold", fill: c-primary)[核心实体与联系]
+      #v(0.35cm)
+      #for pair in (
+        ("t_dept — 归属 — t_user（1:n）", "一个学院部门包含多名教师或学生账号。"),
+        ("t_user — 提交 — t_apply（1:n）", "同一申领人可发起多张申领单。"),
+        ("t_apply — 明细 — t_consumable（m:n）", "拆出 t_apply_item，记录单项申领数量。"),
+        ("t_consumable — 记录 — t_stock_log（1:n）", "每次入库或出库追加一条流水记录。"),
+      ) {
+        block(width: 100%, fill: white, stroke: 0.75pt + c-border, inset: (x: 12pt, y: 11pt))[
+          #text(size: 15pt, weight: "bold", fill: c-ink)[#pair.at(0)]
+          #v(0.15cm)
+          #text(size: 14pt, fill: c-body)[#pair.at(1)]
+        ]
+        v(0.28cm)
+      }
+    ]
   ],
 )
 
 // ============================================================
-// 第 7 页：PL/SQL Developer 运行效果与验证（~45 s）
+// 第 5 页：逻辑与物理设计
 // ============================================================
 #pagebreak()
-#slide-head("06 · 测试与验证", "覆盖正常路径、约束拦截与触发器联动", pace: "45 s")
+#slide-head("04 · 逻辑与物理设计", "6 张核心表均满足 3NF，按常用查询建视图和索引")
+
+#text(size: 16.5pt, fill: c-body)[主码与外码按 E-R 映射规则确定，PK 与 UNIQUE 自动建唯一索引，不重复建立。]
+#v(0.45cm)
+
+#defense-table(
+  columns: (1.05fr, 2.3fr, 1.95fr, 0.75fr),
+  align: (left + horizon, left + horizon, left + horizon, center + horizon),
+  header: ("表名", "主码 / 外码 / 检查约束", "设计要点", "样本量"),
+  (text(weight: "bold")[t_dept], "dept_id (PK), dept_name (NN, UQ)", "3NF · 消除部门位置重复", "10 行"),
+  (text(weight: "bold")[t_user], "user_id (PK), dept_id (FK), role_code (CK)", "3NF · 部门外键引用 t_dept", "18 行"),
+  (text(weight: "bold")[t_consumable], "item_id (PK), stock_qty / safe_qty >= 0", "3NF · 余量与预警阈值非负", "16 行"),
+  (text(weight: "bold")[t_apply], "apply_id (PK), user_id (FK), status (CK)", "3NF · 状态受 CHECK 限制", "15 行"),
+  (text(weight: "bold")[t_apply_item], "(apply_id, item_id) (PK/FK), req_qty > 0", "3NF · 拆分 m:n 多值明细", "20 行"),
+  (text(weight: "bold")[t_stock_log], "log_id (PK), item_id (FK), log_time (NN)", "3NF · 流水只追加不覆盖", "20 行"),
+)
+
+#v(0.35cm)
+#text(size: 14.5pt, fill: c-muted)[外模式视图：v_apply_detail、v_low_stock   |   组合索引：idx_apply_user_status、idx_stock_log_item_time]
+
+// ============================================================
+// 第 6 页：Oracle 19c 实现
+// ============================================================
+#pagebreak()
+#slide-head("05 · Oracle 19c 实现", "行级锁审批过程配合触发器，防止超领和重复审批")
 
 #grid(
-  columns: (1.15fr, 1.15fr),
+  columns: (1.42fr, 0.92fr),
   column-gutter: 0.7cm,
   [
-    #asset-frame(
-      "a) 正常查询 / 存储过程调用截图",
-      "替换为 PL/SQL Developer Test/SQL Window 实测截图",
-      height: 8.6cm,
-    )
-    #v(0.15em)
-    #text(size: 9pt, fill: c-muted)[图 a：[填写命令与预期结果，勿编造未测耗时]]
+    #block(width: 100%, fill: c-primary-dark, inset: (x: 12pt, y: 8pt))[
+      #text(font: font-mono, size: 13.5pt, weight: "bold", fill: white)[SQL · p_approve_issue.sql]
+    ]
+    #block(width: 100%, fill: c-ink, inset: (x: 14pt, y: 12pt))[
+      #set text(font: font-mono, size: 11.8pt, fill: rgb("#F1F5F9"))
+      #raw(lang: "sql", block: true,
+"CREATE OR REPLACE PROCEDURE p_approve_issue(
+  p_apply_id IN t_apply.apply_id%TYPE
+) AS
+  v_status t_apply.status%TYPE;
+BEGIN
+  SELECT status INTO v_status FROM t_apply
+   WHERE apply_id = p_apply_id FOR UPDATE;
+  IF v_status <> 'PENDING' THEN
+    RAISE_APPLICATION_ERROR(-20002, '单据已处理');
+  END IF;
+  FOR r IN (SELECT item_id, req_qty FROM t_apply_item
+             WHERE apply_id = p_apply_id) LOOP
+    UPDATE t_consumable
+       SET stock_qty = stock_qty - r.req_qty
+     WHERE item_id = r.item_id;
+    INSERT INTO t_stock_log(log_id, item_id, change_qty)
+    VALUES (seq_log.NEXTVAL, r.item_id, -r.req_qty);
+  END LOOP;
+  UPDATE t_apply SET status = 'ISSUED'
+   WHERE apply_id = p_apply_id;
+  COMMIT;
+END;
+/")
+    ]
   ],
   [
-    #asset-frame(
-      "b) 约束 / 触发器拦截报错截图",
-      "替换为 ORA-00001 / ORA-02291 / ORA-20001 真实拦截截图",
-      height: 8.6cm,
-    )
-    #v(0.15em)
-    #text(size: 9pt, fill: c-muted)[图 b：[说明触发条件与事务回滚行为]]
+    #text(size: 18pt, weight: "bold", fill: c-primary)[关键防错设计]
+    #v(0.35cm)
+    #for (i, item) in (
+      ("防止重复审批", "入口用 SELECT ... FOR UPDATE 锁住申领单，非待审状态立刻报错。"),
+      ("触发器兜底", "trg_stock_guard 在更新前检查新库存，小于 0 就抛 ORA-20001。"),
+      ("整单同时回滚", "扣减中途任一明细超领，整笔事务回滚，避免只扣一半。"),
+    ).enumerate() {
+      let ac = if calc.even(i) { c-primary } else { c-accent }
+      block(width: 100%, fill: c-card, stroke: (left: 4pt + ac, rest: 0.75pt + c-border), inset: (x: 13pt, y: 12pt))[
+        #text(size: 16pt, weight: "bold", fill: c-ink)[#item.at(0)]
+        #v(0.2cm)
+        #text(size: 14.5pt, fill: c-body)[#item.at(1)]
+      ]
+      v(0.32cm)
+    }
   ],
 )
 
-#takeaway-strip[答辩提示：只展示真实跑通的截图和行数；小样本测试不外推为“高并发性能提升”。]
-
 // ============================================================
-// 第 8 页：总结、不足与改进方向（~40 s）
+// 第 7 页：测试与验证
 // ============================================================
 #pagebreak()
-#slide-head("07 · 总结与追问预案", "完成建模与库内验证，后续可补齐并发与权限细分", pace: "40 s")
+#slide-head("06 · 测试与验证", "覆盖正常出库流程与三类异常报错拦截")
 
 #grid(
-  columns: (1fr, 1fr),
-  column-gutter: 1.0cm,
+  columns: (0.9fr, 1.35fr),
+  column-gutter: 0.85cm,
   [
-    #text(size: 12pt, weight: "bold", fill: c-accent)[真实排错复盘（按实际经历替换）]
-    - *问题 1*：[如外码导入顺序引发 `ORA-02291`] → 先父后子插入并显式 `COMMIT`
-    - *问题 2*：[如触发器读本表引发 `ORA-04091`] → 改写校验逻辑或调整时机
-
-    #v(0.6cm)
-    #text(size: 12pt, weight: "bold", fill: c-accent)[当前不足与改进方向]
-    - 仅以 10–20 行样本验证，未做大表执行计划对比
-    - 角色级细粒度授权（DCL）与备份恢复演练可继续完善
+    #text(size: 18pt, weight: "bold", fill: c-primary)[测试用例安排]
+    #v(0.45cm)
+    - *正常出库*：调用 `p_approve_issue(101)`，确认状态变成 `ISSUED`，库存和流水一起更新。
+    - *视图检查*：查 `v_low_stock`，低于安全库存的耗材马上列出。
+    - *回滚检查*：超领失败后复查库存表和流水表，行数保持不变。
+    - *样本边界*：当前每表 10–20 行，只验证逻辑和约束正确性。
   ],
   [
-    #text(size: 12pt, weight: "bold", fill: c-accent)[答辩高频追问预案]
-    #compact-table(
-      columns: (1.0fr, 1.3fr),
-      header: ([可能追问], [回应要点]),
-      ([为何拆这张表？], [指向 `m:n` 或传递依赖]),
-      ([为何选这个索引？], [指向高频 `WHERE`/`JOIN` 列]),
-      ([遇到 `ORA-04091`？], [改 `BEFORE` 赋 `:NEW` 或改过程]),
-      ([如何跨机迁移？], [`exp`/`imp` + `.sql` 双保留]),
-    )
+    #block(width: 100%, fill: c-card, stroke: (top: 3.5pt + c-primary, rest: 0.75pt + c-border), inset: 16pt)[
+      #text(size: 17pt, weight: "bold", fill: c-primary)[预期与验证结果对照]
+      #v(0.35cm)
+      #for item in (
+        ("正常审批出库（apply_id = 101）", "2 种耗材扣减成功，流水新增 2 条，单据改为 ISSUED。", false),
+        ("ORA-02291 · 未找到父关键字", "插入不存在的 item_id = 999，被外码约束拒绝。", true),
+        ("ORA-02290 · 违反检查约束条件", "插入 req_qty = 0，被 CHECK (req_qty > 0) 拦截。", true),
+        ("ORA-20001 · 库存不足，禁止出库", "申领量大于库存时触发器报错，事务整体回滚。", true),
+      ) {
+        let bg = if item.at(2) { c-warn-bg } else { white }
+        let bd = if item.at(2) { c-warn } else { c-border }
+        let lc = if item.at(2) { c-warn } else { c-ink }
+        block(width: 100%, fill: bg, stroke: (left: if item.at(2) { 4pt + c-warn } else { 0.75pt + c-border }, rest: 0.75pt + bd), inset: (x: 12pt, y: 11pt))[
+          #text(size: 15pt, weight: "bold", fill: lc)[#item.at(0)]
+          #v(0.12cm)
+          #text(size: 14pt, fill: c-body)[#item.at(1)]
+        ]
+        v(0.28cm)
+      }
+    ]
   ],
 )
 
-#takeaway-strip[感谢各位老师与同学聆听，欢迎指正。]
+// ============================================================
+// 第 8 页：封底致谢（镜像封面横幅）
+// ============================================================
+#page(margin: 0cm)[
+  #rect(width: 100%, height: 0.16cm, fill: c-primary)
+  #pad(x: 1.4cm, top: 0.6cm, bottom: 0.35cm)[
+    #text(size: 17pt, weight: "bold", fill: c-primary)[#school-header]
+  ]
+  #rect(width: 100%, height: 1.2pt, fill: c-primary)
+  #v(2.1cm)
+  #block(width: 100%, fill: c-primary, inset: (x: 1.6cm, y: 2.1cm))[
+    #align(center)[
+      #text(size: 42pt, weight: "bold", fill: white)[请各位老师批评指正！]
+      #v(0.4cm)
+      #text(size: 19pt, fill: c-primary-soft)[感谢聆听，欢迎提问交流]
+    ]
+  ]
+  #rect(width: 100%, height: 0.2cm, fill: c-accent)
+  #v(1.0cm)
+  #align(center)[
+    #set text(size: 17pt, fill: c-ink)
+    #text(weight: "bold", fill: c-muted)[汇报人：] 姓名 · 班级 / 学号
+    #v(0.35cm)
+    #text(weight: "bold", fill: c-muted)[指导教师：] 教师姓名
+  ]
+]

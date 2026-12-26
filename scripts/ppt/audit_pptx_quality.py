@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Lightweight PPTX XML quality auditor (vendored from nature-paper2ppt v2.0.0).
+"""PPTX XML, readability, anti-leak, and style quality auditor (pure Python 3 stdlib).
 
-Source & Attribution:
-  Adapted from local skill `nature-paper2ppt` v2.0.0
-  (`scripts/audit_pptx_quality.py`, no separate LICENSE file shipped).
-  Enhancements for `nwafu-db-practicum`:
-  - Adds speaker-notes (`ppt/notesSlides/notesSlide*.xml`) scanning for
-    `qu-ai-wei` / AI-template wording.
-  - Reports speaker-note character count and estimated spoken duration
-    (`~200 CJK chars or English words / min`) for 5-minute defense pacing.
-  - Keeps 100% pure Python 3 standard library dependencies (cross-platform).
-
-This script inspects PPTX XML for structural and wording risk signals; it does
-not verify database/scientific correctness or replace rendered-slide visual QA.
+Inspects slide XML and speaker notes (`ppt/notesSlides/notesSlide*.xml`) for:
+  - Structural issues: out-of-bounds shapes, image crop flags, tiny images,
+    near-miss alignment, dense/overloaded text boxes.
+  - HARD `high`-severity blockers (slides AND speaker notes):
+      * Internal skill/script/artifact leaks (`.py`, `.json`, script names,
+        `SSOT`, `Typst`, `qu-ai-wei`, `Skill`, `Agent`, ...)
+      * Slide meta-junk (`建议用时`, `本页要点`, `待补截图`, `占位`, `微调间距`, `TODO`)
+      * Corporate/AI buzzwords (`下沉库内`, `赋能`, `抓手`, `闭环`, `颗粒度`, `痛点 01..03`)
+  - Back-row readability font-size checks:
+      * Non-page-number body text `< 12 pt` -> `high` (`tiny_body_font`)
+      * Non-page-number body text `12–13.9 pt` -> `medium` (`small_body_font`)
+      * Code panel text `< 11 pt` -> `high` (`tiny_code_font`)
+  - Mild AI-template phrases (`medium`) and speaker-note pacing estimate
+    (`~200 CJK chars or English words / min`).
 """
 
 from __future__ import annotations
@@ -40,12 +42,57 @@ DEFAULT_SLIDE_CX = 12192000
 DEFAULT_SLIDE_CY = 6858000
 DEFAULT_SPEAKING_RATE_PER_MIN = 200.0
 
+MIN_BODY_FONT_PT = 14.0
+TINY_BODY_FONT_PT = 12.0
+MIN_CODE_FONT_PT = 11.0
+
 NS = {
     "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
 }
 
-# Upstream nature-paper2ppt patterns + NWAFU qu-ai-wei high-frequency additions
+# Hard HIGH-severity blockers: internal skill/script/artifact leaks
+LEAK_PATTERNS = [
+    (".py 文件名", re.compile(r"\.py\b", re.IGNORECASE)),
+    (".json 文件名", re.compile(r"\.json\b", re.IGNORECASE)),
+    ("check_artifacts", re.compile(r"\bcheck_artifacts\b", re.IGNORECASE)),
+    ("package_sql", re.compile(r"\bpackage_sql\b", re.IGNORECASE)),
+    ("validate_oracle", re.compile(r"\bvalidate_oracle", re.IGNORECASE)),
+    ("render_tables", re.compile(r"\brender_tables\b", re.IGNORECASE)),
+    ("generate_edraw", re.compile(r"\bgenerate_edraw\b", re.IGNORECASE)),
+    ("build_pptx", re.compile(r"\bbuild_pptx\b", re.IGNORECASE)),
+    ("practicum.py", re.compile(r"\bpracticum\.py\b", re.IGNORECASE)),
+    ("search_kb", re.compile(r"\bsearch_kb\b", re.IGNORECASE)),
+    ("SSOT", re.compile(r"\bSSOT\b", re.IGNORECASE)),
+    ("Typst", re.compile(r"\bTypst\b", re.IGNORECASE)),
+    ("qu-ai-wei", re.compile(r"\bqu-ai-wei\b", re.IGNORECASE)),
+    ("Skill", re.compile(r"\bSkill\b", re.IGNORECASE)),
+    ("Agent", re.compile(r"\bAgent\b", re.IGNORECASE)),
+]
+
+# Hard HIGH-severity blockers: presentation meta-junk
+META_JUNK_PATTERNS = [
+    ("建议用时", re.compile(r"建议用时")),
+    ("本页要点", re.compile(r"本页要点")),
+    ("待补截图", re.compile(r"待补截图")),
+    ("占位", re.compile(r"占位")),
+    ("微调间距", re.compile(r"微调间距")),
+    ("TODO", re.compile(r"\bTODO\b", re.IGNORECASE)),
+]
+
+# Hard HIGH-severity blockers: corporate / AI-architect buzzwords
+BUZZWORD_PATTERNS = [
+    ("下沉库内", re.compile(r"下沉库内")),
+    ("赋能", re.compile(r"赋能")),
+    ("抓手", re.compile(r"抓手")),
+    ("闭环", re.compile(r"闭环")),
+    ("颗粒度", re.compile(r"颗粒度")),
+    ("痛点 01", re.compile(r"痛点\s*01")),
+    ("痛点 02", re.compile(r"痛点\s*02")),
+    ("痛点 03", re.compile(r"痛点\s*03")),
+]
+
+# Milder template phrases (MEDIUM severity)
 AI_PATTERNS = [
     ("一句话总结", re.compile(r"一句话总结")),
     ("最有价值的后续方向", re.compile(r"最有价值的后续方向")),
@@ -60,11 +107,21 @@ AI_PATTERNS = [
     ("提供了新的视角", re.compile(r"提供.{0,8}新的视角")),
     ("具有重要意义", re.compile(r"具有重要意义")),
     ("奠定坚实基础", re.compile(r"奠定.{0,4}坚实.{0,4}基础")),
-    ("赋能", re.compile(r"赋能")),
     ("随着……发展", re.compile(r"随着.{0,16}发展")),
     ("未来可以进一步探索", re.compile(r"未来可以进一步探索")),
 ]
 
+MONO_FONT_NAMES = {
+    "consolas",
+    "menlo",
+    "dejavu sans mono",
+    "courier new",
+    "monaco",
+    "cascadia mono",
+    "fira code",
+}
+
+PAGE_NUM_RE = re.compile(r"^\d+\s*(?:/\s*\d+)?$")
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 LATIN_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 
@@ -80,11 +137,14 @@ class Finding:
 @dataclass
 class ShapeInfo:
     kind: str
+    name: str
     left: int
     top: int
     width: int
     height: int
     text: str
+    min_font_pt: float | None = None
+    is_code: bool = False
     cropped: bool = False
     crop_values: dict[str, int] | None = None
 
@@ -95,10 +155,6 @@ class ShapeInfo:
     @property
     def bottom(self) -> int:
         return self.top + self.height
-
-    @property
-    def area_fraction(self) -> float:
-        return (self.width * self.height) / (DEFAULT_SLIDE_CX * DEFAULT_SLIDE_CY)
 
 
 def parse_xml(raw: bytes, path: str) -> ET.Element:
@@ -137,28 +193,60 @@ def text_from_node(node: ET.Element) -> str:
     return "".join(t.text or "" for t in node.findall(".//a:t", NS)).strip()
 
 
+def shape_name_from_node(node: ET.Element) -> str:
+    c_nv_pr = node.find(".//p:cNvPr", NS)
+    return c_nv_pr.get("name", "") if c_nv_pr is not None else ""
+
+
+def extract_min_font_info(node: ET.Element, name: str) -> tuple[float | None, bool]:
+    """Return (min_font_pt_across_nonempty_runs, is_monospace_code_shape)."""
+    sizes: list[float] = []
+    mono_runs = 0
+    total_runs = 0
+    is_code_name = name in {"CodeBody", "CodePanel"} or name.startswith("Code")
+
+    for run in node.findall(".//a:r", NS):
+        t_el = run.find("a:t", NS)
+        txt = (t_el.text or "").strip() if t_el is not None else ""
+        if not txt:
+            continue
+        rpr = run.find("a:rPr", NS)
+        if rpr is None:
+            continue
+        total_runs += 1
+        latin = rpr.find("a:latin", NS)
+        if latin is not None and (latin.get("typeface", "").strip().lower() in MONO_FONT_NAMES):
+            mono_runs += 1
+        sz_raw = rpr.get("sz")
+        if sz_raw:
+            try:
+                sizes.append(int(sz_raw) / 100.0)
+            except ValueError:
+                pass
+
+    is_code = is_code_name and name != "CodeFilename"
+    if not is_code and total_runs > 0 and mono_runs == total_runs and total_runs >= 2:
+        is_code = True
+    return (min(sizes) if sizes else None), is_code
+
+
 def extract_notes_body_text(root: ET.Element) -> str:
-    """Extract speaker notes text, skipping slide-number placeholders."""
+    """Extract speaker notes text, skipping slide-number/image placeholders."""
     chunks: list[str] = []
     for sp in root.findall(".//p:sp", NS):
         ph = sp.find(".//p:ph", NS)
-        if ph is not None and ph.get("type") == "sldNum":
-            continue
-        if ph is not None and ph.get("type") == "sldImg":
+        if ph is not None and ph.get("type") in {"sldNum", "sldImg"}:
             continue
         txt = text_from_node(sp)
         if txt:
             chunks.append(txt)
     if not chunks:
-        fallback = text_from_node(root)
-        return fallback
+        return text_from_node(root)
     return "\n".join(chunks)
 
 
 def count_spoken_units(text: str) -> int:
-    cjk_count = len(CJK_RE.findall(text))
-    word_count = len(LATIN_WORD_RE.findall(text))
-    return cjk_count + word_count
+    return len(CJK_RE.findall(text)) + len(LATIN_WORD_RE.findall(text))
 
 
 def shape_bounds(node: ET.Element) -> tuple[int, int, int, int] | None:
@@ -191,7 +279,6 @@ IDENTITY = (1, 0, 0, 1, 0, 0)
 
 
 def compose(parent, child):
-    """Compose affine transforms, applying child coordinates before parent."""
     a, b, c, d, e, f = parent
     g, h, i, j, k, l = child
     return (a * g + c * h, b * g + d * h, a * i + c * j, b * i + d * j, a * k + c * l + e, b * k + d * l + f)
@@ -229,7 +316,6 @@ def transformed_bounds(bounds, transform):
     left, top, width, height = bounds
     a, b, c, d, e, f = transform
     points = [(a * x + c * y + e, b * x + d * y + f) for x in (left, left + width) for y in (top, top + height)]
-    # Ignore sub-EMU floating-point noise at exact rotations and slide edges.
     x = math.floor(min(p[0] for p in points) + 1e-6)
     y = math.floor(min(p[1] for p in points) + 1e-6)
     right = math.ceil(max(p[0] for p in points) - 1e-6)
@@ -254,7 +340,24 @@ def extract_shapes(root: ET.Element) -> list[ShapeInfo]:
             bounds = transformed_bounds(bounds, compose(transform, orientation(xfrm, *bounds)))
             cropped, crops = crop_info(node)
             kind = "image" if name == "pic" else "table" if name == "graphicFrame" else "text"
-            shapes.append(ShapeInfo(kind, *bounds, text_from_node(node), cropped, crops))
+            sname = shape_name_from_node(node)
+            txt = text_from_node(node)
+            min_pt, is_code = extract_min_font_info(node, sname) if kind in {"text", "table"} else (None, False)
+            shapes.append(
+                ShapeInfo(
+                    kind=kind,
+                    name=sname,
+                    left=bounds[0],
+                    top=bounds[1],
+                    width=bounds[2],
+                    height=bounds[3],
+                    text=txt,
+                    min_font_pt=min_pt,
+                    is_code=is_code,
+                    cropped=cropped,
+                    crop_values=crops,
+                )
+            )
             return
         for child in node:
             visit(child, transform)
@@ -270,6 +373,14 @@ def chars_per_square_inch(text: str, width: int, height: int) -> float:
     return len(text) / max(area, 0.01)
 
 
+def is_page_number_shape(shape: ShapeInfo, slide_cy: int) -> bool:
+    if shape.name == "FooterPageNum":
+        return True
+    if PAGE_NUM_RE.match(shape.text.strip()) and shape.top > slide_cy * 0.85:
+        return True
+    return False
+
+
 def add_bounds_findings(findings: list[Finding], slide_no: int, shapes: list[ShapeInfo], slide_cx: int, slide_cy: int) -> None:
     for shape in shapes:
         if shape.left < 0 or shape.top < 0 or shape.right > slide_cx or shape.bottom > slide_cy:
@@ -283,28 +394,44 @@ def add_bounds_findings(findings: list[Finding], slide_no: int, shapes: list[Sha
             )
 
 
-def add_ai_phrase_findings(findings: list[Finding], slide_no: int, text: str, source: str) -> None:
+def _scan_pattern_group(
+    findings: list[Finding],
+    slide_no: int,
+    text: str,
+    source: str,
+    patterns: list[tuple[str, re.Pattern[str]]],
+    severity: str,
+    code: str,
+    prefix: str,
+) -> None:
     if not text:
         return
-    for label, pattern in AI_PATTERNS:
+    for label, pattern in patterns:
         if pattern.search(text):
             findings.append(
                 Finding(
-                    "medium",
+                    severity,
                     slide_no,
-                    "ai_template_phrase",
-                    f"AI/template phrase found in {source}: {label}",
+                    code,
+                    f"{prefix} in {source}: {label}",
                 )
             )
 
 
-def add_text_findings(findings: list[Finding], slide_no: int, shapes: list[ShapeInfo]) -> None:
+def add_content_policy_findings(findings: list[Finding], slide_no: int, text: str, source: str) -> None:
+    _scan_pattern_group(findings, slide_no, text, source, LEAK_PATTERNS, "high", "internal_artifact_leak", "Internal script/skill leak")
+    _scan_pattern_group(findings, slide_no, text, source, META_JUNK_PATTERNS, "high", "slide_meta_junk", "Slide meta-junk")
+    _scan_pattern_group(findings, slide_no, text, source, BUZZWORD_PATTERNS, "high", "banned_buzzword", "Banned AI/architect buzzword")
+    _scan_pattern_group(findings, slide_no, text, source, AI_PATTERNS, "medium", "ai_template_phrase", "AI/template phrase found")
+
+
+def add_text_and_font_findings(findings: list[Finding], slide_no: int, shapes: list[ShapeInfo], slide_cy: int) -> None:
     for shape in shapes:
         if not shape.text:
             continue
-        add_ai_phrase_findings(findings, slide_no, shape.text, "slide")
+        add_content_policy_findings(findings, slide_no, shape.text, "slide")
         density = chars_per_square_inch(shape.text, shape.width, shape.height)
-        if len(shape.text) >= 60 and density > 80:
+        if not shape.is_code and len(shape.text) >= 65 and density > 85:
             findings.append(
                 Finding(
                     "medium",
@@ -313,6 +440,36 @@ def add_text_findings(findings: list[Finding], slide_no: int, shapes: list[Shape
                     f"Text box may overflow or feel dense ({len(shape.text)} chars)",
                 )
             )
+        # Back-row font-size checks (skip corner page numbers)
+        if shape.min_font_pt is not None and not is_page_number_shape(shape, slide_cy):
+            if shape.is_code:
+                if shape.min_font_pt < MIN_CODE_FONT_PT:
+                    findings.append(
+                        Finding(
+                            "high",
+                            slide_no,
+                            "tiny_code_font",
+                            f"Code text too small ({shape.min_font_pt:.1f} pt < {MIN_CODE_FONT_PT:.0f} pt)",
+                        )
+                    )
+            elif shape.min_font_pt < TINY_BODY_FONT_PT:
+                findings.append(
+                    Finding(
+                        "high",
+                        slide_no,
+                        "tiny_body_font",
+                        f"Body text unreadable ({shape.min_font_pt:.1f} pt < {TINY_BODY_FONT_PT:.0f} pt) in '{shape.name or shape.kind}'",
+                    )
+                )
+            elif shape.min_font_pt < MIN_BODY_FONT_PT:
+                findings.append(
+                    Finding(
+                        "medium",
+                        slide_no,
+                        "small_body_font",
+                        f"Body text below classroom floor ({shape.min_font_pt:.1f} pt < {MIN_BODY_FONT_PT:.0f} pt) in '{shape.name or shape.kind}'",
+                    )
+                )
 
 
 def add_image_findings(findings: list[Finding], slide_no: int, shapes: list[ShapeInfo], slide_cx: int, slide_cy: int) -> None:
@@ -329,7 +486,7 @@ def add_image_findings(findings: list[Finding], slide_no: int, shapes: list[Shap
                     severity,
                     slide_no,
                     "image_crop_applied",
-                    f"Image has PPT crop settings {shape.crop_values}; confirm axes, legends, panel labels, and scale bars are preserved",
+                    f"Image has PPT crop settings {shape.crop_values}; confirm axes, legends, panel labels, and ORA-* codes are preserved",
                 )
             )
         if fraction < 0.08:
@@ -399,14 +556,14 @@ def audit_pptx(path: Path, expected_minutes: float | None = None) -> dict:
             notes_by_no[note_no] = note_text
             if note_text:
                 total_notes_units += count_spoken_units(note_text)
-                add_ai_phrase_findings(findings, note_no, note_text, "speaker_note")
+                add_content_policy_findings(findings, note_no, note_text, "speaker_note")
 
         for slide_path in slide_paths:
             slide_no = slide_number_from_path(slide_path)
             root = parse_xml(zf.read(slide_path), slide_path)
             shapes = extract_shapes(root)
             add_bounds_findings(findings, slide_no, shapes, slide_cx, slide_cy)
-            add_text_findings(findings, slide_no, shapes)
+            add_text_and_font_findings(findings, slide_no, shapes, slide_cy)
             add_image_findings(findings, slide_no, shapes, slide_cx, slide_cy)
             add_alignment_findings(findings, slide_no, shapes)
             note_text = notes_by_no.get(slide_no, "")
@@ -472,7 +629,7 @@ def markdown_report(result: dict) -> str:
         "",
     ]
     if not result["findings"]:
-        lines.append("No structural or AI-template wording findings detected by the XML audit.")
+        lines.append("No structural, readability, leak, meta-junk, or wording findings detected.")
     else:
         lines.append("| Severity | Slide | Code | Message |")
         lines.append("|---|---:|---|---|")
@@ -485,7 +642,7 @@ def markdown_report(result: dict) -> str:
             "",
             "## Scope",
             "",
-            "This XML audit checks structural risk signals, speaker-note pacing, and AI-template phrases (slides + notes). It does not replace `qu-ai-wei` editorial polishing or rendered-slide visual inspection.",
+            "This XML audit checks bounds, font sizes, internal artifact leaks, slide meta-junk, buzzwords, AI-template wording, and speaker-note pacing. Always inspect rendered PNGs via `render_pptx_preview.py` before final handoff.",
         ]
     )
     return "\n".join(lines) + "\n"
@@ -503,7 +660,7 @@ def should_fail(result: dict, fail_on: str) -> bool:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Audit PPTX structure, speaker notes, and AI-template phrases.")
+    parser = argparse.ArgumentParser(description="Audit PPTX structure, fonts, leaks, meta-junk, buzzwords, and speaker notes.")
     parser.add_argument("pptx", type=Path)
     parser.add_argument("--report", type=Path, help="Write a Markdown report to this path.")
     parser.add_argument(

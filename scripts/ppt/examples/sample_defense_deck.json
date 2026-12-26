@@ -1,7 +1,7 @@
 {
   "title": "教学实验室耗材申领与库存管理系统",
-  "short_title": "实验室耗材数据库设计 · Oracle 19c",
-  "author": "[姓名占位]",
+  "short_title": "实验室耗材数据库设计",
+  "author": "NWAFU",
   "expected_minutes": 5,
   "theme": {
     "primary": "#1B5E20",
@@ -12,137 +12,131 @@
   "slides": [
     {
       "type": "cover",
-      "kicker": "西北农林科技大学 · 《数据库综合实践》交流汇报",
+      "kicker": "西北农林科技大学 · 《数据库综合实践》课程汇报",
       "title": "教学实验室耗材申领与库存管理系统",
-      "subtitle": "面向学院实验教学场景的关系建模、约束设计及 Oracle 19c 库内实现",
+      "subtitle": "面向学院实验教学场景的关系建模与 Oracle 19c 实现",
       "meta": [
-        { "label": "汇报人 / 班级", "value": "[姓名] · [班级/学号]" },
-        { "label": "指导教师", "value": "[教师占位]" },
-        { "label": "运行环境", "value": "Oracle 19c (orcl / AL32UTF8)" },
-        { "label": "汇报日期", "value": "[YYYY-MM-DD]" }
+        { "label": "汇报人", "value": "姓名 · 班级 / 学号" },
+        { "label": "指导教师", "value": "教师姓名" },
+        { "label": "运行环境", "value": "Oracle 19c（orcl / AL32UTF8）" }
       ],
       "seconds": 15,
-      "notes": "各位老师好，今天汇报我的数据库综合实践题目：教学实验室耗材申领与库存管理系统。环境使用 Oracle 19c 和 PL/SQL Developer，重点放在需求分析、E-R 建模、范式分解以及库内触发器和存储过程实现。"
+      "notes": "各位老师好，今天我汇报的数据库综合实践题目是教学实验室耗材申领与库存管理系统。环境用的是 Oracle 19c 和 PL/SQL Developer，重点讲需求分析、E-R 建模、第三范式设计以及触发器和存储过程怎么拦住错误操作。"
     },
     {
       "type": "bullets",
       "kicker": "01 · 选题背景与范围",
-      "title": "纸质登记易超领错账，需要库内强约束",
-      "lead": "聚焦中小型实验室日常耗材流转，不开发前端页面，把一致性控制落在数据库层。",
+      "title": "手工登记容易超领错账，用数据库约束拦住",
+      "lead": "聚焦中小型实验室日常耗材流转，不做前端页面，把数据校验规则直接写进数据库。",
       "cards": [
         {
-          "tag": "痛点 01",
-          "title": "领用无核验",
+          "title": "领用不查库存",
           "items": [
-            "手工填写纸质领用单",
-            "库存余量靠管理员目测"
+            "纸质单据手工填写",
+            "余量靠管理员估算"
           ]
         },
         {
-          "tag": "痛点 02",
-          "title": "流水难对账",
+          "title": "月底难对账",
           "items": [
-            "申领单与出入库本分离",
-            "月末盘点经常漏算错算"
+            "申领与出入库分开记账",
+            "盘点时经常漏算错算"
           ]
         },
         {
-          "tag": "痛点 03",
-          "title": "状态缺约束",
+          "title": "容易重复审批",
           "items": [
-            "重复审批与负数库存难拦截",
-            "修改操作缺少审计痕迹"
+            "同一张单子被反复扣减",
+            "库存变负数难及时发现"
           ]
         }
       ],
       "bullets": [
-        { "lead": "角色边界", "text": "覆盖教师/学生申领人、实验管理员、部门审核员三类角色。" },
-        { "lead": "数据规模", "text": "设计 6 张核心表，每张表录入 10 至 20 行真实业务样本。" }
+        { "lead": "角色范围", "text": "覆盖教师/学生申领人、实验管理员、部门审核员三类角色。" },
+        { "lead": "数据规模", "text": "共设计 6 张核心表，每张表录入 10 到 20 行真实业务样本。" }
       ],
-      "takeaway": "目标明确：让申领、审批、出库和库存流水在同一事务内完成校验。",
       "seconds": 30,
-      "notes": "先看选题背景。原来实验室耗材靠纸质单据登记，常见三个问题：领用前不核对实时库存，申领和出入库分开记账导致月底对不上，重复审批或填错数量也不容易拦住。这次实践不做前端界面，只围绕数据库本身把业务边界定清楚，覆盖申领人、管理员和审核员三类角色，设计 6 张表，每张表准备 10 到 20 行测试数据。"
+      "notes": "先说说为什么选这个题目。以前实验室领耗材靠纸质单子登记，最容易出三个问题：领的时候看不到实时库存，申领本和出入库本分开记导致月底对不上，同一张单子还可能被重复审批或者扣成负数。这次实践不做前端网页，把重点放在数据库这一层，覆盖三类角色，建了 6 张表，每表录了 10 到 20 行数据来测试。"
     },
     {
       "type": "two_col",
       "kicker": "02 · 需求分析",
-      "title": "三层 DFD 厘清数据流向与五类数据字典",
-      "left_title": "建模核查重点",
-      "split": 0.44,
+      "title": "三层数据流程图理清流向，配齐五类数据字典",
+      "left_title": "画图与核对要点",
+      "split": 0.43,
       "stats": [
-        { "value": "3 层", "label": "顶层 / 0 层 / 细化 DFD" },
-        { "value": "5 类", "label": "DI · DS · F · P · S 字典" }
+        { "value": "3 层", "label": "顶层 / 0 层 / 细化" },
+        { "value": "5 类", "label": "DI · DS · F · P · S" }
       ],
       "bullets": [
-        { "lead": "闭环检查", "text": "每条数据流至少一端连接处理逻辑 P，避免孤立流。" },
-        { "lead": "读写分明", "text": "数据存储 S 标注进出方向，区分查询与扣减写入。" },
-        { "lead": "字典一致", "text": "DI 数据项类型、长度与后续 Oracle 建表字段对齐。" }
+        { "lead": "无孤立流", "text": "每条数据流至少一端连着处理节点，不允许外部实体直连表。" },
+        { "lead": "读写分明", "text": "数据存储标清箭头方向，区分查询读取和更新扣减。" },
+        { "lead": "字段一致", "text": "数据项 DI 的类型与长度跟后面的建表脚本逐项对应。" }
       ],
       "diagram": {
-        "title": "核心业务数据流（L1 简化视图）",
+        "title": "核心业务链路（L1 简化视图）",
         "direction": "vertical",
         "nodes": [
-          { "title": "P1 耗材申领登记", "sub": "外部实体：申领人 → 写入 S4 t_apply / S5 t_apply_item" },
-          { "title": "P2 审批与库存核验", "sub": "读取 S3 t_consumable 库存余量并校验申请状态", "highlight": true },
-          { "title": "P3 出库扣减与记账", "sub": "更新 S3 余量，同步写入 S6 t_stock_log 流水" },
-          { "title": "P4 低库存预警查询", "sub": "汇总 stock_qty < safe_qty，输出至管理员" }
+          { "title": "P1 耗材申领登记", "sub": "申领人提交 → 写入 t_apply 与 t_apply_item" },
+          { "title": "P2 审批与库存核验", "sub": "读取 t_consumable 余量并锁住单据状态", "highlight": true },
+          { "title": "P3 出库扣减与记账", "sub": "更新库存余量，同步写入 t_stock_log 流水" },
+          { "title": "P4 低库存预警查询", "sub": "汇总 stock_qty < safe_qty，提醒管理员补货" }
         ]
       },
-      "caption": "注：完整三层 DFD 图由 Edraw 7.0 原生 .edx 导出，此处展示 L1 主链路结构。",
+      "caption": "完整三层数据流程图用 Edraw 画出，此处只展示主业务流程。",
       "seconds": 40,
-      "notes": "需求分析阶段画了顶层、0 层和细化三层 DFD，并配齐五类数据字典：数据项 DI、数据结构 DS、数据流 F、处理逻辑 P 和数据存储 S。核查时重点卡两条：一条是每条数据流必须有一端接处理节点，不能直接从外部实体跳到存储表；另一条是 DI 的类型和长度跟后面的建表脚本保持一致。右边这张图压缩了主业务链路，从提交申领到审批核验，再到扣减库存和写流水，最后输出低库存预警。"
+      "notes": "需求分析阶段画了顶层、0 层和细化三层数据流程图，也写齐了 DI、DS、F、P、S 五类数据字典。检查时重点盯三条：没有孤立的数据流，数据存储的读写方向画清楚，数据项类型长度和后面建表保持一致。右边把主链路抽出来看，就是提交申领、审批核验、扣减记账，最后再查哪些耗材低于安全库存。"
     },
     {
       "type": "two_col",
       "kicker": "03 · 概念设计",
-      "title": "自底向上合并分 E-R，消解三类冲突",
-      "left_title": "全局 E-R 合并决策",
+      "title": "合并各子业务 E-R 图，处理三类常见冲突",
+      "left_title": "合并时的具体调整",
       "split": 0.44,
       "bullets": [
-        { "lead": "属性冲突", "text": "申请日期与流水时间统一采用 DATE / TIMESTAMP 类型。" },
-        { "lead": "命名冲突", "text": "耗材编码、编号统一命名为 item_id，避免混用 goods_no。" },
-        { "lead": "结构冲突", "text": "多对多申领明细单独抽为联系实体，附带属性 req_qty。" },
-        { "lead": "冗余取舍", "text": "stock_qty 保留在 t_consumable，由过程与触发器同步维护。" }
+        { "lead": "属性冲突", "text": "申请日期与流水时间统一用 DATE / TIMESTAMP。" },
+        { "lead": "命名冲突", "text": "耗材编号统一叫 item_id，不再混用 goods_no。" },
+        { "lead": "结构冲突", "text": "申领单和耗材是多对多关系，单独抽成明细实体并挂 req_qty。" },
+        { "lead": "冗余取舍", "text": "stock_qty 留在耗材表方便查询，由过程和触发器同步更新。" }
       ],
       "callout": {
         "title": "核心实体与基数关系",
         "items": [
           { "lead": "t_dept — 归属 — t_user（1:n）", "text": "一个学院部门下有多名教师或学生账号。" },
-          { "lead": "t_user — 提交 — t_apply（1:n）", "text": "同一申领人可发起多张耗材申领单。" },
-          { "lead": "t_apply — 明细 — t_consumable（m:n）", "text": "经 t_apply_item 拆分，记录单项申领数量 req_qty。" },
-          { "lead": "t_consumable — 记录 — t_stock_log（1:n）", "text": "每次入库或出库均追加一条库存变更流水。" }
+          { "lead": "t_user — 提交 — t_apply（1:n）", "text": "同一个申领人可以提交多张耗材申领单。" },
+          { "lead": "t_apply — 明细 — t_consumable（m:n）", "text": "拆出 t_apply_item，记录每项申领数量 req_qty。" },
+          { "lead": "t_consumable — 记录 — t_stock_log（1:n）", "text": "每次入库或出库都追加一条变更流水。" }
         ]
       },
-      "takeaway": "把 m:n 联系拆成独立关系，是消除多值依赖与冗余更新的直接依据。",
       "seconds": 40,
-      "notes": "概念设计按子业务先画分 E-R，再合并成全局 E-R。合并时处理了三类典型冲突：日期字段类型不统一，统一改成 DATE 或 TIMESTAMP；耗材编号在两个视图里名字不同，统一收口为 item_id；申领单和耗材是多对多关系，把申领数量 req_qty 挂在联系上。另外，当前库存 stock_qty 保留在耗材表里方便查询，每次改动都通过过程和触发器记入 t_stock_log 保持一致。"
+      "notes": "概念设计是先按模块画分 E-R 图，再合并成全局 E-R 图。合并时改了三类冲突：时间字段类型统一成 DATE 和 TIMESTAMP；不同视图里耗材编号名字不一样，统一成 item_id；申领单和耗材是多对多关系，把申领数量放在联系上。当前库存 stock_qty 留在耗材表里查询方便，改动的时候同步往流水表记一笔。"
     },
     {
       "type": "table",
       "kicker": "04 · 逻辑与物理设计",
-      "title": "6 张核心关系均达 3NF，按查询路径建视图与索引",
-      "lead": "主码与外码严格对应 E-R 映射规则，PK/UNIQUE 自动生成唯一索引，不重复建索引。",
+      "title": "6 张核心表均满足 3NF，按常用查询建视图和索引",
+      "lead": "主码与外码按 E-R 映射规则确定，PK 和 UNIQUE 自动生成唯一索引，不重复创建。",
       "style": "shaded",
-      "headers": ["关系模式", "主码 / 外码约束", "范式与设计要点", "样本量"],
-      "col_widths": [1.15, 2.35, 2.05, 0.75],
+      "headers": ["表名", "主码 / 外码 / 检查约束", "设计要点", "样本量"],
+      "col_widths": [1.15, 2.35, 1.95, 0.75],
       "align": ["l", "l", "l", "c"],
       "rows": [
         ["t_dept", "dept_id (PK), dept_name (NN, UQ)", "3NF · 消除部门位置重复", "10 行"],
         ["t_user", "user_id (PK), dept_id (FK), role_code (CK)", "3NF · 部门外键引用 t_dept", "18 行"],
-        ["t_consumable", "item_id (PK), stock_qty/safe_qty (CK >= 0)", "3NF · 非负余量与预警阈值", "16 行"],
-        ["t_apply", "apply_id (PK), user_id (FK), status (CK)", "3NF · 枚举状态受 CHECK 约束", "15 行"],
-        ["t_apply_item", "(apply_id, item_id) (PK/FK), req_qty (CK > 0)", "3NF · 消除 m:n 重复组", "20 行"],
-        ["t_stock_log", "log_id (PK), item_id (FK), log_time (NN)", "3NF · 审计流水只追加不覆盖", "20 行"]
+        ["t_consumable", "item_id (PK), stock_qty / safe_qty >= 0", "3NF · 余量与预警阈值非负", "16 行"],
+        ["t_apply", "apply_id (PK), user_id (FK), status (CK)", "3NF · 状态受 CHECK 限制", "15 行"],
+        ["t_apply_item", "(apply_id, item_id) (PK/FK), req_qty > 0", "3NF · 拆分 m:n 重复明细", "20 行"],
+        ["t_stock_log", "log_id (PK), item_id (FK), log_time (NN)", "3NF · 流水只追加不覆盖", "20 行"]
       ],
-      "takeaway": "视图：v_apply_detail、v_low_stock  |  组合索引：idx_apply_user_status、idx_stock_log_item_time",
+      "caption": "视图：v_apply_detail、v_low_stock    |    组合索引：idx_apply_user_status、idx_stock_log_item_time",
       "seconds": 45,
-      "notes": "这张表列出了逻辑和物理设计的落地结果。6 张表都核查到第三范式，消除部分依赖和传递依赖。申领明细表用 apply_id 和 item_id 做联合主码，同时分别做外码约束。状态字段和数量范围都加了 CHECK 约束，每张表导入了 10 到 20 行数据。物理层配了两个视图，v_apply_detail 简化多表连接，v_low_stock 只看低于安全库存的耗材；高频筛选和按时间排序的地方建了两个组合索引。"
+      "notes": "这张表列出了 6 张关系表的设计结果，都检查到了第三范式，去掉了部分依赖和传递依赖。申领明细表用 apply_id 和 item_id 做联合主码，同时各做外码。数量和状态字段都加了 CHECK 约束，每张表导了 10 到 20 行数据。另外建了两个视图方便查询明细和低库存预警，在经常按用户加状态筛选以及按时间查流水的地方建了两个组合索引。"
     },
     {
       "type": "code",
-      "kicker": "05 · Oracle 19c 实施亮点",
-      "title": "行级锁审批过程配合触发器守住库存下限",
-      "filename": "p_approve_issue.sql & trg_stock_guard.sql",
+      "kicker": "05 · Oracle 19c 实现",
+      "title": "行级锁审批过程配合触发器，防止超领和重复审批",
+      "filename": "p_approve_issue.sql",
       "code": [
         "CREATE OR REPLACE PROCEDURE p_approve_issue(",
         "  p_apply_id IN t_apply.apply_id%TYPE",
@@ -168,67 +162,74 @@
         "END;",
         "/"
       ],
-      "highlights_title": "库内防护设计",
+      "highlights_title": "关键防错设计",
       "highlights": [
-        { "lead": "防重复审批", "text": "SELECT ... FOR UPDATE 锁住目标申领单，非 PENDING 状态立刻报错。" },
-        { "lead": "触发器兜底", "text": "trg_stock_guard 在 BEFORE UPDATE 时检查 :NEW.stock_qty < 0 并抛 ORA-20001。" },
-        { "lead": "异常一致性", "text": "扣减中途任一行超领即触发回滚，避免只扣一半库存。" }
+        { "lead": "防止重复审批", "text": "入口用 SELECT ... FOR UPDATE 锁住目标申领单，非待审状态直接报错。" },
+        { "lead": "触发器兜底", "text": "trg_stock_guard 更新前发现新库存小于 0，抛 ORA-20001。" },
+        { "lead": "整单同时回滚", "text": "扣减中途任一明细超领，整笔事务回滚，避免只扣一半库存。" }
       ],
-      "takeaway": "把核心业务规则写进过程与触发器，绕开前端直连 SQL 也无法破坏账实一致。",
       "seconds": 45,
-      "notes": "重点看 Oracle 19c 里的核心 PL/SQL 实现。存储过程 p_approve_issue 负责出库发放，进来先用 FOR UPDATE 锁住申领单，防止两个管理员同时审批同一张单子。状态必须是 PENDING 才继续循环扣减明细，同时往 t_stock_log 写入负数变更流水。真正守住库存下限的是 trg_stock_guard 触发器，在 UPDATE 前发现新库存小于 0 就抛 ORA-20001，让整笔事务回滚，不会出现只扣了第一项、第二项失败的脏数据。"
+      "notes": "核心代码看这个审批出库的存储过程 p_approve_issue。进来先用 FOR UPDATE 锁住这一张申领单，避免两个管理员同时点审批。状态必须是 PENDING 才继续循环扣库存并写负数流水。库存下限由触发器 trg_stock_guard 盯着，更新前只要新库存小于 0 就抛 ORA-20001，整笔事务自动回滚，不会出现只扣了一半的脏数据。"
     },
     {
       "type": "two_col",
-      "kicker": "06 · 测试与关键验证",
-      "title": "PL/SQL Developer 覆盖正常流程与异常拦截",
-      "left_title": "验证用例设计",
-      "split": 0.43,
+      "kicker": "06 · 测试与验证",
+      "title": "覆盖正常出库流程与三类异常报错拦截",
+      "left_title": "验证用例与边界",
+      "split": 0.42,
       "bullets": [
-        { "lead": "正常路径", "text": "执行 p_approve_issue(101)，单据状态变为 ISSUED，库存与流水同步。" },
-        { "lead": "视图核验", "text": "查询 v_low_stock，确认低于 safe_qty 的 3 种耗材即时进入预警。" },
-        { "lead": "回滚核验", "text": "超领测试失败后复查 t_consumable 与 t_stock_log，行数保持不变。" },
-        { "lead": "截图说明", "text": "答辩现场展示 Test Window 与 SQL Window 实测截图。" }
+        { "lead": "正常出库", "text": "执行 p_approve_issue(101)，单据变成 ISSUED，库存与流水同步更新。" },
+        { "lead": "视图核验", "text": "查询 v_low_stock，确认低于安全库存的耗材立刻进入预警列表。" },
+        { "lead": "回滚核验", "text": "超领失败后复查库存表和流水表，行数保持不变。" },
+        { "lead": "样本说明", "text": "当前每表只有 10–20 行，这里只验证功能与约束是否正确。" }
       ],
       "callout": {
-        "title": "实测拦截结果对照（示例占位，按实际截图核对）",
+        "title": "测试用例与预期拦截结果",
         "items": [
-          { "lead": "正常审批出库（apply_id = 101）", "text": "受影响 2 条耗材，t_stock_log 新增 2 条扣减流水，状态更新为 ISSUED。" },
-          { "lead": "ORA-02291 · 未找到父关键字", "text": "向 t_apply_item 插入不存在的 item_id = 999，被外码约束直接拒绝。" },
-          { "lead": "ORA-02290 · 违反检查约束条件", "text": "插入 req_qty = 0 的申领明细，被 CHECK(req_qty > 0) 拦截。" },
-          { "lead": "ORA-20001 · 库存不足，禁止出库", "text": "申领量大于库存时触发 trg_stock_guard，事务整体回滚。" }
+          { "lead": "正常审批出库（apply_id = 101）", "text": "扣减 2 种耗材，流水表新增 2 条扣减记录，状态改为 ISSUED。" },
+          { "lead": "ORA-02291 · 未找到父关键字", "text": "插入不存在的 item_id = 999，被外码约束直接拒绝。" },
+          { "lead": "ORA-02290 · 违反检查约束条件", "text": "插入 req_qty = 0 的明细，被 CHECK(req_qty > 0) 拦截。" },
+          { "lead": "ORA-20001 · 库存不足，禁止出库", "text": "申领量大于库存时触发器报错，整笔事务回滚。" }
         ]
       },
-      "takeaway": "样本规模仅 10–20 行，此处验证功能与约束正确性，不外推为高并发压测结论。",
       "seconds": 45,
-      "notes": "验证部分在 PL/SQL Developer 的 SQL Window 和 Test Window 里跑了四类用例。正常路径调用 apply_id 等于 101 后，两项耗材扣减成功，流水同步增加，低库存视图也能立刻看到预警项。异常路径专门测试了三种报错：插不存在的耗材编号触发 ORA-02291，申领数量填 0 触发 ORA-02290，超领库存触发自定义 ORA-20001，并回查确认没有残留脏数据。需要说明的是，因为数据只有十几行，这里验证的是逻辑正确性，没有做大表性能对比。"
+      "notes": "测试在 PL/SQL Developer 的 SQL Window 和 Test Window 里跑了四组。正常路径传入 101 后，两项耗材扣减成功，流水新增两条，低库存视图也马上能看到预警项。异常路径专门试了三种报错：插不存在的耗材编号报 ORA-02291，数量填 0 报 ORA-02290，超领报自定义 ORA-20001，回查行数没有变化。因为只有十几行数据，所以只说明逻辑正确，不做大表性能比较。"
     },
     {
       "type": "summary",
-      "kicker": "07 · 总结与追问预案",
-      "title": "完成库内闭环验证，后续可补充并发与权限细分",
-      "achievements_title": "真实排错复盘",
+      "kicker": "07 · 总结与追问准备",
+      "title": "调试问题复盘与答辩常见提问准备",
+      "achievements_title": "实际遇到的两个问题",
       "achievements": [
-        { "lead": "导入顺序 ORA-02291", "text": "调整为先父表后子表执行，并在脚本末尾显式加 COMMIT。" },
-        { "lead": "触发器 ORA-04091", "text": "改为 BEFORE UPDATE 校验 :NEW 值，避免在行级触发器内查本表。" },
-        { "lead": "脚本可重跑", "text": "PL/SQL 块末尾独立行加斜杠 /，支持 SQL*Plus 与 PL/SQL Developer。" }
+        { "lead": "导数顺序报 ORA-02291", "text": "改为先插父表再插子表，脚本末尾统一加上 COMMIT。" },
+        { "lead": "触发器报 ORA-04091", "text": "改为 BEFORE UPDATE 直接校验 :NEW 值，不再查询本表。" }
       ],
-      "limitations_title": "当前局限与改进方向",
+      "limitations_title": "当前不足与后续改进",
       "limitations": [
-        { "lead": "样本量有限", "text": "仅录入每表 10–20 行，后续可造十万级数据观察索引执行计划。" },
-        { "lead": "权限粒度", "text": "可补充基于角色的 GRANT/REVOKE 与只读审计账号分离。" },
-        { "lead": "备份演练", "text": "目前仅保存 .sql 脚本，后续补做 Data Pump 导出导入恢复验证。" }
+        { "lead": "样本量偏小", "text": "后续可以造十万级数据，看看索引在执行计划里的效果。" },
+        { "lead": "权限与备份", "text": "可补充不同角色的 GRANT / REVOKE 以及 Data Pump 恢复演练。" }
       ],
-      "qa_title": "答辩高频追问预案",
+      "qa_title": "常见提问准备",
       "qa": [
-        { "q": "为何把申领明细拆成独立表？", "a": "申领单和耗材是 m:n 联系，拆出 t_apply_item 才能消除冗余并挂 req_qty。" },
-        { "q": "为何不在 t_consumable 上加 AFTER 触发器查库存？", "a": "查正在修改的本表会报 ORA-04091 变异表错误，改用 BEFORE 检 :NEW 更稳妥。" },
-        { "q": "这两个组合索引的选取依据是什么？", "a": "按高频 WHERE 等值筛选与按时间范围检索的查询列顺序建立。" },
-        { "q": "如果两名管理员同时审批同一单怎么办？", "a": "过程入口用 SELECT ... FOR UPDATE 串行化锁定状态行，后者会看到已处理。" }
+        { "q": "为什么要把申领明细拆成独立表？", "a": "申领单和耗材是多对多关系，拆出 t_apply_item 才能去掉重复并存放 req_qty。" },
+        { "q": "为何不在耗材表上用 AFTER 触发器查库存？", "a": "行级触发器查正在修改的本表会报 ORA-04091，改用 BEFORE 校验 :NEW 更稳。" },
+        { "q": "两个组合索引是怎么选的？", "a": "按高频 WHERE 等值条件和时间范围查询的列顺序建立。" },
+        { "q": "两个人同时审批同一张单子怎么办？", "a": "过程入口用 SELECT ... FOR UPDATE 锁行，后者进来会看到单据已处理。" }
       ],
-      "takeaway": "汇报到此结束，感谢各位老师与同学批评指正。",
       "seconds": 40,
-      "notes": "最后复盘遇到过的两个典型问题。一是最初插测试数据时外键顺序不对报 ORA-02291，调整成先父后子并在末尾加 COMMIT 解决；二是行级触发器读本表触发 ORA-04091 变异表错误，改成 BEFORE 阶段直接判断 NEW 值。局限方面主要是样本量小、细粒度权限和 Data Pump 恢复演练还可以补齐。右边整理了四个可能被问到的点。我的汇报到这里，谢谢各位老师。"
+      "notes": "最后复盘两个实际踩过的坑。一个是刚导数据时外键顺序不对报 ORA-02291，调整成先父后子并在结尾加 COMMIT 就好了；另一个是触发器里查本表报 ORA-04091，改成 BEFORE 更新前直接看 NEW 值就解决。后面还可以补大数据量索引测试和角色权限划分。右边也准备了四个老师可能会问到的问题。"
+    },
+    {
+      "type": "closing",
+      "kicker": "西北农林科技大学 · 《数据库综合实践》课程汇报",
+      "title": "请各位老师批评指正！",
+      "subtitle": "感谢聆听，欢迎提问交流",
+      "meta": [
+        { "label": "汇报人", "value": "姓名 · 班级 / 学号" },
+        { "label": "指导教师", "value": "教师姓名" }
+      ],
+      "seconds": 10,
+      "notes": "我的汇报到这里结束，谢谢各位老师和同学，请各位老师批评指正。"
     }
   ]
 }

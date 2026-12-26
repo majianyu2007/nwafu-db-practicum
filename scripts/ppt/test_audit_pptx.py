@@ -20,13 +20,29 @@ PRESENTATION_XML = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def make_text_shape(x: int, y: int, cx: int, cy: int, text: str) -> str:
+def make_text_shape(
+    x: int,
+    y: int,
+    cx: int,
+    cy: int,
+    text: str,
+    *,
+    name: str = "TextBox",
+    sz_pt: float | None = None,
+    latin_font: str = "Microsoft YaHei",
+) -> str:
+    rpr = (
+        f'<a:rPr lang="zh-CN" sz="{int(round(sz_pt * 100))}"><a:latin typeface="{latin_font}"/></a:rPr>'
+        if sz_pt is not None
+        else ""
+    )
     return f"""
     <p:sp>
+      <p:nvSpPr><p:cNvPr id="2" name="{name}"/></p:nvSpPr>
       <p:spPr>
         <a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>
       </p:spPr>
-      <p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody>
+      <p:txBody><a:p><a:r>{rpr}<a:t>{text}</a:t></a:r></a:p></p:txBody>
     </p:sp>"""
 
 
@@ -101,18 +117,18 @@ def run_audit(
 
 def test_clean_deck(tmp: Path) -> None:
     clean_slide = make_slide_xml(
-        make_text_shape(500000, 400000, 10000000, 800000, "选课表拆分后满足第三范式")
+        make_text_shape(500000, 400000, 10000000, 800000, "选课表拆分后满足第三范式", sz_pt=26.0)
         + make_pic_shape(500000, 1500000, 6800000, 4000000)
+        + make_text_shape(10200000, 6440000, 1400000, 290000, "1 / 1", name="FooterPageNum", sz_pt=12.0)
     )
     clean_note = make_notes_xml(
-        "这一页说明逻辑设计结果。学生和课程之间是多对多联系，拆出选课表后消除了数据冗余。下面看 Oracle 19c 里的约束和触发器实现。" * 18,
+        "这一页说明逻辑设计结果。学生和课程之间是多对多关系，拆出选课表后消除了数据冗余。下面看 Oracle 19c 里的约束和触发器实现。" * 18,
         1,
     )
     pptx = tmp / "clean.pptx"
     json_out = tmp / "clean.json"
     build_pptx(pptx, [clean_slide], [clean_note])
 
-    # File-output mode: --json <path>
     rc, data = run_audit(pptx, json_out, expected_minutes=5.0, fail_on="high")
     assert rc == 0, f"expected rc=0, got {rc}: {data}"
     assert data["slide_count"] == 1
@@ -121,7 +137,6 @@ def test_clean_deck(tmp: Path) -> None:
     assert data["finding_counts"] == {"high": 0, "medium": 0, "low": 0}, data["findings"]
     assert 4.0 <= data["estimated_speaking_minutes"] <= 5.8, data["estimated_speaking_minutes"]
 
-    # Bare --json stdout mode
     rc_std, data_std = run_audit(pptx, None, expected_minutes=5.0, fail_on="high")
     assert rc_std == 0, f"expected rc=0, got {rc_std}: {data_std}"
     assert data_std == data
@@ -129,8 +144,8 @@ def test_clean_deck(tmp: Path) -> None:
 
 def test_defective_deck(tmp: Path) -> None:
     bad_slide = make_slide_xml(
-        make_text_shape(11800000, 400000, 900000, 800000, "随着信息技术发展，本系统全面赋能校园管理")
-        + make_text_shape(11800000 + 50000, 1400000, 1000000, 600000, "x")
+        make_text_shape(11800000, 400000, 900000, 800000, "随着信息技术发展，本系统全面赋能校园管理", sz_pt=16.0)
+        + make_text_shape(11800000 + 50000, 1400000, 1000000, 600000, "x", sz_pt=16.0)
         + make_pic_shape(500000, 1500000, 1000000, 800000, crop_b=30000)
     )
     bad_note = make_notes_xml("值得注意的是，这不仅提升了效率，更奠定了坚实基础。" * 3, 1)
@@ -144,6 +159,7 @@ def test_defective_deck(tmp: Path) -> None:
     assert "shape_out_of_bounds" in codes, codes
     assert "image_crop_applied" in codes, codes
     assert "small_evidence_image" in codes, codes
+    assert "banned_buzzword" in codes, codes
     assert "ai_template_phrase" in codes, codes
     assert "alignment_near_miss" in codes, codes
     assert "notes_too_short" in codes, codes
@@ -153,12 +169,48 @@ def test_defective_deck(tmp: Path) -> None:
     assert any("in speaker_note:" in msg for msg in sources), sources
 
 
+def test_high_blockers_leaks_meta_buzzwords_fonts(tmp: Path) -> None:
+    slide = make_slide_xml(
+        make_text_shape(500000, 400000, 5000000, 600000, "建议用时 30 s 本页要点 待补截图 TODO", sz_pt=16.0)
+        + make_text_shape(500000, 1100000, 5000000, 600000, "痛点 01：业务约束须下沉库内形成闭环抓手", sz_pt=16.0)
+        + make_text_shape(500000, 1800000, 5000000, 600000, "运行 check_artifacts.py 和 package_sql.py 校验 SSOT", sz_pt=16.0)
+        + make_text_shape(500000, 2500000, 5000000, 400000, "字太小了后排看不清", name="TinyText", sz_pt=10.5)
+        + make_text_shape(500000, 3000000, 5000000, 400000, "稍微偏小需要提醒", name="SmallText", sz_pt=13.0)
+        + make_text_shape(500000, 3500000, 5000000, 600000, "SELECT * FROM t_user;", name="CodeBody", sz_pt=9.5, latin_font="Consolas")
+    )
+    note = make_notes_xml("这里参考了 Typst 与 qu-ai-wei 的 Skill Agent 工作流以及 deck.json", 1)
+    pptx = tmp / "blockers.pptx"
+    build_pptx(pptx, [slide], [note])
+
+    rc, data = run_audit(pptx, None, fail_on="high")
+    assert rc == 1, f"expected rc=1, got {rc}"
+
+    by_code_sev = {(f["code"], f["severity"]) for f in data["findings"]}
+    assert ("slide_meta_junk", "high") in by_code_sev, data["findings"]
+    assert ("banned_buzzword", "high") in by_code_sev, data["findings"]
+    assert ("internal_artifact_leak", "high") in by_code_sev, data["findings"]
+    assert ("tiny_body_font", "high") in by_code_sev, data["findings"]
+    assert ("small_body_font", "medium") in by_code_sev, data["findings"]
+    assert ("tiny_code_font", "high") in by_code_sev, data["findings"]
+
+    msgs = [f["message"] for f in data["findings"] if f["code"] == "internal_artifact_leak"]
+    assert any("speaker_note" in m and "Typst" in m for m in msgs), msgs
+    assert any("speaker_note" in m and "qu-ai-wei" in m for m in msgs), msgs
+    assert any("speaker_note" in m and "Skill" in m for m in msgs), msgs
+    assert any("speaker_note" in m and "Agent" in m for m in msgs), msgs
+    assert any("speaker_note" in m and ".json" in m for m in msgs), msgs
+    assert any("slide" in m and "check_artifacts" in m for m in msgs), msgs
+    assert any("slide" in m and "package_sql" in m for m in msgs), msgs
+    assert any("slide" in m and "SSOT" in m for m in msgs), msgs
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nwafu-ppt-audit-") as tmp_dir:
         tmp = Path(tmp_dir)
         test_clean_deck(tmp)
         test_defective_deck(tmp)
-    print("OK: clean and defective PPTX audit self-tests passed.")
+        test_high_blockers_leaks_meta_buzzwords_fonts(tmp)
+    print("OK: clean, defective, anti-leak, meta-junk, buzzword, and font-size audit self-tests passed.")
     return 0
 
 

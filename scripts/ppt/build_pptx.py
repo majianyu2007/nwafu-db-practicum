@@ -2,21 +2,26 @@
 """Zero-dependency pure Python 3 stdlib editable .pptx builder.
 
 Builds a 16:9 widescreen (13.333" x 7.5", 12192000 x 6858000 EMU) OOXML
-presentation compatible with Microsoft PowerPoint, WPS Office, Keynote, and
-LibreOffice Impress — using only Python standard library modules (`zipfile`,
-`struct`, `json`, `xml.sax.saxutils`, etc.).
+presentation styled for Chinese university course defenses (large back-row
+readable fonts, balanced full-canvas layout, NWAFU deep-green academic theme,
+zero slide meta-junk like pacing tags or takeaway banners).
 
 Supported slide layouts (`type`):
-  - cover    : Title, subtitle, metadata strip, NWAFU accent bar
-  - bullets  : Concise bullet list or 2-3 horizontal highlight cards
-  - two_col  : Left takeaways/stats + right embedded PNG/JPEG or native diagram
+  - cover    : Full-width solid banner title, subtitle, centered metadata
+  - bullets  : Large-font bullet list or tall clean highlight cards
+  - two_col  : Left takeaways/stats + right PNG/JPEG, vector diagram, or callout
   - table    : Native editable `<a:tbl>` shaded-header / three-line table
-  - code     : Monospace SQL/PL-SQL panel with syntax tinting + highlights
-  - summary  : Achievements, limitations, and Q&A defense prep cards
+  - code     : Full-height monospace SQL/PL-SQL panel + highlight cards
+  - summary  : Balanced troubleshooting / limitations + Q&A defense prep cards
+  - closing  : Mirror banner slide ("请各位老师批评指正！") + presenter info
 
-Every slide supports native speaker notes (`ppt/notesSlides/notesSlideN.xml`)
-and estimated duration (`seconds`). By default runs `audit_pptx_quality.py`
-on the generated deck immediately after creation.
+Notes & compatibility:
+  - `seconds` in JSON is used ONLY for speaker-note pacing & audit estimation
+    and is NEVER rendered on any slide.
+  - Legacy `takeaway` fields are accepted silently and NOT rendered as footer
+    banners on slides.
+  - Empty dashed placeholder boxes (`待补截图`) are never drawn; if a `two_col`
+    slide omits `image`/`diagram`/`callout`, text expands cleanly full-width.
 
 CLI:
   python3 scripts/ppt/build_pptx.py --spec <deck.json> --out <deck.pptx> [--no-audit] [--json]
@@ -49,31 +54,27 @@ EMU_PER_PT = 12700
 SLIDE_CX = 12192000  # 13.3333 in
 SLIDE_CY = 6858000   # 7.5 in
 
-MARGIN_L = 548640    # 0.6 in
-MARGIN_R = 548640    # 0.6 in
-CONTENT_W = SLIDE_CX - MARGIN_L - MARGIN_R  # 11094720 EMU (12.133 in)
+MARGIN_L = 502920    # 0.55 in
+MARGIN_R = 502920    # 0.55 in
+CONTENT_W = SLIDE_CX - MARGIN_L - MARGIN_R  # 11186160 EMU (12.233 in)
 
-# Shared vertical grid so header/body/takeaway/footer never near-miss align
-HEADER_KICKER_Y = 304800
-HEADER_KICKER_H = 274320
-HEADER_TITLE_Y = 579120
-HEADER_TITLE_H = 594360
-HEADER_RULE_Y = 1220000
-HEADER_RULE_H = 38100     # ~3 pt accent rule (below 12 pt near-miss threshold)
+# Generous vertical canvas: header ends ~1.22 in, body fills 1.43 in -> 6.95 in (73.6% of height!)
+HEADER_KICKER_Y = 175000
+HEADER_KICKER_H = 300000
+HEADER_TITLE_Y = 470000
+HEADER_TITLE_H = 570000
+HEADER_RULE_Y = 1100000
+HEADER_RULE_H = 44450     # ~3.5 pt primary accent bar
 
-BODY_Y = 1480000
-BODY_BOTTOM = 6100000
-BODY_H = BODY_BOTTOM - BODY_Y  # 4620000 EMU
-TAKEAWAY_H = 520000
-TAKEAWAY_GAP = 180000
-TAKEAWAY_Y = BODY_BOTTOM - TAKEAWAY_H  # 5580000 EMU
+BODY_Y = 1320000
+BODY_BOTTOM = 6360000
+BODY_H = BODY_BOTTOM - BODY_Y  # 5040000 EMU (~5.51 in)
 
-FOOTER_LINE_Y = 6320000
-FOOTER_Y = 6380000
-FOOTER_H = 280000
+FOOTER_Y = 6440000
+FOOTER_H = 290000
 
 # ---------------------------------------------------------------------------
-# Default NWAFU academic theme
+# Default NWAFU academic defense theme
 # ---------------------------------------------------------------------------
 DEFAULT_THEME = {
     "primary": "1B5E20",      # Deep forest green
@@ -83,12 +84,12 @@ DEFAULT_THEME = {
     "accent_soft": "FEF7E6",
     "ink": "1E293B",          # Title slate
     "body": "334155",         # Body slate
-    "muted": "64748B",        # Caption/footer slate
-    "card_bg": "F8FAFC",      # Crisp light card
-    "border": "E2E8F0",       # Subtle divider/border
+    "muted": "475569",        # Readable caption slate
+    "card_bg": "F8FAFC",      # Crisp light tint card
+    "border": "CBD5E1",       # Clean hairline border
     "white": "FFFFFF",
     "code_bg": "1E293B",      # Dark slate code panel
-    "code_fg": "E2E8F0",
+    "code_fg": "F1F5F9",
     "code_kw": "86EFAC",      # Soft emerald for SQL keywords
     "code_str": "FCD34D",     # Soft amber for string literals
     "code_cmt": "94A3B8",     # Muted slate for SQL comments
@@ -132,7 +133,6 @@ SQL_TOKEN_RE = re.compile(
 def xesc(value: Any) -> str:
     """Escape text for XML element content or double-quoted attributes."""
     s = "" if value is None else str(value)
-    # Strip illegal XML 1.0 control characters (keep tab, LF, CR)
     s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", s)
     return _xml_escape(s, {'"': "&quot;"})
 
@@ -187,7 +187,6 @@ def detect_image_info(path: Path) -> tuple[str, str, int, int]:
     if len(data) < 24:
         raise ValueError(f"Image file too small or truncated: {path}")
 
-    # PNG: 8-byte signature + IHDR chunk (length, type, width, height)
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         if data[12:16] != b"IHDR":
             raise ValueError(f"Invalid PNG missing IHDR header: {path}")
@@ -196,7 +195,6 @@ def detect_image_info(path: Path) -> tuple[str, str, int, int]:
             raise ValueError(f"Invalid PNG dimensions ({width}x{height}): {path}")
         return "png", "image/png", width, height
 
-    # JPEG: SOI (FF D8), walk markers until SOF*
     if data[:2] == b"\xff\xd8":
         idx = 2
         n = len(data)
@@ -311,10 +309,10 @@ def run_xml(
 def para_xml(
     runs: list[str],
     align: str = "l",
-    line_spc_pct: int | None = 120000,
+    line_spc_pct: int | None = 122000,
     space_before_pt: float = 0,
     space_after_pt: float = 0,
-    end_size_pt: float = 12,
+    end_size_pt: float = 16,
     end_color: str = "334155",
 ) -> str:
     ppr_attrs = f'algn="{align}"'
@@ -328,7 +326,10 @@ def para_xml(
     ppr_inner.append("<a:buNone/>")
     ppr = f"<a:pPr {ppr_attrs}>{''.join(ppr_inner)}</a:pPr>"
     body = "".join(runs)
-    end_rpr = f'<a:endParaRPr lang="zh-CN" sz="{pt(end_size_pt)}" dirty="0"><a:solidFill><a:srgbClr val="{end_color}"/></a:solidFill></a:endParaRPr>'
+    end_rpr = (
+        f'<a:endParaRPr lang="zh-CN" sz="{pt(end_size_pt)}" dirty="0">'
+        f'<a:solidFill><a:srgbClr val="{end_color}"/></a:solidFill></a:endParaRPr>'
+    )
     return f"<a:p>{ppr}{body}{end_rpr}</a:p>"
 
 
@@ -481,8 +482,8 @@ def table_shape(
     row_heights: list[int],
     theme: dict[str, str],
     style: str = "shaded",
-    font_size_pt: float = 11.5,
-    header_size_pt: float = 12.0,
+    font_size_pt: float = 14.5,
+    header_size_pt: float = 16.0,
     col_aligns: list[str] | None = None,
 ) -> str:
     font_sans = theme["font_sans"]
@@ -509,20 +510,21 @@ def table_shape(
         if style == "three_line":
             fill_hex = None
             text_color = primary if is_header else body_color
-            top_b = _cell_border("a:lnT", primary, 1.5) if is_header else _cell_border("a:lnT", None)
-            bot_b = (
-                _cell_border("a:lnB", primary, 1.0)
-                if is_header
-                else (_cell_border("a:lnB", primary, 1.5) if is_last_row else _cell_border("a:lnB", border, 0.5))
-            )
-        else:  # shaded academic header + subtle row separators
-            fill_hex = primary if is_header else (card_bg if row_idx % 2 == 1 else white)
-            text_color = white if is_header else (ink if align == "l" and len(text) <= 24 and text.startswith("t_") else body_color)
-            top_b = _cell_border("a:lnT", primary, 1.0) if is_header else _cell_border("a:lnT", None)
+            top_b = _cell_border("a:lnT", primary, 1.75) if is_header else _cell_border("a:lnT", None)
             bot_b = (
                 _cell_border("a:lnB", primary, 1.25)
+                if is_header
+                else (_cell_border("a:lnB", primary, 1.75) if is_last_row else _cell_border("a:lnB", border, 0.75))
+            )
+        else:
+            fill_hex = primary if is_header else (card_bg if row_idx % 2 == 1 else white)
+            is_table_id = (not is_header) and align == "l" and len(text) <= 24 and text.startswith("t_")
+            text_color = white if is_header else (ink if is_table_id else body_color)
+            top_b = _cell_border("a:lnT", primary, 1.0) if is_header else _cell_border("a:lnT", None)
+            bot_b = (
+                _cell_border("a:lnB", primary, 1.5)
                 if (is_header or is_last_row)
-                else _cell_border("a:lnB", border, 0.6)
+                else _cell_border("a:lnB", border, 0.75)
             )
 
         left_b = _cell_border("a:lnL", None)
@@ -533,10 +535,11 @@ def table_shape(
             else "<a:noFill/>"
         )
         fsize = header_size_pt if is_header else font_size_pt
-        p_run = run_xml(text, font_sans, font_sans, fsize, text_color, bold=is_header)
-        p_xml = para_xml([p_run], align=align, line_spc_pct=115000, end_size_pt=fsize, end_color=text_color)
-        mar_lr = int(round(9 * EMU_PER_PT))
-        mar_tb = int(round(5 * EMU_PER_PT))
+        is_bold = is_header or (style != "three_line" and align == "l" and len(text) <= 24 and text.startswith("t_"))
+        p_run = run_xml(text, font_sans, font_sans, fsize, text_color, bold=is_bold)
+        p_xml = para_xml([p_run], align=align, line_spc_pct=116000, end_size_pt=fsize, end_color=text_color)
+        mar_lr = int(round(11 * EMU_PER_PT))
+        mar_tb = int(round(6 * EMU_PER_PT))
         return (
             "<a:tc>"
             f"<a:txBody><a:bodyPr/><a:lstStyle/>{p_xml}</a:txBody>"
@@ -547,7 +550,6 @@ def table_shape(
         )
 
     tr_list: list[str] = []
-    # Header row
     h_cells = "".join(
         make_cell(str(h), True, 0, len(rows) == 0, aligns[ci])
         for ci, h in enumerate(headers)
@@ -592,7 +594,11 @@ class DeckBuilder:
         self.theme = dict(DEFAULT_THEME)
         raw_theme = spec.get("theme") or {}
         if isinstance(raw_theme, dict):
-            for k in ("primary", "primary_dark", "primary_soft", "accent", "accent_soft", "ink", "body", "muted", "card_bg", "border", "code_bg", "code_fg"):
+            for k in (
+                "primary", "primary_dark", "primary_soft",
+                "accent", "accent_soft", "ink", "body",
+                "muted", "card_bg", "border", "code_bg", "code_fg",
+            ):
                 if k in raw_theme:
                     self.theme[k] = norm_hex(str(raw_theme[k]), self.theme[k])
             if raw_theme.get("font_sans"):
@@ -603,12 +609,11 @@ class DeckBuilder:
         self.deck_title = str(spec.get("title") or "数据库综合实践汇报")
         self.short_title = str(spec.get("short_title") or self.deck_title)
         self.expected_minutes = float(spec.get("expected_minutes") or 5.0)
-        self.author = str(spec.get("author") or "NWAFU Student")
+        self.author = str(spec.get("author") or "NWAFU")
         self.slides_spec: list[dict[str, Any]] = list(spec.get("slides") or [])
         if not self.slides_spec:
             raise ValueError("Deck spec must contain at least one slide in 'slides'.")
 
-        # Embedded media registry: source resolved Path -> (zip_name, ext, content_type, w, h)
         self.media_map: dict[Path, tuple[str, str, str, int, int]] = {}
         self.media_bytes: dict[str, bytes] = {}
         self.media_exts: dict[str, str] = {}
@@ -639,211 +644,342 @@ class DeckBuilder:
         total: int,
         slide: dict[str, Any],
     ) -> None:
+        """Crisp lecture-hall header + subtle bottom-right page number ONLY.
+
+        Intentionally omits pacing tags (`建议用时`) and takeaway footer strips.
+        """
         t = self.theme
         fs = t["font_sans"]
         kicker = str(slide.get("kicker") or "")
         title = str(slide.get("title") or "")
-        secs = slide.get("seconds")
 
-        # Top subtle accent bar along the very top edge
+        # Top edge color bar
         shapes.append(
-            rect_shape(ids.next_id(), "TopAccentBar", 0, 0, SLIDE_CX, 68580, fill_hex=t["primary"])
+            rect_shape(ids.next_id(), "TopAccentBar", 0, 0, SLIDE_CX, 63500, fill_hex=t["primary"])
         )
 
-        # Kicker (left) and pacing hint (right) share exact top/height
+        # Readable section kicker (15 pt bold) — never tiny ants
         if kicker:
-            p = para_xml([run_xml(kicker, fs, fs, 10.5, t["primary"], bold=True)], line_spc_pct=100000, end_size_pt=10.5, end_color=t["primary"])
-            shapes.append(textbox(ids.next_id(), "Kicker", MARGIN_L, HEADER_KICKER_Y, 8500000, HEADER_KICKER_H, [p], anchor="b"))
-        if secs is not None:
-            pace_txt = f"建议用时 {int(round(float(secs)))} s"
-            p = para_xml([run_xml(pace_txt, fs, fs, 10, t["muted"])], align="r", line_spc_pct=100000, end_size_pt=10, end_color=t["muted"])
-            shapes.append(textbox(ids.next_id(), "PaceHint", SLIDE_CX - MARGIN_R - 2200000, HEADER_KICKER_Y, 2200000, HEADER_KICKER_H, [p], anchor="b"))
-
-        # Conclusion-led slide title
-        title_size = 24 if len(title) <= 22 else 21
-        tp = para_xml([run_xml(title, fs, fs, title_size, t["ink"], bold=True)], line_spc_pct=110000, end_size_pt=title_size, end_color=t["ink"])
-        shapes.append(textbox(ids.next_id(), "SlideTitle", MARGIN_L, HEADER_TITLE_Y, CONTENT_W, HEADER_TITLE_H, [tp], anchor="ctr"))
-
-        # Header divider rule + subtle gold lead mark
-        shapes.append(rect_shape(ids.next_id(), "HeaderRule", MARGIN_L, HEADER_RULE_Y, CONTENT_W, 19050, fill_hex=t["border"]))
-        shapes.append(rect_shape(ids.next_id(), "HeaderRuleAccent", MARGIN_L, HEADER_RULE_Y - 9525, 1600000, HEADER_RULE_H, fill_hex=t["primary"]))
-
-        # Footer divider + left short title + right slide number
-        shapes.append(rect_shape(ids.next_id(), "FooterRule", MARGIN_L, FOOTER_LINE_Y, CONTENT_W, 12700, fill_hex=t["border"]))
-        fp_l = para_xml([run_xml(self.short_title, fs, fs, 9, t["muted"])], line_spc_pct=100000, end_size_pt=9, end_color=t["muted"])
-        shapes.append(textbox(ids.next_id(), "FooterTitle", MARGIN_L, FOOTER_Y, 7500000, FOOTER_H, [fp_l], anchor="ctr"))
-        fp_r = para_xml([run_xml(f"{slide_no} / {total}", fs, fs, 9, t["muted"], bold=True)], align="r", line_spc_pct=100000, end_size_pt=9, end_color=t["muted"])
-        shapes.append(textbox(ids.next_id(), "FooterPageNum", SLIDE_CX - MARGIN_R - 1500000, FOOTER_Y, 1500000, FOOTER_H, [fp_r], anchor="ctr"))
-
-    def _takeaway(self, shapes: list[str], ids: ShapeIdGen, text: str) -> None:
-        if not text:
-            return
-        t = self.theme
-        fs = t["font_sans"]
-        shapes.append(
-            rect_shape(
-                ids.next_id(), "TakeawayStrip",
-                MARGIN_L, TAKEAWAY_Y, CONTENT_W, TAKEAWAY_H,
-                fill_hex=t["primary_soft"],
-                line_hex=None,
-                prst="rect",
+            p = para_xml(
+                [run_xml(kicker, fs, fs, 15.0, t["primary"], bold=True)],
+                line_spc_pct=100000,
+                end_size_pt=15.0,
+                end_color=t["primary"],
             )
-        )
-        # Thin left accent bar (width < 20pt so not flagged by near-miss)
-        shapes.append(
-            rect_shape(
-                ids.next_id(), "TakeawayBar",
-                MARGIN_L, TAKEAWAY_Y, 57150, TAKEAWAY_H,
-                fill_hex=t["primary"],
-            )
-        )
-        p = para_xml(
-            [run_xml(text, fs, fs, 12.5, t["ink"], bold=False)],
-            line_spc_pct=115000,
-            end_size_pt=12.5,
+            shapes.append(textbox(ids.next_id(), "Kicker", MARGIN_L, HEADER_KICKER_Y, CONTENT_W, HEADER_KICKER_H, [p], anchor="b"))
+
+        # Large bold slide title (28 pt single line, 24 pt for longer titles)
+        title_size = 28.0 if len(title) <= 20 else (26.0 if len(title) <= 24 else 24.0)
+        tp = para_xml(
+            [run_xml(title, fs, fs, title_size, t["ink"], bold=True)],
+            line_spc_pct=108000,
+            end_size_pt=title_size,
             end_color=t["ink"],
         )
-        shapes.append(
-            textbox(
-                ids.next_id(), "TakeawayText",
-                MARGIN_L + 200000, TAKEAWAY_Y, CONTENT_W - 360000, TAKEAWAY_H,
-                [p], anchor="ctr",
-            )
-        )
+        shapes.append(textbox(ids.next_id(), "SlideTitle", MARGIN_L, HEADER_TITLE_Y, CONTENT_W, HEADER_TITLE_H, [tp], anchor="ctr"))
 
-    # ---- Layout 1: Cover ----
+        # Crisp divider rule + solid forest-green lead accent
+        shapes.append(rect_shape(ids.next_id(), "HeaderRule", MARGIN_L, HEADER_RULE_Y, CONTENT_W, 19050, fill_hex=t["border"]))
+        shapes.append(rect_shape(ids.next_id(), "HeaderRuleAccent", MARGIN_L, HEADER_RULE_Y - 12700, 1800000, HEADER_RULE_H, fill_hex=t["primary"]))
+
+        # Corner page number ONLY (12 pt)
+        fp_r = para_xml(
+            [run_xml(f"{slide_no} / {total}", fs, fs, 12.0, t["muted"], bold=True)],
+            align="r",
+            line_spc_pct=100000,
+            end_size_pt=12.0,
+            end_color=t["muted"],
+        )
+        shapes.append(textbox(ids.next_id(), "FooterPageNum", SLIDE_CX - MARGIN_R - 1400000, FOOTER_Y, 1400000, FOOTER_H, [fp_r], anchor="ctr"))
+
+    # ---- Layout 1: Cover (Full-width academic banner style) ----
     def _build_cover(self, shapes: list[str], ids: ShapeIdGen, slide: dict[str, Any]) -> None:
         t = self.theme
         fs = t["font_sans"]
 
-        # Bold NWAFU forest-green left column band + crisp gold edge strip
-        band_w = 420000
-        shapes.append(rect_shape(ids.next_id(), "CoverBand", 0, 0, band_w, SLIDE_CY, fill_hex=t["primary"]))
-        shapes.append(rect_shape(ids.next_id(), "CoverGoldLine", band_w, 0, 50800, SLIDE_CY, fill_hex=t["accent"]))
+        # Clean top institutional bar + crisp thin rule
+        shapes.append(rect_shape(ids.next_id(), "CoverTopBar", 0, 0, SLIDE_CX, 63500, fill_hex=t["primary"]))
+        kicker = str(slide.get("kicker") or "西北农林科技大学 · 《数据库综合实践》课程汇报")
+        kp = para_xml(
+            [run_xml(kicker, fs, fs, 18.0, t["primary"], bold=True)],
+            line_spc_pct=105000,
+            end_size_pt=18.0,
+            end_color=t["primary"],
+        )
+        shapes.append(textbox(ids.next_id(), "CoverKicker", MARGIN_L, 260000, CONTENT_W, 420000, [kp], anchor="ctr"))
+        shapes.append(rect_shape(ids.next_id(), "CoverTopRule", 0, 820000, SLIDE_CX, 38100, fill_hex=t["primary"]))
 
-        # Subtle decorative light block at top-right corner for visual balance
-        shapes.append(rect_shape(ids.next_id(), "CoverCornerAccent", SLIDE_CX - 1800000, 0, 1800000, 160000, fill_hex=t["primary"]))
+        # Bold full-width solid primary banner dominating center of slide
+        banner_y = 1480000
+        banner_h = 3040000
+        shapes.append(rect_shape(ids.next_id(), "CoverBanner", 0, banner_y, SLIDE_CX, banner_h, fill_hex=t["primary"]))
+        shapes.append(rect_shape(ids.next_id(), "CoverGoldTrim", 0, banner_y + banner_h, SLIDE_CX, 76200, fill_hex=t["accent"]))
 
-        left_x = 1097280  # 1.2 in
-        content_w = SLIDE_CX - left_x - 822960
+        title = str(slide.get("title") or self.deck_title)
+        subtitle = str(slide.get("subtitle") or "")
+        title_pt = 40.0 if len(title) <= 16 else (36.0 if len(title) <= 22 else 32.0)
 
-        kicker = str(slide.get("kicker") or "西北农林科技大学 · 《数据库综合实践》交流汇报")
-        badge_w = min(content_w, max(3600000, int(len(kicker) * 195000) + 400000))
+        banner_paras = [
+            para_xml(
+                [run_xml(title, fs, fs, title_pt, t["white"], bold=True)],
+                align="ctr",
+                line_spc_pct=120000,
+                space_after_pt=14 if subtitle else 0,
+                end_size_pt=title_pt,
+                end_color=t["white"],
+            )
+        ]
+        if subtitle:
+            banner_paras.append(
+                para_xml(
+                    [run_xml(subtitle, fs, fs, 20.0, t["primary_soft"])],
+                    align="ctr",
+                    line_spc_pct=125000,
+                    end_size_pt=20.0,
+                    end_color=t["primary_soft"],
+                )
+            )
         shapes.append(
-            rect_shape(
-                ids.next_id(), "CoverBadge",
-                left_x, 1280000, badge_w, 420000,
-                fill_hex=t["primary_soft"], prst="roundRect", adj_val=15000,
-                paragraphs=[para_xml([run_xml(kicker, fs, fs, 12, t["primary"], bold=True)], line_spc_pct=100000, end_size_pt=12, end_color=t["primary"])],
-                anchor="ctr", pad_l_pt=12, pad_r_pt=12,
+            textbox(
+                ids.next_id(), "CoverTitle",
+                MARGIN_L + 160000, banner_y + 180000, CONTENT_W - 320000, banner_h - 360000,
+                banner_paras, anchor="ctr",
             )
         )
 
-        # Title
-        title = str(slide.get("title") or self.deck_title)
-        title_pt = 36 if len(title) <= 18 else (31 if len(title) <= 26 else 27)
-        tp = para_xml([run_xml(title, fs, fs, title_pt, t["ink"], bold=True)], line_spc_pct=122000, end_size_pt=title_pt, end_color=t["ink"])
-        shapes.append(textbox(ids.next_id(), "CoverTitle", left_x, 2000000, content_w, 1600000, [tp], anchor="ctr"))
-
-        # Short wheat-gold accent rule
-        shapes.append(rect_shape(ids.next_id(), "CoverAccentBar", left_x, 3720000, 1400000, 57150, fill_hex=t["accent"]))
-
-        # Subtitle
-        subtitle = str(slide.get("subtitle") or "")
-        if subtitle:
-            sp = para_xml([run_xml(subtitle, fs, fs, 16, t["muted"])], line_spc_pct=130000, end_size_pt=16, end_color=t["muted"])
-            shapes.append(textbox(ids.next_id(), "CoverSubtitle", left_x, 3980000, content_w, 720000, [sp], anchor="t"))
-
-        # Metadata cards/row at bottom
+        # Clean centered metadata lines below banner (18 pt, easy to read)
         meta = slide.get("meta") or []
         if meta:
-            shapes.append(rect_shape(ids.next_id(), "CoverMetaRule", left_x, 5140000, content_w, 19050, fill_hex=t["border"]))
-            n = len(meta)
-            gap = 240000
-            cell_w = (content_w - gap * (n - 1)) // n
-            for i, item in enumerate(meta):
-                cx = left_x + i * (cell_w + gap)
+            meta_paras: list[str] = []
+            for idx, item in enumerate(meta):
                 if isinstance(item, dict):
-                    lbl = str(item.get("label") or "")
-                    val = str(item.get("value") or "")
+                    lbl = str(item.get("label") or "").strip()
+                    val = str(item.get("value") or "").strip()
+                    runs = []
+                    if lbl:
+                        runs.append(run_xml(f"{lbl}：", fs, fs, 18.0, t["muted"], bold=True))
+                    runs.append(run_xml(val, fs, fs, 18.0, t["ink"], bold=False))
                 else:
-                    lbl = ""
-                    val = str(item)
-                paras = []
-                if lbl:
-                    paras.append(para_xml([run_xml(lbl, fs, fs, 10, t["muted"], bold=True)], line_spc_pct=110000, space_after_pt=4, end_size_pt=10, end_color=t["muted"]))
-                paras.append(para_xml([run_xml(val, fs, fs, 13, t["ink"], bold=True)], line_spc_pct=120000, end_size_pt=13, end_color=t["ink"]))
-                shapes.append(textbox(ids.next_id(), f"CoverMeta{i + 1}", cx, 5360000, cell_w, 820000, paras, anchor="t"))
+                    runs = [run_xml(str(item).strip(), fs, fs, 18.0, t["ink"])]
+                meta_paras.append(
+                    para_xml(
+                        runs,
+                        align="ctr",
+                        line_spc_pct=128000,
+                        space_after_pt=8 if idx < len(meta) - 1 else 0,
+                        end_size_pt=18.0,
+                        end_color=t["ink"],
+                    )
+                )
+            shapes.append(
+                textbox(
+                    ids.next_id(), "CoverMeta",
+                    MARGIN_L, 4880000, CONTENT_W, 1650000,
+                    meta_paras, anchor="ctr",
+                )
+            )
 
-    # ---- Layout 2: Bullets / Highlight Cards ----
+    # ---- Layout 7: Closing (Mirror banner: "请各位老师批评指正！") ----
+    def _build_closing(self, shapes: list[str], ids: ShapeIdGen, slide: dict[str, Any]) -> None:
+        t = self.theme
+        fs = t["font_sans"]
+
+        shapes.append(rect_shape(ids.next_id(), "ClosingTopBar", 0, 0, SLIDE_CX, 63500, fill_hex=t["primary"]))
+        kicker = str(slide.get("kicker") or "西北农林科技大学 · 《数据库综合实践》课程汇报")
+        kp = para_xml(
+            [run_xml(kicker, fs, fs, 18.0, t["primary"], bold=True)],
+            line_spc_pct=105000,
+            end_size_pt=18.0,
+            end_color=t["primary"],
+        )
+        shapes.append(textbox(ids.next_id(), "ClosingKicker", MARGIN_L, 260000, CONTENT_W, 420000, [kp], anchor="ctr"))
+        shapes.append(rect_shape(ids.next_id(), "ClosingTopRule", 0, 820000, SLIDE_CX, 38100, fill_hex=t["primary"]))
+
+        banner_y = 1780000
+        banner_h = 2560000
+        shapes.append(rect_shape(ids.next_id(), "ClosingBanner", 0, banner_y, SLIDE_CX, banner_h, fill_hex=t["primary"]))
+        shapes.append(rect_shape(ids.next_id(), "ClosingGoldTrim", 0, banner_y + banner_h, SLIDE_CX, 76200, fill_hex=t["accent"]))
+
+        title = str(slide.get("title") or "请各位老师批评指正！")
+        subtitle = str(slide.get("subtitle") or "")
+        paras = [
+            para_xml(
+                [run_xml(title, fs, fs, 44.0, t["white"], bold=True)],
+                align="ctr",
+                line_spc_pct=115000,
+                space_after_pt=12 if subtitle else 0,
+                end_size_pt=44.0,
+                end_color=t["white"],
+            )
+        ]
+        if subtitle:
+            paras.append(
+                para_xml(
+                    [run_xml(subtitle, fs, fs, 20.0, t["primary_soft"])],
+                    align="ctr",
+                    line_spc_pct=120000,
+                    end_size_pt=20.0,
+                    end_color=t["primary_soft"],
+                )
+            )
+        shapes.append(
+            textbox(
+                ids.next_id(), "ClosingTitle",
+                MARGIN_L, banner_y + 180000, CONTENT_W, banner_h - 360000,
+                paras, anchor="ctr",
+            )
+        )
+
+        meta = slide.get("meta") or []
+        if meta:
+            meta_paras: list[str] = []
+            for idx, item in enumerate(meta):
+                if isinstance(item, dict):
+                    lbl = str(item.get("label") or "").strip()
+                    val = str(item.get("value") or "").strip()
+                    runs = []
+                    if lbl:
+                        runs.append(run_xml(f"{lbl}：", fs, fs, 18.0, t["muted"], bold=True))
+                    runs.append(run_xml(val, fs, fs, 18.0, t["ink"]))
+                else:
+                    runs = [run_xml(str(item).strip(), fs, fs, 18.0, t["ink"])]
+                meta_paras.append(
+                    para_xml(
+                        runs,
+                        align="ctr",
+                        line_spc_pct=128000,
+                        space_after_pt=8 if idx < len(meta) - 1 else 0,
+                        end_size_pt=18.0,
+                        end_color=t["ink"],
+                    )
+                )
+            shapes.append(
+                textbox(
+                    ids.next_id(), "ClosingMeta",
+                    MARGIN_L, 4780000, CONTENT_W, 1550000,
+                    meta_paras, anchor="ctr",
+                )
+            )
+
+    # ---- Layout 2: Bullets / Tall Clean Cards ----
     def _build_bullets(self, shapes: list[str], ids: ShapeIdGen, slide: dict[str, Any]) -> None:
         t = self.theme
         fs = t["font_sans"]
-        takeaway = str(slide.get("takeaway") or "")
-        avail_h = BODY_H - (TAKEAWAY_H + TAKEAWAY_GAP if takeaway else 0)
-
         cards = slide.get("cards") or []
         bullets = slide.get("bullets") or []
         lead_text = str(slide.get("lead") or "")
 
         cur_y = BODY_Y
+        avail_h = BODY_H
         if lead_text:
-            lp = para_xml([run_xml(lead_text, fs, fs, 14, t["body"])], line_spc_pct=125000, end_size_pt=14, end_color=t["body"])
-            shapes.append(textbox(ids.next_id(), "LeadLine", MARGIN_L, cur_y, CONTENT_W, 440000, [lp], anchor="t"))
-            cur_y += 580000
-            avail_h -= 580000
+            lp = para_xml(
+                [run_xml(lead_text, fs, fs, 18.0, t["body"])],
+                line_spc_pct=125000,
+                end_size_pt=18.0,
+                end_color=t["body"],
+            )
+            shapes.append(textbox(ids.next_id(), "LeadLine", MARGIN_L, cur_y, CONTENT_W, 560000, [lp], anchor="t"))
+            cur_y += 660000
+            avail_h -= 660000
 
         if cards:
             n = min(len(cards), 3)
             gap = 280000
             card_w = (CONTENT_W - gap * (n - 1)) // n
-            card_h = min(avail_h - 320000, 3100000) if not bullets else min(int(avail_h * 0.56), 2150000)
+            card_h = avail_h if not bullets else int(avail_h * 0.56)
             for i, card in enumerate(cards[:n]):
                 cx = MARGIN_L + i * (card_w + gap)
-                # Card body
                 shapes.append(
                     rect_shape(
                         ids.next_id(), f"CardBg{i + 1}", cx, cur_y, card_w, card_h,
                         fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75,
                     )
                 )
-                # Top accent bar (h < 12pt)
                 bar_color = t["primary"] if i % 2 == 0 else t["accent"]
-                shapes.append(rect_shape(ids.next_id(), f"CardBar{i + 1}", cx, cur_y, card_w, 57150, fill_hex=bar_color))
+                shapes.append(rect_shape(ids.next_id(), f"CardBar{i + 1}", cx, cur_y, card_w, 63500, fill_hex=bar_color))
 
-                num_str = str(card.get("tag") or f"0{i + 1}")
+                raw_tag = str(card.get("tag") or "").strip()
                 c_title = str(card.get("title") or "")
                 c_body = card.get("body") or card.get("text") or ""
                 c_items = card.get("items") or []
 
-                paras = [
-                    para_xml([run_xml(num_str, fs, fs, 11, bar_color, bold=True)], line_spc_pct=110000, space_after_pt=6, end_size_pt=11, end_color=bar_color),
-                    para_xml([run_xml(c_title, fs, fs, 16, t["ink"], bold=True)], line_spc_pct=120000, space_after_pt=10, end_size_pt=16, end_color=t["ink"]),
-                ]
+                paras: list[str] = []
+                if raw_tag:
+                    paras.append(
+                        para_xml(
+                            [run_xml(raw_tag, fs, fs, 14.5, bar_color, bold=True)],
+                            line_spc_pct=110000, space_after_pt=8,
+                            end_size_pt=14.5, end_color=bar_color,
+                        )
+                    )
+                paras.append(
+                    para_xml(
+                        [run_xml(c_title, fs, fs, 21.0, t["ink"], bold=True)],
+                        line_spc_pct=120000, space_after_pt=14,
+                        end_size_pt=21.0, end_color=t["ink"],
+                    )
+                )
                 if c_body:
-                    paras.append(para_xml([run_xml(str(c_body), fs, fs, 12.5, t["body"])], line_spc_pct=135000, space_after_pt=6, end_size_pt=12.5, end_color=t["body"]))
+                    paras.append(
+                        para_xml(
+                            [run_xml(str(c_body), fs, fs, 16.5, t["body"])],
+                            line_spc_pct=135000, space_after_pt=10,
+                            end_size_pt=16.5, end_color=t["body"],
+                        )
+                    )
                 for bi in c_items:
                     bl, bt = parse_item(bi)
-                    runs = [run_xml("▪ ", fs, fs, 11.5, bar_color, bold=True)]
+                    runs = [run_xml("▪  ", fs, fs, 15.0, bar_color, bold=True)]
                     if bl:
-                        runs.append(run_xml(bl + "：", fs, fs, 12, t["ink"], bold=True))
-                    runs.append(run_xml(bt, fs, fs, 12, t["body"]))
-                    paras.append(para_xml(runs, line_spc_pct=132000, space_after_pt=6, end_size_pt=12, end_color=t["body"]))
+                        runs.append(run_xml(bl + "：", fs, fs, 16.0, t["ink"], bold=True))
+                    runs.append(run_xml(bt, fs, fs, 16.0, t["body"]))
+                    paras.append(
+                        para_xml(
+                            runs, line_spc_pct=132000, space_after_pt=10,
+                            end_size_pt=16.0, end_color=t["body"],
+                        )
+                    )
 
                 shapes.append(
                     textbox(
                         ids.next_id(), f"CardText{i + 1}",
                         cx, cur_y, card_w, card_h,
-                        paras, anchor="t", pad_l_pt=17, pad_r_pt=17, pad_t_pt=17, pad_b_pt=12,
+                        paras, anchor="ctr",
+                        pad_l_pt=20, pad_r_pt=20, pad_t_pt=16, pad_b_pt=16,
                     )
                 )
-            cur_y += card_h + 280000
-            avail_h = (BODY_BOTTOM - (TAKEAWAY_H + TAKEAWAY_GAP if takeaway else 0)) - cur_y
+            cur_y += card_h + 300000
+            avail_h = BODY_BOTTOM - cur_y
 
         if bullets and avail_h >= 600000:
-            self._render_bullet_rows(shapes, ids, MARGIN_L, cur_y, CONTENT_W, avail_h, bullets, font_size=14.5 if not cards else 13.0)
-
-        self._takeaway(shapes, ids, takeaway)
+            # Fill lower band cleanly with soft subtle tinted panel if paired with cards
+            if cards:
+                shapes.append(
+                    rect_shape(
+                        ids.next_id(), "ScopePanel",
+                        MARGIN_L, cur_y, CONTENT_W, avail_h,
+                        fill_hex=t["primary_soft"], line_hex=t["border"], line_pt=0.75,
+                    )
+                )
+                shapes.append(
+                    rect_shape(
+                        ids.next_id(), "ScopeBar",
+                        MARGIN_L, cur_y, 63500, avail_h,
+                        fill_hex=t["primary"],
+                    )
+                )
+                self._render_bullet_rows(
+                    shapes, ids,
+                    MARGIN_L + 260000, cur_y + 140000,
+                    CONTENT_W - 440000, avail_h - 280000,
+                    bullets, font_size=16.5, anchor="ctr",
+                )
+            else:
+                self._render_bullet_rows(
+                    shapes, ids,
+                    MARGIN_L, cur_y, CONTENT_W, avail_h,
+                    bullets, font_size=18.5, space_after_pt=18, anchor="ctr",
+                )
 
     def _render_bullet_rows(
         self,
@@ -854,8 +990,10 @@ class DeckBuilder:
         w: int,
         h: int,
         items: list[Any],
-        font_size: float = 13.5,
+        font_size: float = 16.5,
         marker_color: str | None = None,
+        space_after_pt: float = 14,
+        anchor: str = "t",
     ) -> None:
         t = self.theme
         fs = t["font_sans"]
@@ -863,20 +1001,20 @@ class DeckBuilder:
         paras = []
         for idx, item in enumerate(items):
             lead, body = parse_item(item)
-            runs = [run_xml("■  ", fs, fs, max(9.5, font_size - 2.5), m_color, bold=True)]
+            runs = [run_xml("▸  ", fs, fs, font_size, m_color, bold=True)]
             if lead:
                 runs.append(run_xml(f"{lead}：", fs, fs, font_size, t["ink"], bold=True))
             runs.append(run_xml(body, fs, fs, font_size, t["body"]))
             paras.append(
                 para_xml(
                     runs,
-                    line_spc_pct=132000,
-                    space_after_pt=10 if idx < len(items) - 1 else 0,
+                    line_spc_pct=130000,
+                    space_after_pt=space_after_pt if idx < len(items) - 1 else 0,
                     end_size_pt=font_size,
                     end_color=t["body"],
                 )
             )
-        shapes.append(textbox(ids.next_id(), "BulletList", x, y, w, h, paras, anchor="t"))
+        shapes.append(textbox(ids.next_id(), "BulletList", x, y, w, h, paras, anchor=anchor))
 
     # ---- Layout 3: Two Column (bullets + image / native diagram / callout) ----
     def _build_two_col(
@@ -888,68 +1026,89 @@ class DeckBuilder:
     ) -> None:
         t = self.theme
         fs = t["font_sans"]
-        takeaway = str(slide.get("takeaway") or "")
-        avail_h = BODY_H - (TAKEAWAY_H + TAKEAWAY_GAP if takeaway else 0)
+
+        image_path = slide.get("image")
+        diagram = slide.get("diagram")
+        callout = slide.get("callout")
+        has_right = bool(image_path) or isinstance(diagram, dict) or isinstance(callout, dict)
+
+        left_bullets = slide.get("bullets") or slide.get("left_bullets") or []
+        stats = slide.get("stats") or []
+        left_title = str(slide.get("left_title") or "")
+
+        if not has_right:
+            # Never draw empty dashed placeholder boxes — gracefully expand content full-width
+            ly = BODY_Y
+            if left_title:
+                lp = para_xml(
+                    [run_xml(left_title, fs, fs, 20.0, t["primary"], bold=True)],
+                    line_spc_pct=115000, end_size_pt=20.0, end_color=t["primary"],
+                )
+                shapes.append(textbox(ids.next_id(), "LeftHeading", MARGIN_L, ly, CONTENT_W, 440000, [lp], anchor="t"))
+                ly += 540000
+            if stats:
+                sgap = 240000
+                sc = min(len(stats), 4)
+                sw = (CONTENT_W - sgap * (sc - 1)) // sc
+                sh = 1180000
+                for si, st in enumerate(stats[:sc]):
+                    sx = MARGIN_L + si * (sw + sgap)
+                    shapes.append(rect_shape(ids.next_id(), f"StatCard{si + 1}", sx, ly, sw, sh, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
+                    shapes.append(rect_shape(ids.next_id(), f"StatBar{si + 1}", sx, ly, sw, 57150, fill_hex=t["primary"]))
+                    ps = [
+                        para_xml([run_xml(str(st.get("value") or ""), fs, fs, 30.0, t["primary"], bold=True)], align="ctr", line_spc_pct=110000, space_after_pt=4, end_size_pt=30.0, end_color=t["primary"]),
+                        para_xml([run_xml(str(st.get("label") or ""), fs, fs, 15.0, t["muted"])], align="ctr", line_spc_pct=115000, end_size_pt=15.0, end_color=t["muted"]),
+                    ]
+                    shapes.append(textbox(ids.next_id(), f"StatTxt{si + 1}", sx, ly, sw, sh, ps, anchor="ctr", pad_l_pt=10, pad_r_pt=10))
+                ly += sh + 340000
+            if left_bullets:
+                self._render_bullet_rows(shapes, ids, MARGIN_L, ly, CONTENT_W, max(700000, BODY_BOTTOM - ly), left_bullets, font_size=18.0, space_after_pt=16, anchor="ctr")
+            return
 
         split = float(slide.get("split") or 0.43)
-        split = max(0.32, min(0.62, split))
+        split = max(0.30, min(0.60, split))
         col_gap = 360000
         left_w = int(round((CONTENT_W - col_gap) * split))
         right_x = MARGIN_L + left_w + col_gap
         right_w = CONTENT_W - left_w - col_gap
 
-        # Left column heading + bullets / stats
         ly = BODY_Y
-        left_title = str(slide.get("left_title") or "")
         if left_title:
-            lp = para_xml([run_xml(left_title, fs, fs, 14, t["primary"], bold=True)], line_spc_pct=115000, end_size_pt=14, end_color=t["primary"])
-            shapes.append(textbox(ids.next_id(), "LeftHeading", MARGIN_L, ly, left_w, 380000, [lp], anchor="t"))
-            ly += 440000
+            lp = para_xml(
+                [run_xml(left_title, fs, fs, 19.0, t["primary"], bold=True)],
+                line_spc_pct=115000, end_size_pt=19.0, end_color=t["primary"],
+            )
+            shapes.append(textbox(ids.next_id(), "LeftHeading", MARGIN_L, ly, left_w, 420000, [lp], anchor="t"))
+            ly += 520000
 
-        left_bullets = slide.get("bullets") or slide.get("left_bullets") or []
-        stats = slide.get("stats") or []
         if stats:
-            sgap = 160000
+            sgap = 180000
             sc = min(len(stats), 2)
             sw = (left_w - sgap * (sc - 1)) // sc
-            sh = 960000
+            sh = 1140000
             for si, st in enumerate(stats[:sc]):
                 sx = MARGIN_L + si * (sw + sgap)
                 shapes.append(rect_shape(ids.next_id(), f"StatCard{si + 1}", sx, ly, sw, sh, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
-                shapes.append(rect_shape(ids.next_id(), f"StatBar{si + 1}", sx, ly, sw, 44450, fill_hex=t["primary"]))
-                val = str(st.get("value") or "")
-                lbl = str(st.get("label") or "")
+                shapes.append(rect_shape(ids.next_id(), f"StatBar{si + 1}", sx, ly, sw, 57150, fill_hex=t["primary"]))
                 ps = [
-                    para_xml([run_xml(val, fs, fs, 20, t["primary"], bold=True)], line_spc_pct=110000, space_after_pt=2, end_size_pt=20, end_color=t["primary"]),
-                    para_xml([run_xml(lbl, fs, fs, 10.5, t["muted"])], line_spc_pct=115000, end_size_pt=10.5, end_color=t["muted"]),
+                    para_xml([run_xml(str(st.get("value") or ""), fs, fs, 28.0, t["primary"], bold=True)], align="ctr", line_spc_pct=110000, space_after_pt=4, end_size_pt=28.0, end_color=t["primary"]),
+                    para_xml([run_xml(str(st.get("label") or ""), fs, fs, 14.5, t["muted"])], align="ctr", line_spc_pct=115000, end_size_pt=14.5, end_color=t["muted"]),
                 ]
-                shapes.append(
-                    textbox(
-                        ids.next_id(), f"StatTxt{si + 1}",
-                        sx, ly, sw, sh, ps, anchor="ctr", pad_l_pt=11, pad_r_pt=11, pad_t_pt=6, pad_b_pt=4,
-                    )
-                )
-            ly += sh + 260000
+                shapes.append(textbox(ids.next_id(), f"StatTxt{si + 1}", sx, ly, sw, sh, ps, anchor="ctr", pad_l_pt=10, pad_r_pt=10))
+            ly += sh + 300000
 
         if left_bullets:
-            rem_h = max(600000, BODY_Y + avail_h - ly)
-            self._render_bullet_rows(shapes, ids, MARGIN_L, ly, left_w, rem_h, left_bullets, font_size=13.0)
+            rem_h = max(700000, BODY_BOTTOM - ly)
+            self._render_bullet_rows(shapes, ids, MARGIN_L, ly, left_w, rem_h, left_bullets, font_size=16.5, space_after_pt=15, anchor="ctr" if not stats else "t")
 
-        # Right column: image > diagram > callout > placeholder
         caption = str(slide.get("caption") or "")
-        cap_h = 340000 if caption else 0
-        box_h = avail_h - cap_h - (80000 if caption else 0)
-
-        image_path = slide.get("image")
-        diagram = slide.get("diagram")
-        callout = slide.get("callout")
-        placeholder = slide.get("placeholder")
+        cap_h = 380000 if caption else 0
+        box_h = BODY_H - cap_h - (80000 if caption else 0)
 
         if image_path:
             zip_name, iw, ih = self._register_image(str(image_path))
-            # Subtle backing frame
             shapes.append(rect_shape(ids.next_id(), "ImgFrame", right_x, BODY_Y, right_w, box_h, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
-            pad = 120000
+            pad = 100000
             ix, iy, fw, fh = fit_aspect_box(right_x + pad, BODY_Y + pad, right_w - 2 * pad, box_h - 2 * pad, iw, ih)
             rel_id = f"rId{len(slide_img_rels) + 3}"
             slide_img_rels.append((rel_id, f"../media/{zip_name}"))
@@ -958,21 +1117,14 @@ class DeckBuilder:
             self._render_diagram(shapes, ids, right_x, BODY_Y, right_w, box_h, diagram)
         elif isinstance(callout, dict):
             self._render_callout(shapes, ids, right_x, BODY_Y, right_w, box_h, callout)
-        else:
-            p_title = str(placeholder.get("title") if isinstance(placeholder, dict) else (placeholder or "图表 / 截图放置区"))
-            p_sub = str(placeholder.get("subtitle") if isinstance(placeholder, dict) else "替换为 Edraw 导出 PNG 或 PL/SQL Developer 实测截图")
-            shapes.append(rect_shape(ids.next_id(), "PlaceholderBox", right_x, BODY_Y, right_w, box_h, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=1.25, dash="dash"))
-            ps = [
-                para_xml([run_xml(p_title, fs, fs, 15, t["primary"], bold=True)], align="ctr", line_spc_pct=120000, space_after_pt=8, end_size_pt=15, end_color=t["primary"]),
-                para_xml([run_xml(p_sub, fs, fs, 11.5, t["muted"])], align="ctr", line_spc_pct=125000, end_size_pt=11.5, end_color=t["muted"]),
-            ]
-            shapes.append(textbox(ids.next_id(), "PlaceholderTxt", right_x + 300000, BODY_Y + 400000, right_w - 600000, box_h - 800000, ps, anchor="ctr"))
 
         if caption:
-            cp = para_xml([run_xml(caption, fs, fs, 9.5, t["muted"])], align="ctr", line_spc_pct=110000, end_size_pt=9.5, end_color=t["muted"])
+            cp = para_xml(
+                [run_xml(caption, fs, fs, 14.0, t["muted"])],
+                align="ctr", line_spc_pct=112000,
+                end_size_pt=14.0, end_color=t["muted"],
+            )
             shapes.append(textbox(ids.next_id(), "FigureCaption", right_x, BODY_Y + box_h + 80000, right_w, cap_h, [cp], anchor="t"))
-
-        self._takeaway(shapes, ids, takeaway)
 
     def _render_diagram(
         self,
@@ -984,18 +1136,22 @@ class DeckBuilder:
         h: int,
         diagram: dict[str, Any],
     ) -> None:
-        """Render a clean editable vector block-flow diagram inside a card."""
+        """Render a bold editable vector block-flow diagram filling its panel."""
         t = self.theme
         fs = t["font_sans"]
         shapes.append(rect_shape(ids.next_id(), "DiagramBg", x, y, w, h, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
         d_title = str(diagram.get("title") or "")
-        inner_y = y + 140000
-        inner_h = h - 280000
+        inner_y = y + 150000
+        inner_h = h - 300000
         if d_title:
-            tp = para_xml([run_xml(d_title, fs, fs, 12.5, t["primary"], bold=True)], align="ctr", line_spc_pct=110000, end_size_pt=12.5, end_color=t["primary"])
-            shapes.append(textbox(ids.next_id(), "DiagramTitle", x, inner_y, w, 340000, [tp], anchor="ctr", pad_l_pt=16, pad_r_pt=16))
-            inner_y += 460000
-            inner_h -= 460000
+            tp = para_xml(
+                [run_xml(d_title, fs, fs, 17.5, t["primary"], bold=True)],
+                align="ctr", line_spc_pct=110000,
+                end_size_pt=17.5, end_color=t["primary"],
+            )
+            shapes.append(textbox(ids.next_id(), "DiagramTitle", x, inner_y, w, 390000, [tp], anchor="ctr", pad_l_pt=14, pad_r_pt=14))
+            inner_y += 490000
+            inner_h -= 490000
 
         nodes = diagram.get("nodes") or []
         direction = str(diagram.get("direction") or "vertical")
@@ -1003,30 +1159,32 @@ class DeckBuilder:
         if n == 0:
             return
 
-        pad_x = 340000
+        pad_x = 260000
         if direction == "horizontal":
-            arrow_gap = 300000
+            arrow_gap = 280000
             nw = (w - 2 * pad_x - arrow_gap * (n - 1)) // n
-            nh = min(inner_h - 320000, 1500000)
+            nh = min(inner_h - 300000, 1900000)
             ny = inner_y + (inner_h - nh) // 2
             for i, node in enumerate(nodes):
                 nx = x + pad_x + i * (nw + arrow_gap)
                 is_hi = bool(node.get("highlight"))
                 fill = t["primary"] if is_hi else t["white"]
-                l_col = t["primary"]
                 t_col = t["white"] if is_hi else t["ink"]
                 s_col = t["primary_soft"] if is_hi else t["muted"]
-                ps = [para_xml([run_xml(str(node.get("title") or ""), fs, fs, 12.5, t_col, bold=True)], align="ctr", line_spc_pct=115000, space_after_pt=4, end_size_pt=12.5, end_color=t_col)]
+                ps = [
+                    para_xml([run_xml(str(node.get("title") or ""), fs, fs, 16.5, t_col, bold=True)], align="ctr", line_spc_pct=115000, space_after_pt=6, end_size_pt=16.5, end_color=t_col)
+                ]
                 if node.get("sub"):
-                    ps.append(para_xml([run_xml(str(node["sub"]), fs, fs, 10, s_col)], align="ctr", line_spc_pct=120000, end_size_pt=10, end_color=s_col))
-                shapes.append(rect_shape(ids.next_id(), f"DiagNode{i + 1}", nx, ny, nw, nh, fill_hex=fill, line_hex=l_col, line_pt=1.25, prst="roundRect", adj_val=10000, paragraphs=ps, anchor="ctr", pad_l_pt=8, pad_r_pt=8))
+                    ps.append(para_xml([run_xml(str(node["sub"]), fs, fs, 14.0, s_col)], align="ctr", line_spc_pct=120000, end_size_pt=14.0, end_color=s_col))
+                shapes.append(rect_shape(ids.next_id(), f"DiagNode{i + 1}", nx, ny, nw, nh, fill_hex=fill, line_hex=t["primary"], line_pt=1.25, prst="roundRect", adj_val=10000, paragraphs=ps, anchor="ctr", pad_l_pt=10, pad_r_pt=10))
                 if i < n - 1:
-                    ax = nx + nw + 40000
-                    ay = ny + nh // 2 - 90000
-                    shapes.append(rect_shape(ids.next_id(), f"DiagArrow{i + 1}", ax, ay, arrow_gap - 80000, 180000, fill_hex=t["accent"], prst="rightArrow"))
+                    ax = nx + nw + 35000
+                    ay = ny + nh // 2 - 105000
+                    shapes.append(rect_shape(ids.next_id(), f"DiagArrow{i + 1}", ax, ay, arrow_gap - 70000, 210000, fill_hex=t["accent"], prst="rightArrow"))
         else:
-            arrow_gap = 250000
-            nh = min((inner_h - arrow_gap * (n - 1)) // n, 820000)
+            arrow_gap = 240000
+            nh = (inner_h - arrow_gap * (n - 1)) // n
+            nh = min(nh, 960000)
             total_nh = nh * n + arrow_gap * (n - 1)
             start_y = inner_y + (inner_h - total_nh) // 2
             nw = w - 2 * pad_x
@@ -1034,15 +1192,16 @@ class DeckBuilder:
                 ny = start_y + i * (nh + arrow_gap)
                 is_hi = bool(node.get("highlight"))
                 fill = t["primary"] if is_hi else t["white"]
-                l_col = t["primary"] if is_hi else t["primary"]
                 t_col = t["white"] if is_hi else t["ink"]
                 s_col = t["primary_soft"] if is_hi else t["muted"]
-                ps = [para_xml([run_xml(str(node.get("title") or ""), fs, fs, 12.5, t_col, bold=True)], align="ctr", line_spc_pct=115000, space_after_pt=2, end_size_pt=12.5, end_color=t_col)]
+                ps = [
+                    para_xml([run_xml(str(node.get("title") or ""), fs, fs, 16.5, t_col, bold=True)], align="ctr", line_spc_pct=112000, space_after_pt=3, end_size_pt=16.5, end_color=t_col)
+                ]
                 if node.get("sub"):
-                    ps.append(para_xml([run_xml(str(node["sub"]), fs, fs, 10, s_col)], align="ctr", line_spc_pct=115000, end_size_pt=10, end_color=s_col))
-                shapes.append(rect_shape(ids.next_id(), f"DiagNode{i + 1}", x + pad_x, ny, nw, nh, fill_hex=fill, line_hex=l_col, line_pt=1.0, prst="roundRect", adj_val=12000, paragraphs=ps, anchor="ctr", pad_l_pt=12, pad_r_pt=12))
+                    ps.append(para_xml([run_xml(str(node["sub"]), fs, fs, 14.0, s_col)], align="ctr", line_spc_pct=115000, end_size_pt=14.0, end_color=s_col))
+                shapes.append(rect_shape(ids.next_id(), f"DiagNode{i + 1}", x + pad_x, ny, nw, nh, fill_hex=fill, line_hex=t["primary"], line_pt=1.25, prst="roundRect", adj_val=12000, paragraphs=ps, anchor="ctr", pad_l_pt=14, pad_r_pt=14))
                 if i < n - 1:
-                    shapes.append(rect_shape(ids.next_id(), f"DiagArrow{i + 1}", x + w // 2 - 110000, ny + nh + 40000, 220000, arrow_gap - 80000, fill_hex=t["accent"], prst="downArrow"))
+                    shapes.append(rect_shape(ids.next_id(), f"DiagArrow{i + 1}", x + w // 2 - 120000, ny + nh + 30000, 240000, arrow_gap - 60000, fill_hex=t["accent"], prst="downArrow"))
 
     def _render_callout(
         self,
@@ -1057,21 +1216,23 @@ class DeckBuilder:
         t = self.theme
         fs = t["font_sans"]
         shapes.append(rect_shape(ids.next_id(), "CalloutBg", x, y, w, h, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
-        shapes.append(rect_shape(ids.next_id(), "CalloutBar", x, y, w, 57150, fill_hex=t["primary"]))
+        shapes.append(rect_shape(ids.next_id(), "CalloutBar", x, y, w, 63500, fill_hex=t["primary"]))
 
         c_title = str(callout.get("title") or "")
         items = callout.get("items") or []
-        cy = y + 160000
+        cy = y + 180000
         if c_title:
-            tp = para_xml([run_xml(c_title, fs, fs, 13.5, t["primary"], bold=True)], line_spc_pct=115000, end_size_pt=13.5, end_color=t["primary"])
-            shapes.append(textbox(ids.next_id(), "CalloutTitle", x + 220000, cy, w - 440000, 340000, [tp], anchor="ctr"))
-            cy += 440000
+            tp = para_xml(
+                [run_xml(c_title, fs, fs, 18.0, t["primary"], bold=True)],
+                line_spc_pct=115000, end_size_pt=18.0, end_color=t["primary"],
+            )
+            shapes.append(textbox(ids.next_id(), "CalloutTitle", x + 220000, cy, w - 440000, 390000, [tp], anchor="ctr"))
+            cy += 500000
 
-        # Render items as crisp mini horizontal rows
         if items:
-            row_gap = 120000
+            row_gap = 150000
             rem_h = y + h - 220000 - cy
-            rh = min((rem_h - row_gap * (len(items) - 1)) // len(items), 820000)
+            rh = (rem_h - row_gap * (len(items) - 1)) // len(items)
             for i, it in enumerate(items):
                 ry = cy + i * (rh + row_gap)
                 lead, body = parse_item(it)
@@ -1080,29 +1241,36 @@ class DeckBuilder:
                 row_bd = t["warn_border"] if is_err else t["border"]
                 shapes.append(rect_shape(ids.next_id(), f"CalloutRow{i + 1}", x + 220000, ry, w - 440000, rh, fill_hex=row_bg, line_hex=row_bd, line_pt=0.75))
                 if is_err:
-                    shapes.append(rect_shape(ids.next_id(), f"CalloutErrBar{i + 1}", x + 220000, ry, 50800, rh, fill_hex=t["warn_border"]))
+                    shapes.append(rect_shape(ids.next_id(), f"CalloutErrBar{i + 1}", x + 220000, ry, 57150, rh, fill_hex=t["warn_border"]))
                 ps = []
                 if lead:
                     lc = t["warn_border"] if is_err else t["ink"]
-                    ps.append(para_xml([run_xml(lead, fs, fs, 11.5, lc, bold=True)], line_spc_pct=115000, space_after_pt=2, end_size_pt=11.5, end_color=lc))
+                    ps.append(para_xml([run_xml(lead, fs, fs, 15.5, lc, bold=True)], line_spc_pct=115000, space_after_pt=3, end_size_pt=15.5, end_color=lc))
                 if body:
-                    ps.append(para_xml([run_xml(body, fs, fs, 11, t["body"])], line_spc_pct=120000, end_size_pt=11, end_color=t["body"]))
-                shapes.append(textbox(ids.next_id(), f"CalloutRowTxt{i + 1}", x + 220000, ry, w - 440000, rh, ps, anchor="ctr", pad_l_pt=12, pad_r_pt=12, pad_t_pt=4, pad_b_pt=4))
+                    ps.append(para_xml([run_xml(body, fs, fs, 14.5, t["body"])], line_spc_pct=120000, end_size_pt=14.5, end_color=t["body"]))
+                shapes.append(textbox(ids.next_id(), f"CalloutRowTxt{i + 1}", x + 220000, ry, w - 440000, rh, ps, anchor="ctr", pad_l_pt=14, pad_r_pt=14, pad_t_pt=6, pad_b_pt=6))
 
-    # ---- Layout 4: Native editable Table ----
+    # ---- Layout 4: Full-Canvas Native Editable Table ----
     def _build_table(self, shapes: list[str], ids: ShapeIdGen, slide: dict[str, Any]) -> None:
         t = self.theme
         fs = t["font_sans"]
-        takeaway = str(slide.get("takeaway") or "")
         lead = str(slide.get("lead") or "")
+        caption = str(slide.get("caption") or "")
 
         cur_y = BODY_Y
-        avail_h = BODY_H - (TAKEAWAY_H + TAKEAWAY_GAP if takeaway else 0)
+        avail_h = BODY_H
         if lead:
-            lp = para_xml([run_xml(lead, fs, fs, 13.5, t["body"])], line_spc_pct=120000, end_size_pt=13.5, end_color=t["body"])
-            shapes.append(textbox(ids.next_id(), "TableLead", MARGIN_L, cur_y, CONTENT_W, 400000, [lp], anchor="t"))
-            cur_y += 480000
-            avail_h -= 480000
+            lp = para_xml(
+                [run_xml(lead, fs, fs, 17.0, t["body"])],
+                line_spc_pct=122000, end_size_pt=17.0, end_color=t["body"],
+            )
+            shapes.append(textbox(ids.next_id(), "TableLead", MARGIN_L, cur_y, CONTENT_W, 470000, [lp], anchor="t"))
+            cur_y += 560000
+            avail_h -= 560000
+
+        cap_h = 380000 if caption else 0
+        if caption:
+            avail_h -= cap_h + 120000
 
         headers = [str(h) for h in (slide.get("headers") or [])]
         rows = [[str(c) for c in r] for r in (slide.get("rows") or [])]
@@ -1115,22 +1283,19 @@ class DeckBuilder:
             weights = [1] * n_cols
         w_sum = sum(float(x) for x in weights)
         col_widths = [int(round(CONTENT_W * float(x) / w_sum)) for x in weights]
-        col_widths[-1] += CONTENT_W - sum(col_widths)  # exact sum = CONTENT_W
+        col_widths[-1] += CONTENT_W - sum(col_widths)
 
-        n_rows_total = 1 + len(rows)
-        header_h = 500000
-        max_row_h = 620000
-        data_h = min(max_row_h, (avail_h - header_h - 160000) // max(1, len(rows)))
+        header_h = 620000
+        data_h = min(740000, (avail_h - header_h) // max(1, len(rows)))
         row_heights = [header_h] + [data_h] * len(rows)
         tbl_h = sum(row_heights)
+        tbl_y = cur_y + max(0, (avail_h - tbl_h) // 3)
 
-        # Vertically keep table nicely seated
-        tbl_y = cur_y + max(0, (avail_h - tbl_h) // 4)
         col_aligns = slide.get("align")
         if not isinstance(col_aligns, list):
             col_aligns = None
 
-        fsize = 11.5 if len(rows) <= 6 else 10.5
+        fsize = 14.5 if len(rows) <= 6 else 14.0
         shapes.append(
             table_shape(
                 ids.next_id(), "DataTable",
@@ -1142,14 +1307,20 @@ class DeckBuilder:
                 theme=t,
                 style=str(slide.get("style") or "shaded"),
                 font_size_pt=fsize,
-                header_size_pt=12.0,
+                header_size_pt=16.0,
                 col_aligns=col_aligns,
             )
         )
 
-        self._takeaway(shapes, ids, takeaway)
+        if caption:
+            cp = para_xml(
+                [run_xml(caption, fs, fs, 14.0, t["muted"])],
+                align="l", line_spc_pct=115000,
+                end_size_pt=14.0, end_color=t["muted"],
+            )
+            shapes.append(textbox(ids.next_id(), "TableCaption", MARGIN_L, tbl_y + tbl_h + 140000, CONTENT_W, cap_h, [cp], anchor="t"))
 
-    # ---- Layout 5: Monospace SQL / PL-SQL Code Panel ----
+    # ---- Layout 5: Full-Height Monospace SQL / PL-SQL Code Panel ----
     def _highlight_sql_line(self, line: str, size_pt: float) -> list[str]:
         t = self.theme
         fm = t["font_mono"]
@@ -1183,86 +1354,88 @@ class DeckBuilder:
         t = self.theme
         fs = t["font_sans"]
         fm = t["font_mono"]
-        takeaway = str(slide.get("takeaway") or "")
-        avail_h = BODY_H - (TAKEAWAY_H + TAKEAWAY_GAP if takeaway else 0)
 
         code_lines = split_lines(slide.get("code"))
         filename = str(slide.get("filename") or "oracle_object.sql")
         highlights = slide.get("highlights") or slide.get("bullets") or []
 
         if highlights:
-            code_w = int(round(CONTENT_W * 0.62))
-            gap = 340000
+            code_w = int(round(CONTENT_W * 0.61))
+            gap = 320000
             hi_x = MARGIN_L + code_w + gap
             hi_w = CONTENT_W - code_w - gap
         else:
             code_w = CONTENT_W
             hi_x = hi_w = 0
 
-        # Code header bar + panel
-        bar_h = 400000
+        bar_h = 460000
         shapes.append(rect_shape(ids.next_id(), "CodeHeader", MARGIN_L, BODY_Y, code_w, bar_h, fill_hex=t["primary_dark"]))
-        shapes.append(rect_shape(ids.next_id(), "CodePanel", MARGIN_L, BODY_Y + bar_h, code_w, avail_h - bar_h, fill_hex=t["code_bg"]))
+        shapes.append(rect_shape(ids.next_id(), "CodePanel", MARGIN_L, BODY_Y + bar_h, code_w, BODY_H - bar_h, fill_hex=t["code_bg"]))
 
-        # Filename label
-        fp = para_xml([run_xml(f"SQL  ·  {filename}", fm, fs, 10.5, t["white"], bold=True, lang="en-US")], line_spc_pct=100000, end_size_pt=10.5, end_color=t["white"])
+        fp = para_xml(
+            [run_xml(f"SQL  ·  {filename}", fm, fs, 14.0, t["white"], bold=True, lang="en-US")],
+            line_spc_pct=100000, end_size_pt=14.0, end_color=t["white"],
+        )
         shapes.append(textbox(ids.next_id(), "CodeFilename", MARGIN_L + 180000, BODY_Y, code_w - 360000, bar_h, [fp], anchor="ctr"))
 
-        # Scale monospace font neatly to avoid overflow
         n_lines = max(1, len(code_lines))
         max_len = max((len(line) for line in code_lines), default=0)
-        code_pt = 11.0
-        if n_lines > 17 or max_len > 60:
-            code_pt = 9.5
-        elif n_lines > 14 or max_len > 50:
-            code_pt = 10.0
-        elif n_lines <= 10 and max_len <= 44:
-            code_pt = 11.5
+        panel_h = BODY_H - bar_h
+        panel_h_pt = panel_h / EMU_PER_PT - 24.0
+        # Account for LibreOffice/PowerPoint monospace line metrics (~1.25-1.35x nominal height)
+        fit_pt = panel_h_pt / (n_lines * 1.32)
+        if max_len > 62:
+            len_pt = 11.0
+        elif max_len > 54:
+            len_pt = 11.8
+        elif max_len > 46:
+            len_pt = 12.5
+        else:
+            len_pt = 13.5
+        code_pt = round(max(11.0, min(13.5, fit_pt, len_pt)), 1)
 
         code_paras = [
-            para_xml(self._highlight_sql_line(line, code_pt), line_spc_pct=122000, end_size_pt=code_pt, end_color=t["code_fg"])
+            para_xml(self._highlight_sql_line(line, code_pt), line_spc_pct=105000, end_size_pt=code_pt, end_color=t["code_fg"])
             for line in code_lines
         ]
         shapes.append(
             textbox(
                 ids.next_id(), "CodeBody",
-                MARGIN_L, BODY_Y + bar_h, code_w, avail_h - bar_h,
-                code_paras, anchor="t", pad_l_pt=15, pad_r_pt=13, pad_t_pt=12, pad_b_pt=10,
+                MARGIN_L, BODY_Y + bar_h, code_w, panel_h,
+                code_paras, anchor="ctr", pad_l_pt=16, pad_r_pt=14, pad_t_pt=10, pad_b_pt=10,
             )
         )
 
-        # Engineering highlights column
         if highlights:
-            htitle = str(slide.get("highlights_title") or "设计要点")
-            tp = para_xml([run_xml(htitle, fs, fs, 14, t["primary"], bold=True)], line_spc_pct=115000, end_size_pt=14, end_color=t["primary"])
-            shapes.append(textbox(ids.next_id(), "HiHeading", hi_x, BODY_Y, hi_w, 380000, [tp], anchor="t"))
+            htitle = str(slide.get("highlights_title") or "关键设计")
+            tp = para_xml(
+                [run_xml(htitle, fs, fs, 19.0, t["primary"], bold=True)],
+                line_spc_pct=115000, end_size_pt=19.0, end_color=t["primary"],
+            )
+            shapes.append(textbox(ids.next_id(), "HiHeading", hi_x, BODY_Y, hi_w, bar_h, [tp], anchor="ctr"))
             hy = BODY_Y + bar_h
-            hgap = 180000
+            hgap = 200000
             n_hi = len(highlights)
-            card_h = min((BODY_Y + avail_h - hy - hgap * (n_hi - 1)) // max(1, n_hi), 1080000)
+            card_h = (BODY_BOTTOM - hy - hgap * (n_hi - 1)) // max(1, n_hi)
             for i, it in enumerate(highlights):
                 cy = hy + i * (card_h + hgap)
                 lead, body = parse_item(it)
                 shapes.append(rect_shape(ids.next_id(), f"HiCard{i + 1}", hi_x, cy, hi_w, card_h, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
-                shapes.append(rect_shape(ids.next_id(), f"HiBar{i + 1}", hi_x, cy, 50800, card_h, fill_hex=t["accent"] if i % 2 == 1 else t["primary"]))
+                shapes.append(rect_shape(ids.next_id(), f"HiBar{i + 1}", hi_x, cy, 57150, card_h, fill_hex=t["accent"] if i % 2 == 1 else t["primary"]))
                 ps = []
                 if lead:
-                    ps.append(para_xml([run_xml(lead, fs, fs, 12.5, t["ink"], bold=True)], line_spc_pct=115000, space_after_pt=4, end_size_pt=12.5, end_color=t["ink"]))
+                    ps.append(para_xml([run_xml(lead, fs, fs, 17.0, t["ink"], bold=True)], line_spc_pct=115000, space_after_pt=6, end_size_pt=17.0, end_color=t["ink"]))
                 if body:
-                    ps.append(para_xml([run_xml(body, fs, fs, 11.5, t["body"])], line_spc_pct=125000, end_size_pt=11.5, end_color=t["body"]))
-                shapes.append(textbox(ids.next_id(), f"HiTxt{i + 1}", hi_x, cy, hi_w, card_h, ps, anchor="ctr", pad_l_pt=14, pad_r_pt=11, pad_t_pt=8, pad_b_pt=8))
+                    ps.append(para_xml([run_xml(body, fs, fs, 15.0, t["body"])], line_spc_pct=128000, end_size_pt=15.0, end_color=t["body"]))
+                shapes.append(textbox(ids.next_id(), f"HiTxt{i + 1}", hi_x, cy, hi_w, card_h, ps, anchor="ctr", pad_l_pt=16, pad_r_pt=14, pad_t_pt=8, pad_b_pt=8))
 
-        self._takeaway(shapes, ids, takeaway)
-
-    # ---- Layout 6: Summary & Q&A Prep ----
+    # ---- Layout 6: Summary & Defense Q&A Prep ----
     def _build_summary(self, shapes: list[str], ids: ShapeIdGen, slide: dict[str, Any]) -> None:
         t = self.theme
         fs = t["font_sans"]
-        takeaway = str(slide.get("takeaway") or "")
-        avail_h = BODY_H - (TAKEAWAY_H + TAKEAWAY_GAP if takeaway else 0)
 
-        gap = 340000
-        left_w = int(round((CONTENT_W - gap) * 0.49))
+        gap = 320000
+        left_w = int(round((CONTENT_W - gap) * 0.48))
         right_x = MARGIN_L + left_w + gap
         right_w = CONTENT_W - left_w - gap
 
@@ -1270,50 +1443,66 @@ class DeckBuilder:
         limitations = slide.get("limitations") or []
         qa_items = slide.get("qa") or []
 
-        # Left column: two stacked clean cards
         card_gap = 240000
-        ach_h = (avail_h - card_gap) // 2
+        ach_h = (BODY_H - card_gap) // 2
         lim_y = BODY_Y + ach_h + card_gap
-        lim_h = avail_h - ach_h - card_gap
+        lim_h = BODY_H - ach_h - card_gap
 
         def mini_card(name: str, cx: int, cy: int, cw: int, ch: int, title: str, items: list[Any], accent_hex: str) -> None:
             shapes.append(rect_shape(ids.next_id(), name, cx, cy, cw, ch, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
-            shapes.append(rect_shape(ids.next_id(), name + "Bar", cx, cy, cw, 50800, fill_hex=accent_hex))
-            ps = [para_xml([run_xml(title, fs, fs, 13.5, accent_hex, bold=True)], line_spc_pct=115000, space_after_pt=8, end_size_pt=13.5, end_color=accent_hex)]
+            shapes.append(rect_shape(ids.next_id(), name + "Bar", cx, cy, cw, 57150, fill_hex=accent_hex))
+            ps = [
+                para_xml(
+                    [run_xml(title, fs, fs, 18.0, accent_hex, bold=True)],
+                    line_spc_pct=115000, space_after_pt=10,
+                    end_size_pt=18.0, end_color=accent_hex,
+                )
+            ]
             for idx, it in enumerate(items):
                 lead, body = parse_item(it)
-                runs = [run_xml("▪ ", fs, fs, 11, accent_hex, bold=True)]
+                runs = [run_xml("▪  ", fs, fs, 14.5, accent_hex, bold=True)]
                 if lead:
-                    runs.append(run_xml(lead + "：", fs, fs, 12, t["ink"], bold=True))
-                runs.append(run_xml(body, fs, fs, 12, t["body"]))
-                ps.append(para_xml(runs, line_spc_pct=128000, space_after_pt=6 if idx < len(items) - 1 else 0, end_size_pt=12, end_color=t["body"]))
-            shapes.append(textbox(ids.next_id(), name + "Txt", cx, cy, cw, ch, ps, anchor="t", pad_l_pt=16, pad_r_pt=16, pad_t_pt=14, pad_b_pt=10))
+                    runs.append(run_xml(lead + "：", fs, fs, 15.0, t["ink"], bold=True))
+                runs.append(run_xml(body, fs, fs, 15.0, t["body"]))
+                ps.append(
+                    para_xml(
+                        runs, line_spc_pct=126000,
+                        space_after_pt=8 if idx < len(items) - 1 else 0,
+                        end_size_pt=15.0, end_color=t["body"],
+                    )
+                )
+            shapes.append(
+                textbox(
+                    ids.next_id(), name + "Txt", cx, cy, cw, ch, ps,
+                    anchor="ctr", pad_l_pt=18, pad_r_pt=18, pad_t_pt=12, pad_b_pt=10,
+                )
+            )
 
-        mini_card("AchCard", MARGIN_L, BODY_Y, left_w, ach_h, str(slide.get("achievements_title") or "已完成与排错复盘"), achievements, t["primary"])
-        mini_card("LimCard", MARGIN_L, lim_y, left_w, lim_h, str(slide.get("limitations_title") or "当前不足与后续改进"), limitations, t["accent"])
+        mini_card("AchCard", MARGIN_L, BODY_Y, left_w, ach_h, str(slide.get("achievements_title") or "调试中遇到的问题"), achievements, t["primary"])
+        mini_card("LimCard", MARGIN_L, lim_y, left_w, lim_h, str(slide.get("limitations_title") or "不足与后续改进"), limitations, t["accent"])
 
-        # Right column: Q&A prep cards
-        qt = str(slide.get("qa_title") or "答辩高频追问预案")
-        qp = para_xml([run_xml(qt, fs, fs, 13.5, t["primary"], bold=True)], line_spc_pct=115000, end_size_pt=13.5, end_color=t["primary"])
-        shapes.append(textbox(ids.next_id(), "QATitle", right_x, BODY_Y, right_w, 340000, [qp], anchor="t"))
-        qy = BODY_Y + 420000
+        qt = str(slide.get("qa_title") or "常见提问准备")
+        qp = para_xml(
+            [run_xml(qt, fs, fs, 18.5, t["primary"], bold=True)],
+            line_spc_pct=115000, end_size_pt=18.5, end_color=t["primary"],
+        )
+        shapes.append(textbox(ids.next_id(), "QATitle", right_x, BODY_Y, right_w, 390000, [qp], anchor="t"))
+        qy = BODY_Y + 460000
         if qa_items:
             q_gap = 150000
             n_q = len(qa_items)
-            qh = min((BODY_Y + avail_h - qy - q_gap * (n_q - 1)) // n_q, 900000)
+            qh = (BODY_BOTTOM - qy - q_gap * (n_q - 1)) // n_q
             for i, qa in enumerate(qa_items):
                 ry = qy + i * (qh + q_gap)
                 q_txt = str(qa.get("q") or qa.get("question") or "")
                 a_txt = str(qa.get("a") or qa.get("answer") or "")
                 shapes.append(rect_shape(ids.next_id(), f"QACard{i + 1}", right_x, ry, right_w, qh, fill_hex=t["white"], line_hex=t["border"], line_pt=0.75))
-                shapes.append(rect_shape(ids.next_id(), f"QABar{i + 1}", right_x, ry, 50800, qh, fill_hex=t["primary"]))
+                shapes.append(rect_shape(ids.next_id(), f"QABar{i + 1}", right_x, ry, 57150, qh, fill_hex=t["primary"]))
                 ps = [
-                    para_xml([run_xml("Q  ", fs, fs, 11.5, t["primary"], bold=True), run_xml(q_txt, fs, fs, 12, t["ink"], bold=True)], line_spc_pct=115000, space_after_pt=3, end_size_pt=12, end_color=t["ink"]),
-                    para_xml([run_xml("A  ", fs, fs, 11, t["accent"], bold=True), run_xml(a_txt, fs, fs, 11.5, t["body"])], line_spc_pct=120000, end_size_pt=11.5, end_color=t["body"]),
+                    para_xml([run_xml("Q  ", fs, fs, 15.0, t["primary"], bold=True), run_xml(q_txt, fs, fs, 15.5, t["ink"], bold=True)], line_spc_pct=115000, space_after_pt=4, end_size_pt=15.5, end_color=t["ink"]),
+                    para_xml([run_xml("A  ", fs, fs, 14.5, t["accent"], bold=True), run_xml(a_txt, fs, fs, 14.5, t["body"])], line_spc_pct=120000, end_size_pt=14.5, end_color=t["body"]),
                 ]
-                shapes.append(textbox(ids.next_id(), f"QATxt{i + 1}", right_x, ry, right_w, qh, ps, anchor="ctr", pad_l_pt=14, pad_r_pt=12, pad_t_pt=5, pad_b_pt=5))
-
-        self._takeaway(shapes, ids, takeaway)
+                shapes.append(textbox(ids.next_id(), f"QATxt{i + 1}", right_x, ry, right_w, qh, ps, anchor="ctr", pad_l_pt=16, pad_r_pt=14, pad_t_pt=6, pad_b_pt=6))
 
     # -----------------------------------------------------------------------
     # OOXML package XML documents
@@ -1477,7 +1666,7 @@ class DeckBuilder:
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
             '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>'
-            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>'
             '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>'
             "</Relationships>"
         )
@@ -1499,7 +1688,7 @@ class DeckBuilder:
             f'<p:sldSz cx="{SLIDE_CX}" cy="{SLIDE_CY}"/>'
             '<p:notesSz cx="6858000" cy="9144000"/>'
             "<p:defaultTextStyle>"
-            "<a:defPPr><a:defRPr lang=\"zh-CN\"/></a:defPPr>"
+            '<a:defPPr><a:defRPr lang="zh-CN"/></a:defPPr>'
             "</p:defaultTextStyle>"
             "</p:presentation>"
         )
@@ -1711,7 +1900,7 @@ class DeckBuilder:
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" '
             'xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">'
-            "<Application>nwafu-db-practicum build_pptx.py</Application>"
+            "<Application>Presentation</Application>"
             "<PresentationFormat>Widescreen</PresentationFormat>"
             f"<Slides>{n_slides}</Slides>"
             f"<Notes>{n_notes}</Notes>"
@@ -1771,6 +1960,8 @@ class DeckBuilder:
 
             if layout == "cover":
                 self._build_cover(shapes, ids, slide)
+            elif layout == "closing":
+                self._build_closing(shapes, ids, slide)
             else:
                 self._chrome(shapes, ids, idx, n_slides, slide)
                 if layout == "bullets":
@@ -1786,7 +1977,7 @@ class DeckBuilder:
                 else:
                     raise ValueError(
                         f"Unknown slide type '{layout}' on slide {idx}. "
-                        "Supported: cover, bullets, two_col, table, code, summary."
+                        "Supported: cover, bullets, two_col, table, code, summary, closing."
                     )
 
             raw_notes = slide.get("notes")

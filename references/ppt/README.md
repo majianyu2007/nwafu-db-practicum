@@ -1,51 +1,62 @@
 # 5 分钟答辩 PPT 工作流（`references/ppt/`）
 
-适配 `nature-paper2ppt` v2.0.0（[`upstream-paper2ppt.md`](./upstream-paper2ppt.md)）用于《数据库综合实践》5 分钟交流汇报（8–10 页，占总评 20%）。**幻灯片正文**与**逐页口语讲稿**双端均须过 [`qu-ai-wei`](../qu-ai-wei/README.md) 门禁。
+本目录内嵌完整 `nature-paper2ppt` 设计与自审规范（[`nature-paper2ppt/`](./nature-paper2ppt/core/workflow.md)），并针对西北农林科技大学《数据库综合实践》5 分钟课程答辩（8–10 页，占总评 20%）做了**课堂大字号、满画布、去 AI 味、零泄漏**覆盖。
 
-## 一、产出路由
+## 一、内嵌 `nature-paper2ppt` 参考
+
+| 文件 | 核心内容 |
+|---|---|
+| [`nature-paper2ppt/core/principles.md`](./nature-paper2ppt/core/principles.md) | 论点驱动、精益模式、真实证据原则 |
+| [`nature-paper2ppt/core/workflow.md`](./nature-paper2ppt/core/workflow.md) | 9 步端到端工作流（含强制渲染预览自审回环） |
+| [`nature-paper2ppt/core/output-and-quality.md`](./nature-paper2ppt/core/output-and-quality.md) | 交付规范与诚实性红线 |
+| [`nature-paper2ppt/core/toolchain.md`](./nature-paper2ppt/core/toolchain.md) | 跨平台零依赖 Python 工具链快路径 |
+| [`nature-paper2ppt/design-and-layout.md`](./nature-paper2ppt/design-and-layout.md) | 视觉节奏、大字号层级、满画布排版、大学生自然口吻 |
+| [`nature-paper2ppt/figure-assets.md`](./nature-paper2ppt/figure-assets.md) | 图表选材、原生表格 vs 截图、裁剪硬门禁 |
+| [`nature-paper2ppt/self-review.md`](./nature-paper2ppt/self-review.md) | 渲染预览自审清单与 `high`/`medium`/`low` 缺陷分级 |
+
+## 二、产出路由
 
 | 需求 | 工具 | 产出物 |
 |---|---|---|
-| **默认**：可编辑 16:9 PPTX + 演讲备注 | [`scripts/ppt/build_pptx.py`](../../scripts/ppt/build_pptx.py)（默认自动调 [`audit_pptx_quality.py`](../../scripts/ppt/audit_pptx_quality.py)，加 `--no-audit` 可跳过） | `output/defense_5min.pptx` + 审计摘要 |
-| **可选**：离线 Typst 16:9 PDF | [`scripts/ppt/typst_slides_starter.typ`](../../scripts/ppt/typst_slides_starter.typ) | `defense_5min.pdf` + 讲稿 `.md` |
-| **可选**：Markdown（Marp / Reveal.js） | 按下方 8–10 页结构分页 + HTML 注释备注 | `defense_5min.md` |
+| **默认**：可编辑 16:9 PPTX + 演讲备注 | [`scripts/ppt/build_pptx.py`](../../scripts/ppt/build_pptx.py)（支持 `cover`/`bullets`/`two_col`/`table`/`code`/`summary`/`closing`） | `答辩PPT.pptx` |
+| **强制自审**：逐页渲染 PNG | [`scripts/ppt/render_pptx_preview.py`](../../scripts/ppt/render_pptx_preview.py)（LibreOffice + `pdftoppm`/`gs`） | `/tmp/ppt-preview/slide-*.png` |
+| **可选**：离线 Typst 16:9 PDF | [`scripts/ppt/typst_slides_starter.typ`](../../scripts/ppt/typst_slides_starter.typ) | `答辩PPT.pdf` |
 
-`build_pptx.py` 支持 `cover`/`bullets`/`two_col`/`table`/`code`/`summary` 版式与 PNG/JPEG 嵌图（无需 `python-pptx` 或 `Pillow`）。仅需复杂图像裁剪/PDF 抽图时才在项目 `.venv`/`uv` 中按需装 `Pillow`/`PyMuPDF`。
+## 三、课堂答辩视觉硬规范（覆写小字号期刊默认）
 
-## 二、5 分钟页序（8 页基线，最多 10 页）
+- **字号下限（后排清晰可读）**：封面/封底横幅 **36–44 pt**，页标题 **24–28 pt**，卡片与要点正文 **16–18.5 pt**，表格表头 **16 pt** / 正文 **14–14.5 pt**，图注 **14 pt**，代码 **11.5–13.5 pt**；**仅右下角页码允许 12 pt**。
+- **满画布无废留白**：正文区 `1.43" → 6.95"`（占画布垂直高度约 74%），通过拉高卡片、表格行高和代码区均匀填满，杜绝底部空掉 35%。
+- **页面零元信息垃圾**：严禁出现 `建议用时`、`本页要点`、`待补截图`、`占位`、`微调间距`、`TODO`；`seconds` 仅写入演讲备注 pacing 估算，`takeaway` 旧字段静默忽略。
+- **封底致谢页**：统一使用 `closing` 版式（深绿全宽横幅「请各位老师批评指正！」），与封面呼应。
 
-总时长 **~300 秒**（30–40 s/页），讲稿约 **900–1100 字**（200 字/分钟）：
+## 四、5 分钟页序（9 页基线，8–10 页弹性）
 
-| 页码 | 主题 | 用时 | 版式 | 必放内容 |
-|---:|---|---:|---|---|
-| 1 | 封面 | ~15 s | `cover` | 选题名、业务一句话、Oracle 19c (`orcl`)、姓名/学号占位 |
-| 2 | 背景与需求 | ~30 s | `claim-led` + 侧栏 | 2–3 个痛点、中小型范围与角色边界、四阶段概览 |
-| 3 | 需求分析 | ~40 s | `figure-dominant` | 顶层/细化 DFD + 五表 DD 核心摘要 |
-| 4 | 概念设计 | ~40 s | `70/30` | 全局/分 E-R + 冲突消解与冗余取舍 |
-| 5 | 逻辑与物理设计 | ~45 s | `comparison` 表格 | 关系模式（PK/FK）、代表性 3NF 分解、视图与索引 |
-| 6 | Oracle 19c 实施 | ~45 s | 左统计 + 右代码 | 约束与数据规模（每表 **10–20 行**）+ 1–2 个过程/触发器片段 |
-| 7 | 运行效果与验证 | ~45 s | 双图 | 正常调用截图 + 约束/触发器拦截截图（`ORA-00001`/`ORA-02291`/`ORA-20001`） |
-| 8 | 总结与改进 | ~40 s | `discussion` 双栏 | 真实踩坑复盘、局限性与追问预案、致谢 |
+| 页码 | 主题 | 版式 | 必放内容 |
+|---:|---|---|---|
+| 1 | 封面 | `cover` | 深绿横幅选题名、副标题、汇报人/教师/Oracle 19c 环境 |
+| 2 | 背景与范围 | `bullets` | 3 张高卡片写清实际麻烦 + 底部角色与数据规模条 |
+| 3 | 需求分析 | `two_col` | 3 层/5 类统计 + 主业务流程图（或嵌入 Edraw 导出 PNG） |
+| 4 | 概念设计 | `two_col` | 合并冲突处理 + 核心实体基数（或嵌入全局 E-R PNG） |
+| 5 | 逻辑与物理设计 | `table` | 全宽原生表格：主外码、约束、3NF 要点、样本量（10–20 行） |
+| 6 | Oracle 19c 实现 | `code` | 全高 SQL/PL-SQL 关键片段 + 右侧 3 张防错说明卡 |
+| 7 | 测试与验证 | `two_col` | 正常路径 + `ORA-*` 异常拦截对照（有截图则直接嵌图） |
+| 8 | 总结与追问 | `summary` | 真实报错复盘 + 局限与改进 + 常见提问卡 |
+| 9 | 封底致谢 | `closing` | 全宽深绿横幅「请各位老师批评指正！」 |
 
-第 6/7 页内容过密时**拆页至 9–10 页**，勿缩小字号。
+## 五、自动审计硬阻断（`audit_pptx_quality.py --fail-on high`）
 
-## 三、执行流程（5 步）
+正文与**演讲备注双端**均扫描，命中以下任一项直接以 `high` 阻断退出：
+- **内部工具/脚本泄漏**：`.py`、`.json`、`check_artifacts`、`package_sql`、`validate_oracle`、`render_tables`、`generate_edraw`、`build_pptx`、`practicum.py`、`search_kb`、`SSOT`、`Typst`、`qu-ai-wei`、`Skill`、`Agent`。
+- **页面元信息垃圾**：`建议用时`、`本页要点`、`待补截图`、`占位`、`微调间距`、`TODO`。
+- **AI / 架构师黑话**：`下沉库内`、`赋能`、`抓手`、`闭环`、`颗粒度`、`痛点 01`–`痛点 03`。
+- **过小不可读字号**：非页码正文 `< 12 pt`（`high`）、`12–13.9 pt`（`medium`）；代码 `< 11 pt`（`high`）。
 
-1. **术语台账**：从 JSON、SQL、`.typ` 与截图抽取对象名、行数、真实报错，全程逐字统一；缺失项保留 `[待补截图]`/`[待填]`，**不编造**。
-2. **页序与节奏**：套用 8–10 页结构，避免连续复用同一版式。
-3. **图表资产**：复用 `scripts/edraw/` 导出的 `.svg`/`.png` 与 PL/SQL Developer 截图，裁剪时勿切掉主码下划线、基数、`ORA-*` 报错码或表头。
-4. **双端 `qu-ai-wei` 门禁（Embedded Mode）**：静默读取 [`db-practicum-adaptation.md`](../qu-ai-wei/db-practicum-adaptation.md) 与 [`upstream-rules.md`](../qu-ai-wei/upstream-rules.md)，不向备注或 `.typ` 注入 `【门检】`/`【打磨报告】`。
-5. **生成与审计**：
-   - PPTX：`python3 scripts/ppt/audit_pptx_quality.py output/defense_5min.pptx --expected-minutes 5 --report output/pptx_audit.md --fail-on high`（`--json` 可无参输出 stdout 或指定路径），修完 `high` 与可修 `medium` 问题后再交付；无 PowerPoint 时可用 macOS Keynote 或 LibreOffice（`soffice --headless --convert-to pdf`）做可选渲染预览。
-   - Typst：`typst compile` 须 **0 errors, 0 warnings**，并附过门禁的讲稿 Markdown。
+## 六、执行流程
 
-## 四、双端语体与红线
+1. 锁定表名、列名、约束、行数和真实 `ORA-*` 码，全文逐字一致；**不编造未测结果，不放空占位框**。
+2. 撰写正常大二本科生口吻的 JSON 稿（讲稿 900–1100 字，对应 ~5 分钟）。
+3. 运行 `build_pptx.py --spec <deck.json> --out <deck.pptx>`（自动触发 `audit_pptx_quality.py`）。
+4. 运行 `render_pptx_preview.py <deck.pptx> --out-dir /tmp/ppt-preview`，**逐页看图检查**留白、折行、遮挡与字号。
+5. 修复全部问题后重生成、复审，并清理 `/tmp/ppt-preview`。
 
-| 对象 | 语体 | 约束 | 改写示例 |
-|---|---|---|---|
-| 幻灯片正文 | 精炼工程短语 + 结论式标题 | 单条 ≤18 汉字，每页 2–4 条 | ❌ `值得一提的是，本系统完美满足了 3NF` → ✅ `选课 m:n 联系拆独立表 t_enroll，消除冗余，满足 3NF` |
-| 逐页讲稿 | 克制自然的答辩口语书面语 | 每页 60–140 字，总计 ~900–1100 字 | ❌ `通过上述触发器赋能了库存一致性管理` → ✅ `插入借阅记录前，触发器先查库存，不够就报错拦截。` |
-
-**红线**：不改任何表/列/约束/索引/视图/过程/触发器名、SQL/PL-SQL 与 `ORA-*` 码；不把 10–20 行小样本夸大为高并发/生产级；不编造未发生的报错或心得；发现未脱敏凭据/Cookie/Token 立即停手要求替换为 `[REDACTED]`。
-
-相关文档：[`upstream-paper2ppt.md`](./upstream-paper2ppt.md)、[`../practicum-requirements/README.md`](../practicum-requirements/README.md)、[`../edraw/README.md`](../edraw/README.md)、[`../typst/guide.md`](../typst/guide.md)。
+相关文档：[`upstream-paper2ppt.md`](./upstream-paper2ppt.md)、[`../qu-ai-wei/db-practicum-adaptation.md`](../qu-ai-wei/db-practicum-adaptation.md)、[`../edraw/README.md`](../edraw/README.md)。
