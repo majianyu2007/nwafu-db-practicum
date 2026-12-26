@@ -24,11 +24,17 @@ from .lifecycle import (
     DECISION_DELIVER_IMPORTED,
     DECISION_SKIP_NO_DELIVERY,
     assess_generated_removal,
+    assess_replace_directory,
+    assess_write,
     collect_manifest_entries,
     compute_course_config_sha256,
     discover_diagram_specs,
+    discover_global_er_spec,
+    extract_ppt_image_deps,
+    extract_typst_deps,
     is_bundle_spec as _is_bundle_spec_core,
     is_inside_deliverables,
+    resolve_delivery_artifacts,
     resolve_stage_delivery_decision,
     safe_remove_generated_for_stage,
 )
@@ -47,6 +53,7 @@ from .workspace import (
     has_managed_marker,
     make_staging_dir,
     new_build_id,
+    normalize_rel_path,
     safe_rmtree,
     write_managed_marker,
 )
@@ -265,6 +272,53 @@ def safe_cleanup_staging(path: Path, ws_root: Path) -> bool:
     return safe_rmtree(path, ws_root, preserve_unmanaged=True)
 
 
+def detect_snapshot_conflict_stage(
+    before_snapshot: Mapping[str, str],
+    after_snapshot: Mapping[str, str],
+) -> dict[str, Any] | None:
+    """Return a ``Status.CONFLICT`` deliverables stage if source hashes changed during build."""
+    if before_snapshot == after_snapshot:
+        return None
+    modified = sorted(
+        k for k, v in after_snapshot.items() if k in before_snapshot and before_snapshot[k] != v
+    )
+    added = sorted(k for k in after_snapshot if k not in before_snapshot)
+    removed = sorted(k for k in before_snapshot if k not in after_snapshot)
+    changed_all = modified + added + removed
+    lines: list[str] = []
+    if modified:
+        lines.append(f"Modified during build: {', '.join(modified)}")
+    if added:
+        lines.append(f"Added during build: {', '.join(added)}")
+    if removed:
+        lines.append(f"Removed during build: {', '.join(removed)}")
+    return stage_result(
+        "deliverables",
+        Status.CONFLICT,
+        f"SOURCE_CHANGED_DURING_BUILD: aborted commit because {len(changed_all)} source file(s) changed during build",
+        details={
+            "reason": "SOURCE_CHANGED_DURING_BUILD",
+            "modified": modified,
+            "added": added,
+            "removed": removed,
+            "changed": changed_all,
+            "preserved_previous": True,
+        },
+        output="\n".join(lines),
+    )
+
+
+def cleanup_commit_staging(commit_obj: Any, ws_root: Path) -> None:
+    """Safely remove a staged deliverables temp dir when commit is aborted."""
+    sdir = getattr(commit_obj, "staging_dir", None)
+    if sdir is not None and sdir.exists():
+        try:
+            safe_rmtree(sdir, ws_root, preserve_unmanaged=True)
+        except Exception:
+            pass
+        commit_obj.staging_dir = None
+
+
 def validate_and_resolve_paths(ws_dir: Path, raw_paths: dict[str, str]) -> dict[str, str]:
     """Validate that configured paths stay inside ws_dir and deliverables do not overlap sources."""
     ws_root = ws_dir.resolve()
@@ -366,6 +420,11 @@ def load_practicum_manifest_strict(
     if report_origin not in ("generated", "imported"):
         raise ValueError(f"Invalid {MANIFEST_NAME}: 'report.origin' must be 'generated' or 'imported'")
     data["report"] = {"origin": report_origin}
+
+    anon_raw = data.get("anonymous_submission", False)
+    if not isinstance(anon_raw, bool):
+        raise ValueError(f"Invalid {MANIFEST_NAME}: 'anonymous_submission' must be a boolean")
+    data["anonymous_submission"] = anon_raw
     return data, res
 
 
@@ -432,6 +491,45 @@ def list_top_typ_files(directory: Path) -> list[Path]:
         for p in directory.iterdir()
         if p.is_file() and p.suffix.lower() == ".typ" and not p.name.startswith("_")
     )
+
+
+def list_recursive_typ_files(
+    directory: Path,
+    *,
+    exclude_dirs: Iterable[Path] = (),
+) -> list[Path]:
+    """Return all ``*.typ`` files recursively under ``directory``, skipping ``exclude_dirs``."""
+    if not directory.is_dir():
+        return []
+    excluded = [d.resolve() for d in exclude_dirs]
+    found: list[Path] = []
+    for p in sorted(directory.rglob("*.typ")):
+        if not p.is_file():
+            continue
+        rp = p.resolve()
+        if any(is_inside(rp, ex) for ex in excluded):
+            continue
+        found.append(p)
+    return found
+
+
+def _check_write_conflicts(
+    ws_root: Path,
+    rel_targets: Iterable[str | Path],
+    prev_manifest: ManifestLoadResult,
+) -> list[str]:
+    """Return conflict messages for any target path rejected by ``assess_write`` (P0-01)."""
+    conflicts: list[str] = []
+    seen: set[str] = set()
+    for target in rel_targets:
+        rel = normalize_rel_path(target)
+        if not rel or rel in seen:
+            continue
+        seen.add(rel)
+        dec = assess_write(ws_root, rel, prev_manifest)
+        if not dec.allowed:
+            conflicts.append(dec.message)
+    return conflicts
 
 
 def snapshot_files(directory: Path, *, recursive: bool = False) -> dict[Path, tuple[int, int]]:
@@ -556,17 +654,12 @@ def dfd_sort_key(path: Path, data: dict[str, Any]) -> tuple[int, int, int, list[
     return (2, 999, 0, natural_key(path.stem))
 
 
-def pick_er_file(er_dir: Path) -> Path | None:
+def pick_er_file(er_dir: Path, *, ws_root: Path | None = None) -> Path | None:
     files = list_json_files(er_dir)
     if not files:
         return None
-    exact = er_dir / "er_global.json"
-    if exact in files:
-        return exact
-    for f in files:
-        if "global" in f.stem.lower():
-            return f
-    return files[0]
+    root = ws_root.resolve() if ws_root is not None else er_dir.resolve().parent
+    return discover_global_er_spec(root, files).path
 
 
 def pick_pptx_file(ppt_dir: Path, preferred: Path) -> Path | None:
@@ -620,7 +713,12 @@ def pick_slides_pdf(ppt_dir: Path) -> Path | None:
 # ---------------------------------------------------------------------------
 # Source hashing & asset synchronization
 # ---------------------------------------------------------------------------
-def collect_src_hashes(ws_dir: Path, paths: dict[str, str]) -> dict[str, str]:
+def collect_src_hashes(
+    ws_dir: Path,
+    paths: dict[str, str],
+    *,
+    exclude_auto_synced: bool = False,
+) -> dict[str, str]:
     ws_root = ws_dir.resolve()
     files: set[Path] = set()
 
@@ -637,12 +735,51 @@ def collect_src_hashes(ws_dir: Path, paths: dict[str, str]) -> dict[str, str]:
         for p in sorted(sql_src.rglob("*.sql")):
             if p.is_file():
                 files.add(p)
+
+    # Generated fragment/output directories excluded from source hashing
+    tables_dir = ws_root / paths["tables_dir"]
+    diagrams_dir = ws_root / paths["diagrams_dir"]
+    deliv_dir = ws_root / paths["deliverables_dir"]
+    excluded_typ_dirs = (tables_dir, diagrams_dir, deliv_dir)
+
     for key in ("report_dir", "ppt_dir"):
-        for p in list_top_typ_files(ws_root / paths[key]):
+        for p in list_recursive_typ_files(ws_root / paths[key], exclude_dirs=excluded_typ_dirs):
             files.add(p)
 
+    # P1-06: Indirect dependency tracking for PPT images and Typst includes/imports/images
+    auto_synced_rels: set[str] = set()
+    if exclude_auto_synced:
+        for _src, dst in discover_asset_svg_mappings(ws_root, paths):
+            auto_synced_rels.add(normalize_rel_path(dst.resolve().relative_to(ws_root).as_posix()))
+        for _src, dst in discover_ppt_asset_png_mappings(ws_root, paths):
+            auto_synced_rels.add(normalize_rel_path(dst.resolve().relative_to(ws_root).as_posix()))
+
+    tables_prefix = normalize_rel_path(paths["tables_dir"]).rstrip("/") + "/"
+
+    def _add_indirect(dep_rel: str) -> None:
+        norm = normalize_rel_path(dep_rel)
+        if not norm or norm.startswith(tables_prefix):
+            return
+        if exclude_auto_synced and norm in auto_synced_rels:
+            return
+        cand = ws_root / norm
+        if cand.is_file():
+            files.add(cand)
+
+    deck_path = ws_root / paths["ppt_deck_file"]
+    if deck_path.is_file():
+        ppt_deps = extract_ppt_image_deps(ws_root, deck_path)
+        for dep_rel in ppt_deps.deps:
+            _add_indirect(dep_rel)
+
+    for key in ("report_dir", "ppt_dir"):
+        for top_typ in list_top_typ_files(ws_root / paths[key]):
+            typ_deps = extract_typst_deps(ws_root, top_typ)
+            for dep_rel in typ_deps.deps:
+                _add_indirect(dep_rel)
+
     return {
-        p.resolve().relative_to(ws_root).as_posix(): sha256_file(p)
+        normalize_rel_path(p.resolve().relative_to(ws_root).as_posix()): sha256_file(p)
         for p in sorted(files)
     }
 
@@ -784,41 +921,74 @@ def rasterize_svg_to_png(src_svg: Path, dst_png: Path, *, dpi: int = 180) -> tup
     return False, "No SVG rasterizer found (install rsvg-convert, or typst + pdftoppm)"
 
 
-def sync_ppt_assets(ws_dir: Path, paths: dict[str, str]) -> tuple[list[str], list[str], list[str], dict[str, str]]:
+def sync_ppt_assets(
+    ws_dir: Path,
+    paths: dict[str, str],
+    *,
+    prev_manifest: ManifestLoadResult | None = None,
+) -> tuple[list[str], list[str], list[str], dict[str, str], list[str]]:
     ws_root = ws_dir.resolve()
+    prev_res = prev_manifest if prev_manifest is not None else _load_prev_manifest_strict(ws_root)
     recorded = load_recorded_ppt_src_hashes(ws_root)
     all_mapped: list[str] = []
     updated: list[str] = []
     errors: list[str] = []
+    conflicts: list[str] = []
     src_map: dict[str, str] = {}
-    for src_svg, dst_png in discover_ppt_asset_png_mappings(ws_root, paths):
-        rel = dst_png.resolve().relative_to(ws_root).as_posix()
-        src_rel = src_svg.resolve().relative_to(ws_root).as_posix()
+    mappings = discover_ppt_asset_png_mappings(ws_root, paths)
+    stale_targets: list[tuple[Path, Path, str]] = []
+    for src_svg, dst_png in mappings:
+        rel = normalize_rel_path(dst_png.resolve().relative_to(ws_root).as_posix())
+        src_rel = normalize_rel_path(src_svg.resolve().relative_to(ws_root).as_posix())
         all_mapped.append(rel)
         src_map[rel] = src_rel
         if is_ppt_png_stale(src_svg, dst_png, rel, recorded):
-            ok, info = rasterize_svg_to_png(src_svg, dst_png)
-            if ok:
-                updated.append(rel)
+            dec = assess_write(ws_root, rel, prev_res)
+            if not dec.allowed:
+                conflicts.append(dec.message)
             else:
-                errors.append(f"{rel}: {info}")
-    return sorted(dict.fromkeys(all_mapped)), sorted(dict.fromkeys(updated)), errors, src_map
+                stale_targets.append((src_svg, dst_png, rel))
+    if conflicts:
+        return sorted(dict.fromkeys(all_mapped)), [], errors, src_map, conflicts
+    for src_svg, dst_png, rel in stale_targets:
+        ok, info = rasterize_svg_to_png(src_svg, dst_png)
+        if ok:
+            updated.append(rel)
+        else:
+            errors.append(f"{rel}: {info}")
+    return sorted(dict.fromkeys(all_mapped)), sorted(dict.fromkeys(updated)), errors, src_map, conflicts
 
 
-def sync_report_assets(ws_dir: Path, paths: dict[str, str]) -> tuple[list[str], list[str], dict[str, str]]:
+def sync_report_assets(
+    ws_dir: Path,
+    paths: dict[str, str],
+    *,
+    prev_manifest: ManifestLoadResult | None = None,
+) -> tuple[list[str], list[str], dict[str, str], list[str]]:
     ws_root = ws_dir.resolve()
+    prev_res = prev_manifest if prev_manifest is not None else _load_prev_manifest_strict(ws_root)
     all_mapped: list[str] = []
     updated: list[str] = []
+    conflicts: list[str] = []
     src_map: dict[str, str] = {}
+    stale_targets: list[tuple[Path, Path, str]] = []
     for src, dst in discover_asset_svg_mappings(ws_root, paths):
-        rel = dst.resolve().relative_to(ws_root).as_posix()
-        src_rel = src.resolve().relative_to(ws_root).as_posix()
+        rel = normalize_rel_path(dst.resolve().relative_to(ws_root).as_posix())
+        src_rel = normalize_rel_path(src.resolve().relative_to(ws_root).as_posix())
         all_mapped.append(rel)
         src_map[rel] = src_rel
         if sha256_file(src) != sha256_file(dst):
-            shutil.copy2(src, dst)
-            updated.append(rel)
-    return sorted(dict.fromkeys(all_mapped)), sorted(dict.fromkeys(updated)), src_map
+            dec = assess_write(ws_root, rel, prev_res)
+            if not dec.allowed:
+                conflicts.append(dec.message)
+            else:
+                stale_targets.append((src, dst, rel))
+    if conflicts:
+        return sorted(dict.fromkeys(all_mapped)), [], src_map, conflicts
+    for src, dst, rel in stale_targets:
+        shutil.copy2(src, dst)
+        updated.append(rel)
+    return sorted(dict.fromkeys(all_mapped)), sorted(dict.fromkeys(updated)), src_map, conflicts
 
 
 # ---------------------------------------------------------------------------
@@ -941,7 +1111,7 @@ def _clean_mode_orphans(
         raw_inputs = entry.get("inputs")
         if not isinstance(raw_inputs, list) or not raw_inputs:
             return None
-        norm = [Path(str(i)).as_posix().lstrip("./") for i in raw_inputs if str(i).strip()]
+        norm = [normalize_rel_path(i) for i in raw_inputs if str(i).strip()]
         deleted = [inp for inp in norm if not (ws_root / inp).exists()]
         return deleted if deleted else None
 
@@ -961,6 +1131,7 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
         return stage_result("diagrams", Status.SKIPPED, f"Tool missing: {EDRAW_SCRIPT.name}")
 
     ws_root = ws_dir.resolve()
+    prev_res = _load_prev_manifest_strict(ws_root)
     diag_specs = discover_diagram_specs(ws_root, paths)
     out_root = ws_root / paths["diagrams_dir"]
     emitted: list[str] = []
@@ -973,6 +1144,59 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
     fresh_mode_edx: dict[str, list[str]] = {"tfd": [], "dfd": [], "er": []}
     dfd_levels: list[int] = []
     total_units = 0
+
+    # P0-01: pre-check ALL planned diagram output targets before writing or deleting anything.
+    planned_targets: list[str] = []
+    for mode in ("tfd", "dfd", "er"):
+        ms = diag_specs.by_mode(mode)
+        if ms.invalid_dir_files:
+            continue
+        mode_rel_prefix = normalize_rel_path(paths["diagrams_dir"]).rstrip("/") + f"/{mode}"
+        single_pre: list[Path] = []
+        for sf in ms.dir_singles:
+            res = load_json_strict_file(sf)
+            if res.status == "READY" and isinstance(res.data, dict):
+                single_pre.append(sf)
+        if mode in ("dfd", "tfd"):
+            if len(single_pre) >= 2:
+                planned_targets.append(f"{mode_rel_prefix}/{mode}_all_tabs.edx")
+                for sf in single_pre:
+                    planned_targets.append(f"{mode_rel_prefix}/{sf.stem}.svg")
+            elif len(single_pre) == 1:
+                sf = single_pre[0]
+                planned_targets.append(f"{mode_rel_prefix}/{sf.stem}.edx")
+                planned_targets.append(f"{mode_rel_prefix}/{sf.stem}.svg")
+            else:
+                explicit_pre = list(ms.dir_bundles)
+                if not explicit_pre and ms.external_bundle is not None:
+                    bres = load_json_strict_file(ms.external_bundle)
+                    if bres.status == "READY" and isinstance(bres.data, dict) and is_bundle_spec(ms.external_bundle, bres.data):
+                        explicit_pre.append(ms.external_bundle)
+                for bf in explicit_pre:
+                    planned_targets.append(f"{mode_rel_prefix}/{bf.stem}.edx")
+                    planned_targets.append(f"{mode_rel_prefix}/{bf.stem}.svg")
+                    bres = load_json_strict_file(bf)
+                    if bres.status == "READY" and isinstance(bres.data, dict) and isinstance(bres.data.get("pages"), list):
+                        for idx in range(1, len(bres.data["pages"]) + 1):
+                            planned_targets.append(f"{mode_rel_prefix}/{bf.stem}_p{idx}.svg")
+        else:
+            for sf in ms.active_files:
+                planned_targets.append(f"{mode_rel_prefix}/{sf.stem}.edx")
+                planned_targets.append(f"{mode_rel_prefix}/{sf.stem}.svg")
+                bres = load_json_strict_file(sf)
+                if bres.status == "READY" and isinstance(bres.data, dict) and isinstance(bres.data.get("pages"), list):
+                    for idx in range(1, len(bres.data["pages"]) + 1):
+                        planned_targets.append(f"{mode_rel_prefix}/{sf.stem}_p{idx}.svg")
+
+    write_conflicts = _check_write_conflicts(ws_root, planned_targets, prev_res)
+    if write_conflicts:
+        return stage_result(
+            "diagrams",
+            Status.CONFLICT,
+            f"Refused to overwrite {len(write_conflicts)} protected diagram file(s)",
+            details={"conflicts": write_conflicts},
+            output="\n".join(write_conflicts),
+        )
 
     def _run_edraw(mode: str, spec_path: Path, out_edx: Path, out_svg: Path) -> Any:
         cmd = [
@@ -1242,6 +1466,38 @@ def build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
 
     has_dd = dd_state == "READY"
     has_rel = rel_state == "READY"
+    prev_res = _load_prev_manifest_strict(ws_root)
+
+    # P0-01: pre-check ALL planned table outputs before modifying or deleting anything.
+    out_dir = ws_root / paths["tables_dir"]
+    tables_rel_prefix = normalize_rel_path(paths["tables_dir"]).rstrip("/")
+    planned_table_targets: list[str] = []
+    if has_dd:
+        planned_table_targets.extend(
+            [
+                f"{tables_rel_prefix}/dd_tables.md",
+                f"{tables_rel_prefix}/dd_tables.typ",
+                f"{tables_rel_prefix}/dd_tables.xlsx",
+            ]
+        )
+    if has_rel:
+        planned_table_targets.extend(
+            [
+                f"{tables_rel_prefix}/schema_tables.md",
+                f"{tables_rel_prefix}/schema_tables.typ",
+            ]
+        )
+    if planned_table_targets:
+        tbl_conflicts = _check_write_conflicts(ws_root, planned_table_targets, prev_res)
+        if tbl_conflicts:
+            return stage_result(
+                "tables",
+                Status.CONFLICT,
+                f"Refused to overwrite {len(tbl_conflicts)} protected table file(s)",
+                details={"conflicts": tbl_conflicts},
+                output="\n".join(tbl_conflicts),
+            )
+
     cleaned, conflicts, _ = _cleanup_orphans_for_stage(
         ws_root,
         paths,
@@ -1266,7 +1522,6 @@ def build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             output="\n".join(conflicts),
         )
 
-    out_dir = ws_root / paths["tables_dir"]
     out_dir.mkdir(parents=True, exist_ok=True)
     before = snapshot_files(out_dir)
 
@@ -1279,7 +1534,7 @@ def build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
         cmd.extend(["--dd", str(dd_path)])
     if has_rel:
         cmd.extend(["--relations", str(rel_path)])
-        er_file = pick_er_file(ws_root / paths["er_dir"])
+        er_file = pick_er_file(ws_root / paths["er_dir"], ws_root=ws_root)
         if er_file is not None:
             cmd.extend(["--er", str(er_file)])
             er_rel = er_file.resolve().relative_to(ws_root).as_posix()
@@ -1339,11 +1594,11 @@ def _read_sql_manifest_paths(sql_dist_dir: Path) -> set[str] | None:
     out: set[str] = set()
     if isinstance(dist_files, dict):
         for key in dist_files:
-            out.add(Path(str(key)).as_posix().lstrip("./"))
+            out.add(normalize_rel_path(key))
     elif isinstance(dist_files, list):
         for item in dist_files:
             if isinstance(item, dict) and item.get("path"):
-                out.add(Path(str(item["path"])).as_posix().lstrip("./"))
+                out.add(normalize_rel_path(item["path"]))
     else:
         return None
     return out
@@ -1399,6 +1654,45 @@ def build_sql(
             msg,
             details=details_skip or None,
             output="\n".join(conflicts + untracked),
+        )
+
+    # P0-01: pre-check ALL planned SQL dist outputs (and any inactive variant dirs
+    # that package_sql.py would delete) before invoking package_sql.py.
+    prev_res = _load_prev_manifest_strict(ws_root)
+    sql_dist_rel = normalize_rel_path(paths["sql_dist_dir"]).rstrip("/")
+    active_variants = ("UTF8", "GBK") if encoding == "both" else (("GBK",) if encoding == "gbk" else ("UTF8",))
+    sql_bundle_names = (
+        "01_schema.sql",
+        "02_data.sql",
+        "03_objects.sql",
+        "04_verify.sql",
+        "run_all.sql",
+        "run_all.bat",
+        "run_windows_sqlplus.bat",
+        "exp_backup.bat",
+        "imp_restore.bat",
+    )
+    planned_sql_targets: list[str] = [f"{sql_dist_rel}/{SQL_MANIFEST_NAME}"]
+    for var in active_variants:
+        for fname in sql_bundle_names:
+            planned_sql_targets.append(f"{sql_dist_rel}/{var}/{fname}")
+    if sql_dist.is_dir():
+        keep_upper = {v.upper() for v in active_variants}
+        for entry in sorted(sql_dist.iterdir()):
+            if entry.is_dir() and entry.name.upper() in {"UTF8", "GBK"} and entry.name.upper() not in keep_upper:
+                for sub_fp in sorted(entry.rglob("*")):
+                    if sub_fp.is_file() or sub_fp.is_symlink():
+                        planned_sql_targets.append(
+                            normalize_rel_path(sub_fp.relative_to(ws_root).as_posix())
+                        )
+    sql_conflicts = _check_write_conflicts(ws_root, planned_sql_targets, prev_res)
+    if sql_conflicts:
+        return stage_result(
+            "sql",
+            Status.CONFLICT,
+            f"Refused to overwrite {len(sql_conflicts)} protected SQL dist file(s)",
+            details={"conflicts": sql_conflicts},
+            output="\n".join(sql_conflicts),
         )
 
     before = snapshot_files(sql_dist, recursive=True)
@@ -1476,8 +1770,8 @@ def _cleanup_stale_ppt_outputs(
         return [], [], []
 
     ppt_dir_rel = Path(paths["ppt_dir"]).as_posix().rstrip("/")
-    ppt_out_rel = Path(paths["ppt_out_file"]).as_posix().lstrip("./")
-    deck_rel = Path(paths["ppt_deck_file"]).as_posix().lstrip("./")
+    ppt_out_rel = normalize_rel_path(paths["ppt_out_file"])
+    deck_rel = normalize_rel_path(paths["ppt_deck_file"])
     deliv_dir = paths["deliverables_dir"]
     prev_res = _load_prev_manifest_strict(ws_root)
 
@@ -1497,7 +1791,7 @@ def _cleanup_stale_ppt_outputs(
                 continue
             producer = str(entry.get("producer") or "")
             stage = str(entry.get("stage") or "")
-            inputs = [Path(str(i)).as_posix().lstrip("./") for i in (entry.get("inputs") or []) if str(i).strip()]
+            inputs = [normalize_rel_path(i) for i in (entry.get("inputs") or []) if str(i).strip()]
             is_ppt_generated = (
                 producer in ("build_pptx.py", "libreoffice_from_pptx")
                 or stage == "ppt"
@@ -1544,7 +1838,10 @@ def build_ppt(
 ) -> dict[str, Any]:
     ws_root = ws_dir.resolve()
     cfg = dict(ppt_cfg or {"origin": "generated"})
-    mapped_pngs, updated_pngs, sync_errors, png_src_map = sync_ppt_assets(ws_root, paths)
+    prev_res = _load_prev_manifest_strict(ws_root)
+    mapped_pngs, updated_pngs, sync_errors, png_src_map, sync_conflicts = sync_ppt_assets(
+        ws_root, paths, prev_manifest=prev_res
+    )
     provenance: dict[str, dict[str, Any]] = {
         rel_png: {
             "producer": "rasterize_svg_to_png",
@@ -1554,6 +1851,14 @@ def build_ppt(
         for rel_png in mapped_pngs
         if rel_png in png_src_map
     }
+    if sync_conflicts:
+        return stage_result(
+            "ppt",
+            Status.CONFLICT,
+            f"Refused to overwrite {len(sync_conflicts)} protected PPT asset file(s)",
+            details={"conflicts": sync_conflicts, "provenance": provenance},
+            output="\n".join(sync_conflicts),
+        )
     if sync_errors:
         return stage_result(
             "ppt",
@@ -1617,6 +1922,18 @@ def build_ppt(
         )
 
     out_pptx = ws_root / paths["ppt_out_file"]
+    ppt_out_rel = normalize_rel_path(paths["ppt_out_file"])
+    # P0-01: protect existing user-modified / untracked / imported pptx before overwriting.
+    ppt_conflicts = _check_write_conflicts(ws_root, [ppt_out_rel], prev_res)
+    if ppt_conflicts:
+        return stage_result(
+            "ppt",
+            Status.CONFLICT,
+            f"Refused to overwrite protected PPT output '{ppt_out_rel}'",
+            details={"conflicts": ppt_conflicts, "emitted": mapped_pngs, "synced_assets": updated_pngs, "provenance": provenance},
+            output="\n".join(ppt_conflicts),
+        )
+
     out_pptx.parent.mkdir(parents=True, exist_ok=True)
     before = snapshot_files(out_pptx.parent)
     cmd = [sys.executable, str(PPT_BUILD_SCRIPT), "--spec", str(deck_path), "--out", str(out_pptx)]
@@ -1634,13 +1951,18 @@ def build_ppt(
     after = snapshot_files(out_pptx.parent)
     emitted = diff_emitted(ws_root, before, after)
     if not emitted and out_pptx.is_file():
-        emitted = [out_pptx.resolve().relative_to(ws_root).as_posix()]
+        emitted = [normalize_rel_path(out_pptx.resolve().relative_to(ws_root).as_posix())]
 
-    deck_rel = deck_path.resolve().relative_to(ws_root).as_posix()
+    deck_rel = normalize_rel_path(deck_path.resolve().relative_to(ws_root).as_posix())
     ppt_inputs = [deck_rel]
     facts_path = ws_root / paths["facts_file"]
     if facts_path.is_file():
-        ppt_inputs.append(facts_path.resolve().relative_to(ws_root).as_posix())
+        ppt_inputs.append(normalize_rel_path(facts_path.resolve().relative_to(ws_root).as_posix()))
+    # P1-06: record indirect image dependencies in inputs (+ input_hashes via build_artifact_entry)
+    ppt_img_deps = extract_ppt_image_deps(ws_root, deck_path)
+    for dep_rel in ppt_img_deps.deps:
+        if dep_rel not in ppt_inputs:
+            ppt_inputs.append(dep_rel)
     ppt_origin = str(cfg.get("origin") or "generated").strip().lower()
     for rel_p in emitted:
         provenance[rel_p] = {
@@ -1702,7 +2024,7 @@ def _cleanup_stale_typst_outputs(
         if rel.startswith(ppt_prefix) and ppt_imported:
             continue
 
-        inputs = [Path(str(i)).as_posix().lstrip("./") for i in (entry.get("inputs") or []) if str(i).strip()]
+        inputs = [normalize_rel_path(i) for i in (entry.get("inputs") or []) if str(i).strip()]
         typ_inputs = [i for i in inputs if i.lower().endswith(".typ")]
         if not typ_inputs:
             # Strict P0-01: no recorded .typ provenance -> preserve file safely.
@@ -1736,15 +2058,11 @@ def build_typst(
     ws_root = ws_dir.resolve()
     r_cfg = dict(report_cfg or {"origin": "generated"})
     p_cfg = dict(ppt_cfg or {"origin": "generated"})
-    cleaned, conflicts, untracked = _cleanup_stale_typst_outputs(
-        ws_root,
-        paths,
-        report_cfg=r_cfg,
-        ppt_cfg=p_cfg,
-    )
-    notices = conflicts + untracked
+    prev_res = _load_prev_manifest_strict(ws_root)
 
-    mapped_assets, updated_assets, svg_src_map = sync_report_assets(ws_root, paths)
+    mapped_assets, updated_assets, svg_src_map, svg_conflicts = sync_report_assets(
+        ws_root, paths, prev_manifest=prev_res
+    )
     provenance: dict[str, dict[str, Any]] = {
         rel_svg: {
             "producer": "sync_report_assets",
@@ -1754,8 +2072,41 @@ def build_typst(
         for rel_svg in mapped_assets
         if rel_svg in svg_src_map
     }
+    if svg_conflicts:
+        return stage_result(
+            "typst",
+            Status.CONFLICT,
+            f"Refused to overwrite {len(svg_conflicts)} protected report asset file(s)",
+            details={"conflicts": svg_conflicts, "provenance": provenance},
+            output="\n".join(svg_conflicts),
+        )
 
     typ_files = list_top_typ_files(ws_root / paths["report_dir"]) + list_top_typ_files(ws_root / paths["ppt_dir"])
+    typst_bin = find_typst_bin()
+    if typ_files and typst_bin:
+        # P0-01: pre-check ALL planned PDF targets before running cleanup or typst compile.
+        planned_pdfs = [
+            normalize_rel_path(tf.with_suffix(".pdf").resolve().relative_to(ws_root).as_posix())
+            for tf in typ_files
+        ]
+        pdf_conflicts = _check_write_conflicts(ws_root, planned_pdfs, prev_res)
+        if pdf_conflicts:
+            return stage_result(
+                "typst",
+                Status.CONFLICT,
+                f"Refused to overwrite {len(pdf_conflicts)} protected Typst PDF file(s)",
+                details={"conflicts": pdf_conflicts, "emitted": mapped_assets, "synced_assets": updated_assets, "provenance": provenance},
+                output="\n".join(pdf_conflicts),
+            )
+
+    cleaned, conflicts, untracked = _cleanup_stale_typst_outputs(
+        ws_root,
+        paths,
+        report_cfg=r_cfg,
+        ppt_cfg=p_cfg,
+    )
+    notices = conflicts + untracked
+
     if not typ_files:
         details: dict[str, Any] = {}
         if mapped_assets:
@@ -1780,7 +2131,6 @@ def build_typst(
             msg += f"; preserved {len(conflicts)} user-modified PDF(s)"
         return stage_result("typst", Status.SKIPPED, msg, details=details or None, output="\n".join(notices))
 
-    typst_bin = find_typst_bin()
     if not typst_bin:
         details = {"emitted": mapped_assets, "synced_assets": updated_assets, "provenance": provenance} if mapped_assets else {}
         if cleaned:
@@ -1798,13 +2148,14 @@ def build_typst(
         )
 
     report_prefix = Path(paths["report_dir"]).as_posix().rstrip("/") + "/"
+    tables_prefix = normalize_rel_path(paths["tables_dir"]).rstrip("/") + "/"
     emitted: list[str] = list(mapped_assets)
     errors: list[str] = []
     compiled = 0
 
     for typ_file in typ_files:
         pdf_file = typ_file.with_suffix(".pdf")
-        typ_rel = typ_file.resolve().relative_to(ws_root).as_posix()
+        typ_rel = normalize_rel_path(typ_file.resolve().relative_to(ws_root).as_posix())
         before = snapshot_files(typ_file.parent)
         proc = run_cmd([typst_bin, "compile", "--root", str(ws_root), str(typ_file), str(pdf_file)])
         if proc.returncode != 0:
@@ -1814,7 +2165,14 @@ def build_typst(
             compiled += 1
             after = snapshot_files(typ_file.parent)
             changed = diff_emitted(ws_root, before, after)
-            out_rels = changed if changed else [pdf_file.resolve().relative_to(ws_root).as_posix()]
+            out_rels = changed if changed else [normalize_rel_path(pdf_file.resolve().relative_to(ws_root).as_posix())]
+            # P1-06: include indirect Typst includes/imports/images in inputs (+ input_hashes)
+            typ_inputs = [typ_rel]
+            typ_deps = extract_typst_deps(ws_root, typ_file)
+            for dep_rel in typ_deps.deps:
+                norm_dep = normalize_rel_path(dep_rel)
+                if norm_dep and norm_dep not in typ_inputs and not norm_dep.startswith(tables_prefix):
+                    typ_inputs.append(norm_dep)
             for rel_out in out_rels:
                 if rel_out.lower().endswith(".pdf"):
                     origin = (
@@ -1822,7 +2180,7 @@ def build_typst(
                         if rel_out.startswith(report_prefix)
                         else str(p_cfg.get("origin") or "generated").strip().lower()
                     )
-                    provenance[rel_out] = {"producer": "typst", "inputs": [typ_rel], "origin": origin}
+                    provenance[rel_out] = {"producer": "typst", "inputs": list(typ_inputs), "origin": origin}
             emitted.extend(out_rels)
 
     emitted = sorted(dict.fromkeys(emitted))
@@ -1887,10 +2245,10 @@ def _collect_sql_deliverable_items(
     dist_files = mres.data.get("dist_files")
     raw_rel_keys: list[str] = []
     if isinstance(dist_files, dict):
-        raw_rel_keys = sorted(Path(str(k)).as_posix().lstrip("./") for k in dist_files)
+        raw_rel_keys = sorted(normalize_rel_path(k) for k in dist_files)
     elif isinstance(dist_files, list):
         raw_rel_keys = sorted(
-            Path(str(item["path"])).as_posix().lstrip("./")
+            normalize_rel_path(item["path"])
             for item in dist_files
             if isinstance(item, dict) and item.get("path")
         )
@@ -2033,14 +2391,14 @@ def validate_deliverables_preflight(
         )
 
     # Verify non-deliverable core artifacts recorded in build_manifest.json are intact
-    deliv_prefix = Path(paths["deliverables_dir"]).as_posix().rstrip("/") + "/"
+    deliv_prefix = normalize_rel_path(paths["deliverables_dir"]).rstrip("/") + "/"
     core_dist = [
         e for e in (bm_data.get("dist_files") or [])
-        if isinstance(e, dict) and not Path(str(e.get("path") or "")).as_posix().lstrip("./").startswith(deliv_prefix)
+        if isinstance(e, dict) and not normalize_rel_path(str(e.get("path") or "")).startswith(deliv_prefix)
     ]
     core_artifacts = [
         e for e in (bm_data.get("artifacts") or [])
-        if isinstance(e, dict) and not Path(str(e.get("path") or "")).as_posix().lstrip("./").startswith(deliv_prefix)
+        if isinstance(e, dict) and not normalize_rel_path(str(e.get("path") or "")).startswith(deliv_prefix)
     ]
     core_manifest = dict(bm_data)
     core_manifest["dist_files"] = core_dist
@@ -2144,13 +2502,35 @@ def stage_deliverables(
     report_origin = str((report_cfg or {}).get("origin") or "generated").strip().lower()
     ppt_origin = str((ppt_cfg or {}).get("origin") or "generated").strip().lower()
 
+    prev_manifest_res = _load_prev_manifest_strict(ws_root)
+
+    # P0-02: Protect existing 交付成品/ against untracked extras, modified files, or missing manifest (T46/T47/T48).
     if deliv_root.is_dir() and any(deliv_root.iterdir()) and not has_managed_marker(deliv_root):
         res = stage_result(
             "deliverables",
-            Status.FAIL,
+            Status.CONFLICT,
             f"Refusing to overwrite unmanaged directory '{deliv_rel}/' without {MANAGED_MARKER}",
         )
         return DeliverablesCommit(ws_root=ws_root, deliv_root=deliv_root, deliv_rel=deliv_rel, stage=res)
+
+    if deliv_root.exists():
+        replace_dec = assess_replace_directory(ws_root, deliv_rel, prev_manifest_res)
+        if not replace_dec.allowed:
+            conflict_items = list(replace_dec.extra_files) + list(replace_dec.modified_files) + list(replace_dec.untracked_files)
+            res = stage_result(
+                "deliverables",
+                Status.CONFLICT,
+                replace_dec.message,
+                details={
+                    "reason": replace_dec.reason,
+                    "extra_files": list(replace_dec.extra_files),
+                    "modified_files": list(replace_dec.modified_files),
+                    "untracked_files": list(replace_dec.untracked_files),
+                    "preserved_previous": True,
+                },
+                output="\n".join(conflict_items[:20]),
+            )
+            return DeliverablesCommit(ws_root=ws_root, deliv_root=deliv_root, deliv_rel=deliv_rel, stage=res)
 
     # P1-03: If any prior stage in this build run is blocking (FAIL/STALE/etc.), never commit 交付成品/.
     if prior_stages is not None:
@@ -2224,47 +2604,50 @@ def stage_deliverables(
             if dd_state == "READY":
                 plan["01-需求分析"].append((dd_xlsx, "数据字典.xlsx"))
 
-    # 02-概念设计
-    er_dir = diagrams_dir / "er"
-    if er_dir.is_dir():
-        if prior_stages is not None:
-            if diag_decision == DECISION_DELIVER_FRESH:
-                diag_details = prior_stages["diagrams"].get("details") or {}
-                fresh_er = [ws_root / p for p in ((diag_details.get("fresh_edx") or {}).get("er") or []) if (ws_root / p).is_file()]
-                er_global_cand = next((p for p in fresh_er if p.name == "er_global.edx"), None)
-                if er_global_cand is None:
-                    er_global_cand = next((p for p in fresh_er if "global" in p.stem.lower()), None)
-                if er_global_cand is None:
-                    er_global_cand = next((p for p in fresh_er if p.name == "er_bundle.edx"), None)
-                if er_global_cand is not None:
-                    plan["02-概念设计"].append((er_global_cand, "全局E-R图.edx"))
-                for local_edx in sorted(p for p in fresh_er if p.stem.startswith("er_local_")):
-                    suffix = local_edx.stem[len("er_local_") :] or local_edx.stem
-                    plan["02-概念设计"].append((local_edx, f"分E-R图_{suffix}.edx"))
-        else:
-            if discover_diagram_specs(ws_root, paths).er.has_specs:
-                er_global = er_dir / "er_global.edx"
-                if not er_global.is_file():
-                    global_cands = sorted(
-                        p for p in er_dir.iterdir()
-                        if p.is_file() and p.suffix.lower() == ".edx" and "global" in p.stem.lower()
-                    )
-                    if global_cands:
-                        er_global = global_cands[0]
-                    elif (er_dir / "er_bundle.edx").is_file():
-                        er_global = er_dir / "er_bundle.edx"
-                if er_global.is_file():
-                    plan["02-概念设计"].append((er_global, "全局E-R图.edx"))
-                for local_edx in sorted(er_dir.glob("er_local_*.edx")):
-                    suffix = local_edx.stem[len("er_local_") :] or local_edx.stem
-                    plan["02-概念设计"].append((local_edx, f"分E-R图_{suffix}.edx"))
+    # 02-概念设计 (P1-03 & P1-04: NO directory glob; unified discover_global_er_spec + resolve_delivery_artifacts)
+    er_out_prefix = normalize_rel_path(paths["diagrams_dir"]).rstrip("/") + "/er/"
+    diag_specs_all = discover_diagram_specs(ws_root, paths)
+    global_er_sel = discover_global_er_spec(ws_root, diag_specs_all.er)
+    global_er_stem = global_er_sel.path.stem if global_er_sel.path is not None else None
+
+    if prior_stages is not None:
+        diag_details = (prior_stages.get("diagrams") or {}).get("details") or {}
+        er_rel_candidates = resolve_delivery_artifacts(
+            ws_root,
+            prev_manifest_res,
+            "diagrams",
+            (prior_stages.get("diagrams") or {}).get("status"),
+            (diag_details.get("fresh_edx") or {}).get("er") or [],
+        )
+    else:
+        # --only deliverables: strictly select registered E-R .edx from valid prev_manifest (NO glob!)
+        er_rel_candidates = [
+            p
+            for p in resolve_delivery_artifacts(ws_root, prev_manifest_res, "diagrams", "LOCAL_REFRESH", None)
+            if p.lower().endswith(".edx") and p.startswith(er_out_prefix)
+        ]
+
+    er_edx_files = [ws_root / p for p in er_rel_candidates if (ws_root / p).is_file()]
+    if er_edx_files:
+        er_global_cand: Path | None = None
+        if global_er_stem is not None:
+            er_global_cand = next((p for p in er_edx_files if p.stem == global_er_stem), None)
+        if er_global_cand is None and global_er_sel.path is None:
+            er_global_cand = next((p for p in er_edx_files if p.name == "er_global.edx"), None)
+        if er_global_cand is not None:
+            plan["02-概念设计"].append((er_global_cand, "全局E-R图.edx"))
+        for local_edx in sorted(
+            p for p in er_edx_files if p != er_global_cand and p.stem.startswith("er_local_")
+        ):
+            suffix = local_edx.stem[len("er_local_") :] or local_edx.stem
+            plan["02-概念设计"].append((local_edx, f"分E-R图_{suffix}.edx"))
 
     # 03-Oracle实施 (P1-03 + P1-04: never reuse deleted sql/src/ dist, copy strictly by sql_manifest.json)
     has_sql_src = sql_src_dir.is_dir() and any(p.is_file() for p in sql_src_dir.rglob("*.sql"))
     if prior_stages is not None:
         if sql_decision == DECISION_DELIVER_FRESH:
             sql_emitted_raw = (prior_stages["sql"].get("details") or {}).get("emitted") or []
-            allowed_sql = {Path(str(p)).as_posix().lstrip("./") for p in sql_emitted_raw}
+            allowed_sql = {normalize_rel_path(p) for p in sql_emitted_raw}
             plan["03-Oracle实施"] = _collect_sql_deliverable_items(
                 sql_dist_dir,
                 encoding_mode,
@@ -2361,9 +2744,22 @@ def stage_deliverables(
 
     total_files = sum(len(items) for items in plan.values())
     if total_files == 0:
-        prev_res = _load_prev_manifest_strict(ws_root)
-        # T44 safety: do not delete existing 交付成品/ when historical manifest is missing/corrupt.
-        if prev_res.status is Status.PASS and deliv_root.is_dir() and has_managed_marker(deliv_root):
+        if prev_manifest_res.status is Status.PASS and deliv_root.is_dir() and has_managed_marker(deliv_root):
+            del_dec = assess_replace_directory(ws_root, deliv_rel, prev_manifest_res)
+            if not del_dec.allowed:
+                res = stage_result(
+                    "deliverables",
+                    Status.CONFLICT,
+                    del_dec.message,
+                    details={
+                        "reason": del_dec.reason,
+                        "extra_files": list(del_dec.extra_files),
+                        "modified_files": list(del_dec.modified_files),
+                        "untracked_files": list(del_dec.untracked_files),
+                        "preserved_previous": True,
+                    },
+                )
+                return DeliverablesCommit(ws_root=ws_root, deliv_root=deliv_root, deliv_rel=deliv_rel, stage=res)
             safe_rmtree(deliv_root, ws_root, preserve_unmanaged=True)
         res = stage_result("deliverables", Status.SKIPPED, "No built submission artifacts ready yet")
         return DeliverablesCommit(ws_root=ws_root, deliv_root=deliv_root, deliv_rel=deliv_rel, stage=res)
@@ -2430,8 +2826,12 @@ def stage_deliverables(
                         pptx_pdf_dst.unlink()
                     pptx_pdf_source = "libreoffice_unavailable"
 
-        # Update marker role metadata cleanly inside staging
-        write_managed_marker(staging_dir, {"role": "deliverables", "build_id": build_id})
+        # Update marker role metadata cleanly inside staging WITH managed_files (P0-02)
+        write_managed_marker(
+            staging_dir,
+            {"role": "deliverables", "build_id": build_id},
+            files=emitted_rel_within,
+        )
 
         emitted = [f"{deliv_rel}/{p}" for p in emitted_rel_within]
         summary_parts = [f"{k}={v}" for k, v in counts.items()]
@@ -2452,6 +2852,11 @@ def stage_deliverables(
         return commit
     except Exception as exc:
         try:
+            write_managed_marker(
+                staging_dir,
+                {"role": "deliverables", "build_id": build_id},
+                files=emitted_rel_within,
+            )
             safe_rmtree(staging_dir, ws_root, preserve_unmanaged=True)
         except Exception:
             pass
@@ -2492,7 +2897,7 @@ def build_manifest_payload(
         details = st.get("details") or {}
         prov_map = details.get("provenance") if isinstance(details.get("provenance"), Mapping) else {}
         for rel_str in details.get("emitted") or []:
-            norm = Path(rel_str).as_posix().lstrip("./")
+            norm = normalize_rel_path(rel_str)
             if norm in seen_paths:
                 continue
             fp = ws_root / norm
@@ -2577,17 +2982,17 @@ def merge_stage_into_existing_manifest(
         stages=[stage],
     )
     # Remove any cleaned files from remaining entries too
-    cleaned_set = {Path(str(p)).as_posix().lstrip("./") for p in ((stage.get("details") or {}).get("cleaned") or [])}
+    cleaned_set = {normalize_rel_path(p) for p in ((stage.get("details") or {}).get("cleaned") or [])}
     if cleaned_set:
-        keep_dist = [e for e in keep_dist if Path(str(e.get("path") or "")).as_posix().lstrip("./") not in cleaned_set]
-        keep_art = [e for e in keep_art if Path(str(e.get("path") or "")).as_posix().lstrip("./") not in cleaned_set]
+        keep_dist = [e for e in keep_dist if normalize_rel_path(str(e.get("path") or "")) not in cleaned_set]
+        keep_art = [e for e in keep_art if normalize_rel_path(str(e.get("path") or "")) not in cleaned_set]
 
     # When deliverables refreshes, sync the active encoding_mode and leave src_hashes verified;
     # for a specific stage, only update src_hashes owned by that stage.
     merged_src = dict(data.get("src_hashes") or {})
     cur_src = collect_src_hashes(ws_root, paths)
     if stage_name == "sql":
-        sql_prefix = Path(paths["sql_src_dir"]).as_posix().rstrip("/") + "/"
+        sql_prefix = normalize_rel_path(paths["sql_src_dir"]).rstrip("/") + "/"
         merged_src = {k: v for k, v in merged_src.items() if not k.startswith(sql_prefix)}
         for k, v in cur_src.items():
             if k.startswith(sql_prefix):
@@ -2595,24 +3000,40 @@ def merge_stage_into_existing_manifest(
         if encoding_mode:
             data["encoding_mode"] = encoding_mode
     elif stage_name == "ppt":
-        deck_rel = Path(paths["ppt_deck_file"]).as_posix().lstrip("./")
+        deck_rel = normalize_rel_path(paths["ppt_deck_file"])
         if deck_rel in cur_src:
             merged_src[deck_rel] = cur_src[deck_rel]
         else:
             merged_src.pop(deck_rel, None)
+        deck_fp = ws_root / deck_rel
+        if deck_fp.is_file():
+            for dep_rel in extract_ppt_image_deps(ws_root, deck_fp).deps:
+                norm_dep = normalize_rel_path(dep_rel)
+                if norm_dep in cur_src:
+                    merged_src[norm_dep] = cur_src[norm_dep]
     elif stage_name == "typst":
+        tables_prefix = normalize_rel_path(paths["tables_dir"]).rstrip("/") + "/"
         for key in ("report_dir", "ppt_dir"):
-            prefix = Path(paths[key]).as_posix().rstrip("/") + "/"
-            merged_src = {k: v for k, v in merged_src.items() if not (k.startswith(prefix) and k.lower().endswith(".typ"))}
+            prefix = normalize_rel_path(paths[key]).rstrip("/") + "/"
+            merged_src = {
+                k: v
+                for k, v in merged_src.items()
+                if not (k.startswith(prefix) and not k.startswith(tables_prefix) and k.lower().endswith(".typ"))
+            }
             for k, v in cur_src.items():
-                if k.startswith(prefix) and k.lower().endswith(".typ"):
+                if k.startswith(prefix) and not k.startswith(tables_prefix) and k.lower().endswith(".typ"):
                     merged_src[k] = v
+            for top_typ in list_top_typ_files(ws_root / paths[key]):
+                for dep_rel in extract_typst_deps(ws_root, top_typ).deps:
+                    norm_dep = normalize_rel_path(dep_rel)
+                    if norm_dep in cur_src:
+                        merged_src[norm_dep] = cur_src[norm_dep]
     elif stage_name == "diagrams":
         # P2-06 / T41: refresh ALL diagram spec hashes including external *_bundle.json files
         diag_specs = discover_diagram_specs(ws_root, paths)
-        prefixes = tuple(Path(paths[k]).as_posix().rstrip("/") + "/" for k in ("tfd_dir", "dfd_dir", "er_dir"))
+        prefixes = tuple(normalize_rel_path(paths[k]).rstrip("/") + "/" for k in ("tfd_dir", "dfd_dir", "er_dir"))
         ext_bundle_rels = {
-            (Path(paths[f"{m}_dir"]).parent / f"{m}_bundle.json").as_posix().lstrip("./")
+            normalize_rel_path(Path(paths[f"{m}_dir"]).parent / f"{m}_bundle.json")
             for m in ("tfd", "dfd", "er")
         }
         cur_diag_rels = set(diag_specs.all_rel_paths(ws_root))
@@ -2626,7 +3047,7 @@ def merge_stage_into_existing_manifest(
                 merged_src[rel] = cur_src[rel]
     elif stage_name == "tables":
         for key in ("dd_file", "relations_file"):
-            rel = Path(paths[key]).as_posix().lstrip("./")
+            rel = normalize_rel_path(paths[key])
             if rel in cur_src:
                 merged_src[rel] = cur_src[rel]
             else:

@@ -259,6 +259,9 @@ class TestPracticumWorkspace(unittest.TestCase):
             stale_file = tables_dir / "stale_untouched.tmp"
             stale_file.write_text("old", encoding="utf-8")
 
+            # Full build establishes build_manifest.json so subsequent --only tables can safely overwrite generated outputs
+            init_full = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+            self.assertEqual(init_full.returncode, 0, init_full.stderr or init_full.stdout)
             build_res = _run("build", "--dir", str(ws), "--only", "tables", "--json")
             self.assertEqual(build_res.returncode, 0, build_res.stderr or build_res.stdout)
             stage = json.loads(build_res.stdout)["stages"][0]
@@ -364,6 +367,7 @@ class TestPracticumWorkspace(unittest.TestCase):
             (ws / "ppt" / "slides.pdf").write_bytes(b"blank-starter-slides")
             (ws / "ppt" / "toy_slides.pdf").write_bytes(b"real-defense-slides-content")
 
+            # v1.2 P0-02 (T47): untracked files in 交付成品/ must block replacement with CONFLICT and be preserved
             deliv = ws / "交付成品"
             (deliv / "01-需求分析" / "stale.tmp").write_text("old", encoding="utf-8")
             (deliv / "04-论文与汇报" / "report.pdf").write_bytes(b"old-dup")
@@ -377,12 +381,26 @@ class TestPracticumWorkspace(unittest.TestCase):
             self.assertTrue((ws / "diagrams" / "dfd" / "dfd_all_tabs.edx").is_file())
             self.assertTrue((ws / "diagrams" / "dfd" / "dfd_l0.svg").is_file())
 
+            blocked_res = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
+            self.assertNotEqual(blocked_res.returncode, 0)
+            self.assertEqual(json.loads(blocked_res.stdout)["status"], "CONFLICT")
+            self.assertTrue((deliv / "01-需求分析" / "stale.tmp").is_file())
+            self.assertTrue((deliv / "04-论文与汇报" / "report.pdf").is_file())
+            self.assertTrue((deliv / "04-论文与汇报" / "slides.pdf").is_file())
+
+            # Remove untracked files explicitly; rebuild cleanly and refresh deliverables (ignoring unregistered local ER, T50)
+            (deliv / "01-需求分析" / "stale.tmp").unlink()
+            (deliv / "04-论文与汇报" / "report.pdf").unlink()
+            (deliv / "04-论文与汇报" / "slides.pdf").unlink()
+            refresh_full = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+            self.assertEqual(refresh_full.returncode, 0, refresh_full.stderr or refresh_full.stdout)
             deliv_res = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
             self.assertEqual(deliv_res.returncode, 0, deliv_res.stderr or deliv_res.stdout)
             deliv_stage = json.loads(deliv_res.stdout)["stages"][0]
             self.assertFalse((deliv / "01-需求分析" / "stale.tmp").exists())
             self.assertFalse((deliv / "04-论文与汇报" / "report.pdf").exists())
             self.assertFalse((deliv / "04-论文与汇报" / "slides.pdf").exists())
+            self.assertFalse((deliv / "02-概念设计" / "分E-R图_member.edx").exists())
             self.assertTrue((deliv / "02-概念设计" / "分E-R图_purchase.edx").is_file())
             self.assertEqual((deliv / "04-论文与汇报" / "课程论文.pdf").read_bytes(), b"real-course-report-content")
             self.assertTrue((deliv / "04-论文与汇报" / "答辩PPT.pptx").is_file())
@@ -424,8 +442,8 @@ class TestPracticumWorkspace(unittest.TestCase):
             res = _run("init", "--title", "玩具进销存管理系统", "--out", str(ws), "--with-sample", "--json")
             self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
 
-            # First build diagrams + report
-            b1 = _run("build", "--dir", str(ws), "--only", "diagrams", "--json")
+            # First full build establishes build_manifest.json tracking diagrams/tables/sql/ppt/report
+            b1 = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
             self.assertEqual(b1.returncode, 0, b1.stderr or b1.stdout)
             tfd_src = next((ws / "diagrams" / "tfd").glob("tfd_*.svg"))
             dfd_src = ws / "diagrams" / "dfd" / "dfd_l0.svg"
@@ -434,7 +452,7 @@ class TestPracticumWorkspace(unittest.TestCase):
             self.assertTrue(dfd_src.is_file())
             self.assertTrue(er_src.is_file())
 
-            # Seed report/assets with stale short-name TFD and exact-name DFD/ER SVGs
+            # Seed report/assets with stale short-name TFD and exact-name DFD/ER SVGs (untracked)
             assets = ws / "report" / "assets"
             assets.mkdir(parents=True, exist_ok=True)
             tfd_short = assets / f"{'_'.join(tfd_src.stem.split('_')[:2])}.svg"
@@ -451,7 +469,25 @@ class TestPracticumWorkspace(unittest.TestCase):
             stale_assets = (fresh.get("details") or {}).get("stale_assets") or []
             self.assertEqual(len(stale_assets), 3)
 
-            # Build typst stage (or full build) must auto-sync report/assets/
+            # Build typst stage refuses overwriting untracked report/assets/*.svg (P0-01)
+            b2_conflict = _run("build", "--dir", str(ws), "--only", "typst", "--json")
+            self.assertNotEqual(b2_conflict.returncode, 0)
+            self.assertEqual(json.loads(b2_conflict.stdout)["status"], "CONFLICT")
+
+            # Sync initial copies, register them in build_manifest.json, then regenerate diagrams so they become stale
+            tfd_short.write_bytes(tfd_src.read_bytes())
+            (assets / "dfd_l0.svg").write_bytes(dfd_src.read_bytes())
+            (assets / "er_global.svg").write_bytes(er_src.read_bytes())
+            b_reg = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+            self.assertEqual(b_reg.returncode, 0, b_reg.stderr or b_reg.stdout)
+
+            tfd_spec = next((ws / "specs" / "tfd").glob("*.json"))
+            tfd_obj = json.loads(tfd_spec.read_text(encoding="utf-8"))
+            tfd_obj["title"] = tfd_obj.get("title", "") + " v2"
+            tfd_spec.write_text(json.dumps(tfd_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            b_diag2 = _run("build", "--dir", str(ws), "--only", "diagrams", "--json")
+            self.assertEqual(b_diag2.returncode, 0, b_diag2.stderr or b_diag2.stdout)
+
             b2 = _run("build", "--dir", str(ws), "--only", "typst", "--json")
             self.assertEqual(b2.returncode, 0, b2.stderr or b2.stdout)
             self.assertEqual(tfd_short.read_bytes(), tfd_src.read_bytes())
@@ -479,7 +515,7 @@ class TestPracticumWorkspace(unittest.TestCase):
             res = _run("init", "--title", "玩具进销存管理系统", "--out", str(ws), "--with-sample", "--json")
             self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
 
-            b1 = _run("build", "--dir", str(ws), "--only", "diagrams", "--json")
+            b1 = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
             self.assertEqual(b1.returncode, 0, b1.stderr or b1.stdout)
             tfd_src = next((ws / "diagrams" / "tfd").glob("tfd_*.svg"))
             dfd_src = ws / "diagrams" / "dfd" / "dfd_l0.svg"
@@ -508,6 +544,29 @@ class TestPracticumWorkspace(unittest.TestCase):
                 or (shutil.which("typst") and shutil.which("pdftoppm"))
             )
             if has_rasterizer:
+                # v1.2 P0-01: untracked stale PNGs are preserved with CONFLICT
+                b_ppt_conflict = _run("build", "--dir", str(ws), "--only", "ppt", "--json")
+                self.assertNotEqual(b_ppt_conflict.returncode, 0)
+                self.assertEqual(json.loads(b_ppt_conflict.stdout)["status"], "CONFLICT")
+                self.assertEqual(tfd_png.read_bytes(), b"stale-png")
+
+                # Register real PNGs via --only ppt (so diagrams/*.svg mtime stays older), then regenerate diagrams to verify auto-sync
+                if str(Path(__file__).resolve().parent) not in sys.path:
+                    sys.path.insert(0, str(Path(__file__).resolve().parent))
+                from core.builders import rasterize_svg_to_png  # noqa: E402
+                for src_s, dst_p in ((tfd_src, tfd_png), (dfd_src, dfd_png), (er_src, er_png)):
+                    ok_r, info_r = rasterize_svg_to_png(src_s, dst_p)
+                    self.assertTrue(ok_r, info_r)
+                b_reg = _run("build", "--dir", str(ws), "--only", "ppt", "--json")
+                self.assertEqual(b_reg.returncode, 0, b_reg.stderr or b_reg.stdout)
+
+                tfd_spec = next((ws / "specs" / "tfd").glob("*.json"))
+                tfd_obj = json.loads(tfd_spec.read_text(encoding="utf-8"))
+                tfd_obj["title"] = tfd_obj.get("title", "") + " v2"
+                tfd_spec.write_text(json.dumps(tfd_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                b_diag2 = _run("build", "--dir", str(ws), "--only", "diagrams", "--json")
+                self.assertEqual(b_diag2.returncode, 0, b_diag2.stderr or b_diag2.stdout)
+
                 b_ppt = _run("build", "--dir", str(ws), "--only", "ppt", "--json")
                 self.assertEqual(b_ppt.returncode, 0, b_ppt.stderr or b_ppt.stdout)
                 for png in (tfd_png, dfd_png, er_png):

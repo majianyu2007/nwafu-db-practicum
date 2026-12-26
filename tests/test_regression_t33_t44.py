@@ -509,20 +509,22 @@ class TestRegressionT33ToT44(unittest.TestCase):
                     self.assertFalse(can_safely_remove_generated(ws, "ppt/defense.pptx", bm_path))
                     self.assertFalse(can_safely_remove_generated(ws, "report/report.pdf", bm_path))
 
+                    deliv_before = _snapshot_tree_hashes(ws / "交付成品")
                     r_build = _run_py(PRACTICUM, "build", "--dir", str(ws), "--encoding", "both", "--json")
-                    self.assertEqual(r_build.returncode, 0, r_build.stderr or r_build.stdout)
+                    # v1.2 P0-01/P0-02 (T48): missing/corrupt build_manifest.json must fail with CONFLICT
+                    # and NEVER overwrite existing generated files or replace 交付成品/.
+                    self.assertNotEqual(r_build.returncode, 0, r_build.stderr or r_build.stdout)
+                    payload = json.loads(r_build.stdout)
+                    self.assertEqual(payload["status"], "CONFLICT", payload)
 
-                    # ALL historical files must remain preserved on disk byte-for-byte
+                    # ALL historical files and previous 交付成品/ must remain preserved byte-for-byte
                     self.assertTrue(pptx.is_file())
                     self.assertEqual(pptx.read_bytes(), pptx_bytes)
                     self.assertTrue(report_pdf.is_file())
                     self.assertEqual(report_pdf.read_bytes(), pdf_bytes)
                     self.assertEqual(_snapshot_tree_hashes(ws / "sql" / "dist"), sql_dist_before)
-
-                    # None of the skipped stages' historical files may be re-certified into 交付成品/
-                    self.assertFalse((ws / "交付成品" / "04-论文与汇报" / "答辩PPT.pptx").exists())
-                    self.assertFalse((ws / "交付成品" / "04-论文与汇报" / "课程论文.pdf").exists())
-                    self.assertFalse((ws / "交付成品" / "03-Oracle实施").exists())
+                    self.assertEqual(_snapshot_tree_hashes(ws / "交付成品"), deliv_before)
+                    self.assertFalse(list(ws.glob(".staging_*")))
 
 
 if __name__ == "__main__":

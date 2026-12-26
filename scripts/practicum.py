@@ -44,8 +44,11 @@ from core.builders import (  # noqa: E402
     build_sql,
     build_tables,
     build_typst,
+    cleanup_commit_staging,
+    collect_src_hashes,
     commit_deliverables_and_manifest,
     course_defaults,
+    detect_snapshot_conflict_stage,
     is_inside,
     load_practicum_manifest_strict,
     merge_stage_into_existing_manifest,
@@ -69,7 +72,7 @@ from core.checks import (  # noqa: E402
 )
 from core.course_config import load_course_config  # noqa: E402
 from core.io_utils import decode_fs_text, ensure_utf8_stdio, write_text_utf8  # noqa: E402
-from core.status import Status  # noqa: E402
+from core.status import Status, aggregate_status, coerce_status  # noqa: E402
 from core.workspace import WorkspaceBuildLock, WorkspaceLockError, new_build_id  # noqa: E402
 
 ensure_utf8_stdio()
@@ -121,7 +124,7 @@ def _print_dashboard(title: str, ws_dir: Path, stages: list[dict[str, Any]], *, 
     for s in stages:
         st_name = s["status"]
         counts[st_name] = counts.get(st_name, 0) + 1
-    order = ("PASS", "FAIL", "CORRUPT", "MISSING", "MODIFIED", "STALE", "INCOMPLETE", "UNKNOWN", "SKIPPED")
+    order = ("PASS", "CONFLICT", "FAIL", "CORRUPT", "MISSING", "MODIFIED", "STALE", "INCOMPLETE", "UNKNOWN", "SKIPPED")
     parts = ", ".join(
         f"{k}={counts.get(k, 0)}"
         for k in order
@@ -304,6 +307,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         stages: list[dict[str, Any]] = []
         stage_map: dict[str, dict[str, Any]] = {}
         manifest_written = False
+        # P1-05 (T57/T58): Snapshot inputs right after acquiring lock; reject commit if mutated during build.
+        before_snapshot = collect_src_hashes(ws_dir, paths, exclude_auto_synced=True)
 
         for name in selected:
             if name == "diagrams":
@@ -365,42 +370,49 @@ def cmd_build(args: argparse.Namespace) -> int:
                         ppt_cfg=manifest["ppt"],
                     )
                     st = commit.stage
-                    if st["status"] != Status.FAIL.value:
-                        all_for_manifest = stages + [st]
-                        if args.only == "all":
-                            ok_commit, err_msg = commit_deliverables_and_manifest(
-                                commit,
-                                lambda: build_manifest_payload(
-                                    ws_dir,
-                                    paths,
-                                    manifest["oracle"],
-                                    build_id=build_id,
-                                    encoding_mode=encoding_mode,
-                                    stages=all_for_manifest,
-                                    config=cfg,
-                                ),
-                                ws_dir / BUILD_MANIFEST_NAME,
-                            )
-                            if ok_commit:
-                                manifest_written = True
-                            else:
-                                st = stage_result("deliverables", Status.FAIL, err_msg)
+                    if st["status"] not in (Status.FAIL.value, Status.CONFLICT.value):
+                        # P1-05: re-verify input snapshot before committing deliverables/manifest.
+                        after_snapshot = collect_src_hashes(ws_dir, paths, exclude_auto_synced=True)
+                        conflict_st = detect_snapshot_conflict_stage(before_snapshot, after_snapshot)
+                        if conflict_st is not None:
+                            cleanup_commit_staging(commit, ws_dir)
+                            st = conflict_st
                         else:
-                            # --only deliverables: commit swap + refresh deliverables entries in manifest
-                            try:
-                                commit.perform_swap()
-                                merged = merge_stage_into_existing_manifest(
-                                    ws_dir,
-                                    paths,
-                                    manifest["oracle"],
-                                    build_id=build_id,
-                                    stage=st,
+                            all_for_manifest = stages + [st]
+                            if args.only == "all":
+                                ok_commit, err_msg = commit_deliverables_and_manifest(
+                                    commit,
+                                    lambda: build_manifest_payload(
+                                        ws_dir,
+                                        paths,
+                                        manifest["oracle"],
+                                        build_id=build_id,
+                                        encoding_mode=encoding_mode,
+                                        stages=all_for_manifest,
+                                        config=cfg,
+                                    ),
+                                    ws_dir / BUILD_MANIFEST_NAME,
                                 )
-                                manifest_written = merged is not None
-                                commit.finalize_cleanup()
-                            except Exception as exc:
-                                commit.rollback()
-                                st = stage_result("deliverables", Status.FAIL, f"Deliverables commit failed: {exc}")
+                                if ok_commit:
+                                    manifest_written = True
+                                else:
+                                    st = stage_result("deliverables", Status.FAIL, err_msg)
+                            else:
+                                # --only deliverables: commit swap + refresh deliverables entries in manifest
+                                try:
+                                    commit.perform_swap()
+                                    merged = merge_stage_into_existing_manifest(
+                                        ws_dir,
+                                        paths,
+                                        manifest["oracle"],
+                                        build_id=build_id,
+                                        stage=st,
+                                    )
+                                    manifest_written = merged is not None
+                                    commit.finalize_cleanup()
+                                except Exception as exc:
+                                    commit.rollback()
+                                    st = stage_result("deliverables", Status.FAIL, f"Deliverables commit failed: {exc}")
             else:
                 continue
             stages.append(st)
@@ -408,23 +420,39 @@ def cmd_build(args: argparse.Namespace) -> int:
 
         failed_stages = [s["stage"] for s in stages if s["status"] != Status.PASS.value and s["status"] != Status.SKIPPED.value]
         ok = not failed_stages
-        overall = "PASS" if ok else stages[-1]["status"] if len(stages) == 1 else "FAIL"
+        if ok:
+            overall = "PASS"
+        elif len(stages) == 1:
+            overall = stages[-1]["status"]
+        else:
+            overall = aggregate_status([coerce_status(s["status"]) for s in stages]).value
 
         if ok and args.only != "all" and args.only != "deliverables":
-            merged = merge_stage_into_existing_manifest(
-                ws_dir,
-                paths,
-                manifest["oracle"],
-                build_id=build_id,
-                stage=stages[0],
-                encoding_mode=encoding_mode if args.only == "sql" else None,
-            )
-            manifest_written = merged is not None
+            after_snapshot = collect_src_hashes(ws_dir, paths, exclude_auto_synced=True)
+            conflict_st = detect_snapshot_conflict_stage(before_snapshot, after_snapshot)
+            if conflict_st is not None:
+                stages.append(conflict_st)
+                failed_stages = [conflict_st["stage"]]
+                ok = False
+                overall = Status.CONFLICT.value
+            else:
+                merged = merge_stage_into_existing_manifest(
+                    ws_dir,
+                    paths,
+                    manifest["oracle"],
+                    build_id=build_id,
+                    stage=stages[0],
+                    encoding_mode=encoding_mode if args.only == "sql" else None,
+                )
+                manifest_written = merged is not None
 
         if ok:
             record_build_state(ws_dir, ok=True, build_id=build_id, only=args.only)
         else:
-            record_build_state(ws_dir, ok=False, build_id=build_id, only=args.only, failed_stages=failed_stages)
+            err_note = ""
+            if any((s.get("details") or {}).get("reason") == "SOURCE_CHANGED_DURING_BUILD" for s in stages):
+                err_note = "SOURCE_CHANGED_DURING_BUILD"
+            record_build_state(ws_dir, ok=False, build_id=build_id, only=args.only, failed_stages=failed_stages, error=err_note)
 
         return _finish_build(
             args,
@@ -456,17 +484,22 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     profile = args.profile
     strict = bool(args.strict)
+    anonymous = bool(getattr(args, "anonymous", False) or manifest.get("anonymous_submission", False))
     paths = manifest["paths"]
 
     qa_stage = check_qa(ws_dir, paths, strict=strict, profile=profile)
     oracle_stage = check_oracle(ws_dir, paths, strict=strict, profile=profile)
-    ppt_stage = check_ppt(ws_dir, paths, manifest["ppt"], strict=strict, profile=profile, config=cfg)
+    ppt_stage = check_ppt(
+        ws_dir, paths, manifest["ppt"], strict=strict, profile=profile, anonymous=anonymous, config=cfg
+    )
     freshness_stage = check_freshness(ws_dir, paths, config=cfg)
     integrity_stage = check_artifact_integrity_stage(ws_dir, paths, profile=profile, strict=strict)
 
     stages = [qa_stage, oracle_stage, ppt_stage, freshness_stage, integrity_stage]
     if profile == "release":
-        stages.append(check_release_completeness(ws_dir, paths, manifest_res, qa_stage, config=cfg))
+        stages.append(
+            check_release_completeness(ws_dir, paths, manifest_res, qa_stage, anonymous=anonymous, config=cfg)
+        )
 
     overall, ok = compute_check_overall(stages, profile=profile, strict=strict)
 
@@ -532,6 +565,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--dir", required=True, help="Path to the student practicum workspace.")
     p_check.add_argument("--profile", choices=("draft", "release"), default="draft")
     p_check.add_argument("--strict", action="store_true", help="Treat warnings / medium findings / STALE as failures.")
+    p_check.add_argument(
+        "--anonymous",
+        action="store_true",
+        help="Allow anonymous submission (suppress unfilled student/teacher identity placeholder checks).",
+    )
     p_check.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
     p_check.set_defaults(func=cmd_check)
 

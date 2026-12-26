@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,8 +27,8 @@ from .builders import (
     inspect_relations_file,
     is_ppt_png_stale,
     list_json_files,
+    list_recursive_typ_files,
     load_json_strict_file,
-    pick_er_file,
     pick_paper_pdf,
     pick_pptx_file,
     run_cmd,
@@ -36,9 +37,49 @@ from .builders import (
 )
 from .course_config import CourseConfig, load_course_config
 from .integrity import check_artifact_integrity
-from .lifecycle import compute_course_config_sha256, discover_diagram_specs
+from .io_utils import read_text_utf8
+from .lifecycle import (
+    compute_course_config_sha256,
+    discover_diagram_specs,
+    discover_global_er_spec,
+)
 from .manifest import load_manifest_strict, sha256_file
 from .status import Status, aggregate_status, coerce_status
+
+UNFILLED_TEMPLATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("姓名 · 班级 / 学号", re.compile(r"姓名\s*[·•]\s*班级\s*/\s*学号")),
+    ("教师姓名", re.compile(r"教师姓名")),
+    ("模板变量 {{...}}", re.compile(r"\{\{\s*[^{}\n]{1,64}\s*\}\}")),
+    ("占位学号 XXXXXXXX", re.compile(r"\b20\d{0,2}[Xx]{4,}\b|\b[Xx]{6,}\b")),
+)
+
+
+def scan_typst_unfilled_templates(ws_root: Path, paths: dict[str, str]) -> list[str]:
+    """Scan ``report/**/*.typ`` (excluding generated ``tables_dir``) for unfilled template placeholders."""
+    root = ws_root.resolve()
+    tables_dir = root / paths["tables_dir"]
+    diagrams_dir = root / paths["diagrams_dir"]
+    deliv_dir = root / paths["deliverables_dir"]
+    typ_files = list_recursive_typ_files(
+        root / paths["report_dir"],
+        exclude_dirs=(tables_dir, diagrams_dir, deliv_dir),
+    )
+    hits: list[str] = []
+    for typ_fp in typ_files:
+        try:
+            text = read_text_utf8(typ_fp, errors="replace")
+        except OSError:
+            continue
+        rel = typ_fp.resolve().relative_to(root).as_posix()
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                continue
+            for label, pat in UNFILLED_TEMPLATE_PATTERNS:
+                m = pat.search(line)
+                if m:
+                    hits.append(f"{rel}:{lineno}: unfilled template field '{label}' ({m.group(0)!r})")
+    return hits
 
 
 def check_freshness(
@@ -305,9 +346,8 @@ def check_qa(
     deck_state, deck_res = inspect_deck_file(deck_path)
     facts_path = ws_root / paths["facts_file"]
     facts_state, facts_res = inspect_facts_file(facts_path)
-    er_file = pick_er_file(er_dir)
-    if er_file is None and diag_specs.er.uses_external_bundle:
-        er_file = diag_specs.er.external_bundle
+    er_sel = discover_global_er_spec(ws_root, diag_specs.er)
+    er_file = er_sel.path
     practicum_path = ws_root / MANIFEST_NAME
 
     pre_errors: list[str] = []
@@ -577,6 +617,7 @@ def check_ppt(
     *,
     strict: bool,
     profile: str,
+    anonymous: bool = False,
     config: CourseConfig | None = None,
 ) -> dict[str, Any]:
     if not PPT_AUDIT_SCRIPT.is_file():
@@ -598,10 +639,14 @@ def check_ppt(
         str(pptx_file),
         "--expected-minutes",
         expected_minutes,
+        "--profile",
+        profile,
         "--fail-on",
         fail_on,
         "--json",
     ]
+    if anonymous:
+        cmd.append("--anonymous")
     proc = run_cmd(cmd)
     parsed = None
     try:
@@ -648,13 +693,15 @@ def check_release_completeness(
     manifest_res: Any,
     qa_stage: dict[str, Any],
     *,
+    anonymous: bool = False,
     config: CourseConfig | None = None,
 ) -> dict[str, Any]:
-    """Verify full deliverable completeness and required tools for ``--profile release``."""
+    """Verify full deliverable completeness, global E-R delivery, unfilled templates, and required tools."""
     ws_root = ws_dir.resolve()
     cfg = config if config is not None else load_course_config()
     req_dfd = cfg.dfd_levels
     missing: list[str] = []
+    unfilled_fields: list[str] = []
 
     diag_specs = discover_diagram_specs(ws_root, paths)
     if manifest_res.status != "READY":
@@ -667,8 +714,9 @@ def check_release_completeness(
     dd_state, _ = inspect_dd_file(ws_root / paths["dd_file"])
     if dd_state != "READY":
         missing.append(paths["dd_file"])
-    if not diag_specs.er.has_specs:
-        missing.append(f"{paths['er_dir']}/*.json (E-R)")
+    global_er_sel = discover_global_er_spec(ws_root, diag_specs.er)
+    if not diag_specs.er.has_specs or global_er_sel.path is None:
+        missing.append(f"{paths['er_dir']}/*.json (global E-R)")
     rel_state, _ = inspect_relations_file(ws_root / paths["relations_file"])
     if rel_state != "READY":
         missing.append(paths["relations_file"])
@@ -687,20 +735,38 @@ def check_release_completeness(
     deliv_root = ws_root / paths["deliverables_dir"]
     if not deliv_root.is_dir() or not (deliv_root / "01-需求分析").is_dir():
         missing.append(f"{paths['deliverables_dir']}/ (run build)")
+    # P1-04 / T52: global E-R deliverable must exist in release mode.
+    global_er_deliv = deliv_root / "02-概念设计" / "全局E-R图.edx"
+    if not global_er_deliv.is_file():
+        missing.append(f"{paths['deliverables_dir']}/02-概念设计/全局E-R图.edx")
 
+    # P2-09 / T67 & T68: block unfilled template fields in report/**/*.typ unless anonymous.
+    if not anonymous:
+        unfilled_fields = scan_typst_unfilled_templates(ws_root, paths)
+
+    if unfilled_fields:
+        out_lines = [f"- {m}" for m in missing] + [f"- UNFILLED_TEMPLATE: {u}" for u in unfilled_fields]
+        return stage_result(
+            "release",
+            Status.FAIL,
+            f"Release blocked: {len(unfilled_fields)} unfilled template field(s) in report/"
+            + (f" and {len(missing)} missing item(s)" if missing else ""),
+            details={"missing": missing, "unfilled_fields": unfilled_fields, "anonymous": anonymous},
+            output=trim_output("\n".join(out_lines), max_lines=20),
+        )
     if missing:
         return stage_result(
             "release",
             Status.INCOMPLETE,
             f"Release incomplete: {len(missing)} required item(s) or tool(s) missing",
-            details={"missing": missing},
+            details={"missing": missing, "unfilled_fields": [], "anonymous": anonymous},
             output="\n".join(f"- {m}" for m in missing),
         )
     return stage_result(
         "release",
         Status.PASS,
         "All required release deliverables and tools are present",
-        details={"missing": []},
+        details={"missing": [], "unfilled_fields": [], "anonymous": anonymous, "global_er": global_er_sel.rel_path},
     )
 
 
@@ -736,7 +802,7 @@ def compute_check_overall(
         return agg.value, False
 
     # Draft profile
-    severe_hard = {Status.CORRUPT, Status.FAIL, Status.MISSING, Status.MODIFIED}
+    severe_hard = {Status.CORRUPT, Status.CONFLICT, Status.FAIL, Status.MISSING, Status.MODIFIED}
     present_severe = status_set & severe_hard
     if present_severe:
         return aggregate_status(present_severe).value, False
