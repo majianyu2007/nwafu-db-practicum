@@ -12,7 +12,12 @@ from typing import Any
 
 from .manifest import ManifestLoadResult, load_manifest_strict, sha256_file
 from .status import Status, aggregate_status
-from .workspace import MANAGED_MARKER, WorkspaceSecurityError, ensure_within_workspace
+from .workspace import (
+    MANAGED_MARKER,
+    WorkspaceSecurityError,
+    ensure_within_workspace,
+    normalize_rel_path,
+)
 
 REQUIRED_RELEASE_SUBDIRS: tuple[str, ...] = (
     "01-需求分析",
@@ -99,7 +104,7 @@ def _collect_entries(data: Mapping[str, Any]) -> list[dict[str, Any]]:
         for item in dist_files:
             if not isinstance(item, dict) or not item.get("path"):
                 continue
-            rel = Path(str(item["path"])).as_posix().lstrip("./")
+            rel = normalize_rel_path(str(item["path"]))
             entry = dict(item)
             entry["path"] = rel
             merged[rel] = entry
@@ -107,7 +112,7 @@ def _collect_entries(data: Mapping[str, Any]) -> list[dict[str, Any]]:
         for key, item in dist_files.items():
             if not isinstance(item, dict):
                 continue
-            rel = Path(str(key)).as_posix().lstrip("./")
+            rel = normalize_rel_path(str(key))
             entry = dict(item)
             entry["path"] = rel
             merged[rel] = entry
@@ -117,7 +122,7 @@ def _collect_entries(data: Mapping[str, Any]) -> list[dict[str, Any]]:
         for item in artifacts:
             if not isinstance(item, dict) or not item.get("path"):
                 continue
-            rel = Path(str(item["path"])).as_posix().lstrip("./")
+            rel = normalize_rel_path(str(item["path"]))
             if rel in merged:
                 merged[rel].update(item)
                 merged[rel]["path"] = rel
@@ -209,11 +214,11 @@ def _check_sql_dist_unregistered(
     dist_files = sm_data.get("dist_files")
     if isinstance(dist_files, dict):
         for key in dist_files:
-            registered_sql.add(Path(str(key)).as_posix().lstrip("./"))
+            registered_sql.add(normalize_rel_path(str(key)))
     elif isinstance(dist_files, list):
         for item in dist_files:
             if isinstance(item, dict) and item.get("path"):
-                registered_sql.add(Path(str(item["path"])).as_posix().lstrip("./"))
+                registered_sql.add(normalize_rel_path(str(item["path"])))
 
     sql_dist_rel = sql_dist_path.resolve().relative_to(root).as_posix().rstrip("/")
     actual_sql: set[str] = set()
@@ -334,7 +339,7 @@ def check_artifact_integrity(
         if producer and isinstance(inputs, list) and inputs and origin != "imported":
             stale_found = False
             for inp in inputs:
-                inp_rel = Path(str(inp)).as_posix().lstrip("./")
+                inp_rel = normalize_rel_path(str(inp))
                 try:
                     inp_fp = ensure_within_workspace(inp_rel, root, allow_root=False)
                 except WorkspaceSecurityError as exc:
@@ -442,7 +447,7 @@ def check_artifact_integrity(
             else:
                 for sub_name in REQUIRED_RELEASE_SUBDIRS:
                     sub_dir = deliv_path / sub_name
-                    rel_sub = f"{Path(str(deliv_arg)).as_posix().rstrip('/')}/{sub_name}"
+                    rel_sub = f"{normalize_rel_path(str(deliv_arg)).rstrip('/')}/{sub_name}"
                     if not sub_dir.is_dir():
                         issue = IntegrityIssue(
                             Status.INCOMPLETE,

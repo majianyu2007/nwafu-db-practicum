@@ -18,11 +18,13 @@ class Status(str, Enum):
     MISSING = "MISSING"
     CORRUPT = "CORRUPT"
     MODIFIED = "MODIFIED"
+    CONFLICT = "CONFLICT"
 
 
 # Precedence order from most severe blocking failure to benign outcome.
 _SEVERITY_ORDER: tuple[Status, ...] = (
     Status.CORRUPT,
+    Status.CONFLICT,
     Status.FAIL,
     Status.MISSING,
     Status.MODIFIED,
@@ -39,6 +41,7 @@ HARD_FAILURE_STATUSES: frozenset[Status] = frozenset(
         Status.CORRUPT,
         Status.MODIFIED,
         Status.INCOMPLETE,
+        Status.CONFLICT,
     }
 )
 
@@ -78,7 +81,7 @@ def aggregate_status(
 
     Rules:
     - Empty input returns UNKNOWN (never PASS).
-    - Any status in {CORRUPT, FAIL, MISSING, MODIFIED, INCOMPLETE, STALE} blocks PASS
+    - Any status in {CORRUPT, CONFLICT, FAIL, MISSING, MODIFIED, INCOMPLETE, STALE} blocks PASS
       and returns the highest-severity status found.
     - Any UNKNOWN returns UNKNOWN (or FAIL when ``fail_on_unknown=True``).
     - All SKIPPED returns SKIPPED (or PASS only if ``allow_all_skipped_pass=True``).

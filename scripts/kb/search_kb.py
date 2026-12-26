@@ -338,7 +338,9 @@ def _decode_fs_text(value: str) -> str:
 
 def _resolve_fs_path(root: Path, rel: str) -> Path:
     """Join relative UTF-8 path onto root safely even when fsencoding is ASCII."""
-    clean = rel.replace("\\", "/").lstrip("./")
+    clean = rel.replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
     if os.name != "nt":
         try:
             fs_enc = sys.getfilesystemencoding() or "utf-8"
@@ -1250,7 +1252,9 @@ def read_line_range(root: Path, spec: str, max_chars: int = 3000) -> dict[str, A
     m = RE_READ_SPEC.match(spec.strip())
     if not m:
         raise ValueError(f"Invalid --read spec '{spec}'. Expected <relpath:Lstart-Lend>.")
-    rel_raw = m.group(1).replace("\\", "/").lstrip("./")
+    rel_raw = m.group(1).replace("\\", "/")
+    while rel_raw.startswith("./"):
+        rel_raw = rel_raw[2:]
     lstart = int(m.group(2))
     lend = int(m.group(3)) if m.group(3) else lstart
     if lstart < 1 or lend < lstart:

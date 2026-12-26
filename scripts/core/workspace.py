@@ -42,6 +42,27 @@ def _is_relative_to(child: Path, parent: Path) -> bool:
         return False
 
 
+def normalize_rel_path(path: str | Path) -> str:
+    """Normalize a path to POSIX separators while stripping only literal leading ``./``.
+
+    NEVER uses ``str.lstrip("./")``, which corrupts hidden directories such as
+    ``.ppt/``, ``.assets/``, and ``.config/``.
+    """
+    raw = str(path).replace("\\", "/")
+    if not raw:
+        return ""
+    is_abs = raw.startswith("/")
+    s = raw
+    while s.startswith("./"):
+        s = s[2:]
+    if s == ".":
+        return ""
+    parts = [part for part in s.split("/") if part not in ("", ".")]
+    if is_abs:
+        return "/" + "/".join(parts)
+    return "/".join(parts)
+
+
 def is_within_workspace(path: str | Path, ws_root: str | Path) -> bool:
     """Return True if ``path`` safely resolves inside ``ws_root``."""
     try:
@@ -110,7 +131,7 @@ def write_managed_marker(
         for k, v in meta.items():
             payload[str(k)] = v
     if files is not None:
-        normalized = sorted({Path(p).as_posix().lstrip("./") for p in files if str(p).strip()})
+        normalized = sorted({normalize_rel_path(p) for p in files if normalize_rel_path(p)})
         payload["managed_files"] = normalized
 
     marker_path = target_dir / MANAGED_MARKER
@@ -144,7 +165,8 @@ def has_managed_marker(dir_path: str | Path) -> bool:
 def find_unmanaged_entries(dir_path: str | Path) -> list[str]:
     """Return relative POSIX paths of entries inside ``dir_path`` not owned by the tool.
 
-    - If ``dir_path`` lacks a valid marker, every entry inside it is considered unmanaged.
+    - If ``dir_path`` lacks a valid marker OR the marker lacks a ``managed_files`` list,
+      every non-marker entry inside it is considered unmanaged (never returns ``[]``).
     - If the marker defines ``managed_files``, any file or symlink not in that list
       (and any empty directory not implied by that list) is considered unmanaged.
     """
@@ -152,27 +174,33 @@ def find_unmanaged_entries(dir_path: str | Path) -> list[str]:
     if not root.is_dir():
         return []
     marker = read_managed_marker(root)
-    if marker is None:
-        return sorted(
-            p.relative_to(root).as_posix()
-            for p in root.rglob("*")
-            if p.name != MANAGED_MARKER
-        )
-
-    managed_list = marker.get("managed_files")
+    managed_list = marker.get("managed_files") if marker is not None else None
     if not isinstance(managed_list, list):
-        return []
+        unmanaged_all: list[str] = []
+        for entry in sorted(root.rglob("*")):
+            rel = normalize_rel_path(entry.relative_to(root).as_posix())
+            if rel == MANAGED_MARKER:
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                unmanaged_all.append(rel + "/")
+            else:
+                unmanaged_all.append(rel)
+        return unmanaged_all
 
-    managed_files = {Path(str(item)).as_posix().lstrip("./") for item in managed_list if str(item).strip()}
+    managed_files = {
+        normalize_rel_path(str(item))
+        for item in managed_list
+        if normalize_rel_path(str(item))
+    }
     managed_dirs: set[str] = set()
     for rel in managed_files:
-        parts = Path(rel).parts
+        parts = rel.split("/")
         for i in range(1, len(parts)):
-            managed_dirs.add(Path(*parts[:i]).as_posix())
+            managed_dirs.add("/".join(parts[:i]))
 
     unmanaged: list[str] = []
     for entry in sorted(root.rglob("*")):
-        rel = entry.relative_to(root).as_posix()
+        rel = normalize_rel_path(entry.relative_to(root).as_posix())
         if rel == MANAGED_MARKER:
             continue
         if entry.is_dir() and not entry.is_symlink():

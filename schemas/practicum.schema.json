@@ -21,6 +21,9 @@
     "sample_seeded": {
       "type": "boolean"
     },
+    "anonymous_submission": {
+      "type": "boolean"
+    },
     "paths": {
       "type": "object",
       "required": ["tfd_dir", "dfd_dir", "er_dir", "dd_file", "relations_file"],

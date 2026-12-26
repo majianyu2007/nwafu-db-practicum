@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://nwafu-db-practicum.local/schemas/build-manifest.schema.json",
   "title": "NWAFU Practicum Build / SQL Manifest",
-  "description": "Schema for sql_manifest.json or build_manifest.json tracking build identity, provenance, encoding mode, and SHA-256 hashes.",
+  "description": "Schema for sql_manifest.json or build_manifest.json tracking build identity, provenance (including indirect image/subchapter dependencies and hidden dot-directories like .ppt/ or .assets/), encoding mode, and SHA-256 hashes.",
   "type": "object",
   "required": ["encoding_mode", "src_hashes", "dist_files"],
   "properties": {

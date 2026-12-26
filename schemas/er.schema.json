@@ -10,6 +10,7 @@
       "required": ["pages"],
       "properties": {
         "title": { "type": "string" },
+        "role": { "type": "string", "enum": ["global", "local"] },
         "pages": {
           "type": "array",
           "minItems": 1,
@@ -85,6 +86,7 @@
       "properties": {
         "title": { "type": "string" },
         "page_name": { "type": "string" },
+        "role": { "type": "string", "enum": ["global", "local"] },
         "show_attributes": { "type": "boolean" },
         "entities": {
           "type": "array",

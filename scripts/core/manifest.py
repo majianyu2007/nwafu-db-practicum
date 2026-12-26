@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .status import Status
+from .workspace import normalize_rel_path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_SCHEMA_PATH = REPO_ROOT / "schemas" / "build-manifest.schema.json"
@@ -198,7 +199,7 @@ def build_artifact_entry(
 ) -> dict[str, Any]:
     """Construct a manifest artifact record with SHA-256, size, and input provenance."""
     root = Path(ws_root).expanduser().resolve()
-    rel = Path(rel_path).as_posix().lstrip("./")
+    rel = normalize_rel_path(rel_path)
     fp = (root / rel).resolve()
     entry: dict[str, Any] = {
         "path": rel,
@@ -216,7 +217,7 @@ def build_artifact_entry(
         norm_inputs: list[str] = []
         input_hashes: dict[str, str] = {}
         for item in inputs:
-            inp_rel = Path(item).as_posix().lstrip("./")
+            inp_rel = normalize_rel_path(item)
             norm_inputs.append(inp_rel)
             inp_fp = root / inp_rel
             if inp_fp.is_file():

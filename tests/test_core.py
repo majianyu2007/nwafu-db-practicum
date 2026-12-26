@@ -21,20 +21,28 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from core import (
+    HARD_FAILURE_STATUSES,
     MANAGED_MARKER,
+    NON_PASS_STATUSES,
     REQUIRED_RELEASE_SUBDIRS,
     Status,
     WorkspaceBuildLock,
     WorkspaceLockError,
     WorkspaceSecurityError,
     aggregate_status,
+    assess_remove,
+    assess_replace_directory,
+    assess_write,
     build_artifact_entry,
     check_artifact_integrity,
     coerce_status,
     compute_course_config_sha256,
     discover_diagram_specs,
+    discover_global_er_spec,
     ensure_utf8_stdio,
     ensure_within_workspace,
+    extract_ppt_image_deps,
+    extract_typst_deps,
     find_unmanaged_entries,
     has_managed_marker,
     is_blocking,
@@ -44,14 +52,17 @@ from core import (
     load_manifest_strict,
     make_staging_dir,
     new_build_id,
+    normalize_rel_path,
     parse_course_yaml,
     read_text_utf8,
+    resolve_delivery_artifacts,
     resolve_stage_delivery_decision,
     run_utf8_subprocess,
     safe_remove_generated_for_stage,
     safe_rmtree,
     save_manifest_atomic,
     sha256_file,
+    validate_manifest_data,
     write_managed_marker,
     write_text_utf8,
     can_safely_remove_generated,
@@ -91,8 +102,11 @@ class TestStatus(unittest.TestCase):
             "MISSING",
             "CORRUPT",
             "MODIFIED",
+            "CONFLICT",
         }
         self.assertEqual({s.value for s in Status}, expected)
+        self.assertIn(Status.CONFLICT, HARD_FAILURE_STATUSES)
+        self.assertIn(Status.CONFLICT, NON_PASS_STATUSES)
 
     def test_aggregate_never_masks_failures_or_unknowns(self) -> None:
         self.assertEqual(aggregate_status([]), Status.UNKNOWN)
@@ -107,6 +121,7 @@ class TestStatus(unittest.TestCase):
             Status.MISSING,
             Status.CORRUPT,
             Status.MODIFIED,
+            Status.CONFLICT,
         ):
             agg = aggregate_status([Status.PASS, bad, Status.SKIPPED])
             self.assertNotEqual(agg, Status.PASS, f"{bad} must not aggregate to PASS")
@@ -115,8 +130,10 @@ class TestStatus(unittest.TestCase):
 
     def test_severity_precedence_and_coerce(self) -> None:
         self.assertEqual(aggregate_status([Status.STALE, Status.MISSING, Status.CORRUPT]), Status.CORRUPT)
+        self.assertEqual(aggregate_status([Status.FAIL, Status.CONFLICT, Status.MODIFIED]), Status.CONFLICT)
         self.assertEqual(aggregate_status([Status.UNKNOWN], fail_on_unknown=True), Status.FAIL)
         self.assertEqual(coerce_status("pass"), Status.PASS)
+        self.assertEqual(coerce_status("conflict"), Status.CONFLICT)
         with self.assertRaises(ValueError):
             coerce_status("TOTALLY_FAKE")
 
@@ -284,14 +301,52 @@ class TestWorkspace(unittest.TestCase):
                 safe_rmtree(deliv, ws, preserve_unmanaged=True)
             self.assertTrue((deliv / "handcrafted.txt").exists())
 
-            # 3) Clean managed staging dir removes cleanly.
+            # 3) Staging dir without managed_files refuses deletion; once registered removes cleanly.
             bid = new_build_id()
             staging = make_staging_dir(ws, ".staging_", bid, ws_root=ws)
             (staging / "artifact.txt").write_text("ok", encoding="utf-8")
             self.assertTrue(has_managed_marker(staging))
+            self.assertEqual(find_unmanaged_entries(staging), ["artifact.txt"])
+            with self.assertRaises(WorkspaceSecurityError):
+                safe_rmtree(staging, ws, preserve_unmanaged=True)
+            write_managed_marker(staging, {"role": "staging", "build_id": bid}, files=["artifact.txt"])
+            self.assertEqual(find_unmanaged_entries(staging), [])
             self.assertTrue(safe_rmtree(staging, ws))
             self.assertFalse(staging.exists())
             self.assertNotEqual(new_build_id(), new_build_id())
+
+    def test_normalize_rel_path_preserves_hidden_dirs(self) -> None:
+        self.assertEqual(normalize_rel_path("./.ppt/cache.png"), ".ppt/cache.png")
+        self.assertEqual(normalize_rel_path(".ppt/cache.png"), ".ppt/cache.png")
+        self.assertEqual(normalize_rel_path("././.assets//logo.svg"), ".assets/logo.svg")
+        self.assertEqual(normalize_rel_path(".config/app.json"), ".config/app.json")
+        self.assertEqual(normalize_rel_path("a\\b\\./c.txt"), "a/b/c.txt")
+        self.assertEqual(normalize_rel_path("./"), "")
+        self.assertEqual(normalize_rel_path("."), "")
+        self.assertEqual(normalize_rel_path(""), "")
+        self.assertEqual(normalize_rel_path("../escape.txt"), "../escape.txt")
+        self.assertEqual(normalize_rel_path(".hidden"), ".hidden")
+
+    def test_find_unmanaged_entries_without_managed_files_never_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            d = ws / "交付成品"
+            (d / "01-需求分析").mkdir(parents=True)
+            (d / "01-需求分析" / "用户笔记.txt").write_text("keep", encoding="utf-8")
+            (d / ".assets").mkdir()
+            (d / ".assets" / "logo.png").write_bytes(b"png")
+
+            for meta in (
+                {"role": "deliverables"},
+                {"role": "deliverables", "managed_files": None},
+                {"role": "deliverables", "managed_files": "not-a-list"},
+                {"role": "deliverables", "managed_files": {}},
+            ):
+                write_managed_marker(d, meta)
+                unmanaged = find_unmanaged_entries(d)
+                self.assertIn("01-需求分析/用户笔记.txt", unmanaged)
+                self.assertIn(".assets/logo.png", unmanaged)
+                self.assertNotIn(MANAGED_MARKER, unmanaged)
 
     def test_build_lock_contention_timeout_and_stale_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -646,6 +701,384 @@ class TestLifecycle(unittest.TestCase):
         digest = compute_course_config_sha256()
         self.assertEqual(len(digest), 64)
         self.assertEqual(digest, sha256_file(load_course_config().source_path))
+
+    def test_assess_write_protection_rules_t45_t49(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            mp = ws / "build_manifest.json"
+            rel = ".ppt/cache/slide1.png"
+            target = ws / rel
+
+            # Missing target -> allowed
+            dec_missing = assess_write(ws, "./.ppt/cache/slide1.png", None)
+            self.assertTrue(dec_missing.allowed)
+            self.assertEqual(dec_missing.status, Status.PASS)
+            self.assertEqual(dec_missing.reason, "target_missing")
+            self.assertEqual(dec_missing.path, ".ppt/cache/slide1.png")
+
+            # Existing file with missing/corrupt manifest -> CONFLICT
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"v1")
+            dec_no_manifest = assess_write(ws, rel, None)
+            self.assertFalse(dec_no_manifest.allowed)
+            self.assertEqual(dec_no_manifest.status, Status.CONFLICT)
+            self.assertEqual(dec_no_manifest.reason, "untracked_existing_file")
+
+            mp.write_text("{bad json", encoding="utf-8")
+            dec_bad_manifest = assess_write(ws, rel, mp)
+            self.assertFalse(dec_bad_manifest.allowed)
+            self.assertEqual(dec_bad_manifest.status, Status.CONFLICT)
+            self.assertEqual(dec_bad_manifest.reason, "untracked_existing_file")
+
+            # Existing file untracked in valid manifest -> CONFLICT
+            self._make_manifest(ws, [])
+            dec_untracked = assess_write(ws, rel, mp)
+            self.assertFalse(dec_untracked.allowed)
+            self.assertEqual(dec_untracked.status, Status.CONFLICT)
+            self.assertEqual(dec_untracked.reason, "untracked_existing_file")
+
+            # Unchanged generated file -> allowed
+            entry = {
+                "path": rel,
+                "encoding": "utf-8",
+                "sha256": sha256_file(target),
+                "origin": "generated",
+            }
+            self._make_manifest(ws, [entry])
+            dec_unchanged = assess_write(ws, rel, mp)
+            self.assertTrue(dec_unchanged.allowed)
+            self.assertEqual(dec_unchanged.status, Status.PASS)
+            self.assertEqual(dec_unchanged.reason, "unchanged_generated")
+
+            # User-modified generated file -> CONFLICT
+            target.write_bytes(b"user-edited")
+            dec_modified = assess_write(ws, rel, mp)
+            self.assertFalse(dec_modified.allowed)
+            self.assertEqual(dec_modified.status, Status.CONFLICT)
+            self.assertEqual(dec_modified.reason, "user_modified_generated")
+
+            # Imported file -> CONFLICT even when hash matches
+            entry_imp = {
+                "path": rel,
+                "encoding": "utf-8",
+                "sha256": sha256_file(target),
+                "origin": "imported",
+            }
+            self._make_manifest(ws, [entry_imp])
+            dec_imp = assess_write(ws, rel, mp)
+            self.assertFalse(dec_imp.allowed)
+            self.assertEqual(dec_imp.status, Status.CONFLICT)
+            self.assertEqual(dec_imp.reason, "imported_protected")
+
+    def test_assess_remove_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            src = ws / "specs" / "a.json"
+            out = ws / "diagrams" / "a.svg"
+            src.parent.mkdir(parents=True)
+            out.parent.mkdir(parents=True)
+            src.write_text("{}", encoding="utf-8")
+            out.write_text("<svg/>", encoding="utf-8")
+            mp = self._make_manifest(
+                ws,
+                [{
+                    "path": "diagrams/a.svg",
+                    "encoding": "utf-8",
+                    "sha256": sha256_file(out),
+                    "origin": "generated",
+                    "inputs": ["specs/a.json"],
+                }],
+            )
+            self.assertFalse(assess_remove(ws, "diagrams/a.svg", mp, deleted_inputs=["specs/a.json"]).allowed)
+            src.unlink()
+            dec = assess_remove(ws, "diagrams/a.svg", mp, deleted_inputs=["specs/a.json"])
+            self.assertTrue(dec.allowed)
+            self.assertEqual(dec.code, "SAFE_TO_REMOVE")
+
+    def test_assess_replace_directory_t46_t47_t48(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            deliv = ws / "交付成品"
+            mp = ws / "build_manifest.json"
+
+            # Missing directory -> allowed
+            self.assertTrue(assess_replace_directory(ws, "交付成品", None).allowed)
+
+            # Empty (or marker-only) directory -> allowed
+            deliv.mkdir()
+            write_managed_marker(deliv, {"role": "deliverables"})
+            self.assertTrue(assess_replace_directory(ws, deliv, None).allowed)
+
+            # Populate deliverable file
+            pptx = deliv / "04-论文与汇报" / "答辩PPT.pptx"
+            pptx.parent.mkdir(parents=True)
+            pptx.write_bytes(b"gen-pptx")
+
+            # T48: non-empty with missing/invalid manifest -> CONFLICT listing all unknown files
+            dec_no_m = assess_replace_directory(ws, "交付成品", None)
+            self.assertFalse(dec_no_m.allowed)
+            self.assertEqual(dec_no_m.status, Status.CONFLICT)
+            self.assertEqual(dec_no_m.untracked_files, ["交付成品/04-论文与汇报/答辩PPT.pptx"])
+
+            mp.write_text("{corrupt", encoding="utf-8")
+            dec_bad_m = assess_replace_directory(ws, "交付成品", mp)
+            self.assertFalse(dec_bad_m.allowed)
+            self.assertEqual(dec_bad_m.status, Status.CONFLICT)
+            self.assertEqual(dec_bad_m.untracked_files, ["交付成品/04-论文与汇报/答辩PPT.pptx"])
+
+            # Clean matching manifest -> allowed
+            self._make_manifest(
+                ws,
+                [{
+                    "path": "交付成品/04-论文与汇报/答辩PPT.pptx",
+                    "encoding": "utf-8",
+                    "sha256": sha256_file(pptx),
+                    "origin": "generated",
+                }],
+            )
+            dec_ok = assess_replace_directory(ws, "交付成品", mp)
+            self.assertTrue(dec_ok.allowed)
+            self.assertEqual(dec_ok.status, Status.PASS)
+
+            # T47: extra user file (D - M) -> CONFLICT
+            notes = deliv / "笔记.txt"
+            notes.write_text("my notes", encoding="utf-8")
+            dec_extra = assess_replace_directory(ws, "交付成品", mp)
+            self.assertFalse(dec_extra.allowed)
+            self.assertEqual(dec_extra.status, Status.CONFLICT)
+            self.assertEqual(dec_extra.extra_files, ["交付成品/笔记.txt"])
+            self.assertEqual(dec_extra.modified_files, [])
+            notes.unlink()
+
+            # T46: user modified delivered file -> CONFLICT
+            pptx.write_bytes(b"user-modified-pptx")
+            dec_mod = assess_replace_directory(ws, "交付成品", mp)
+            self.assertFalse(dec_mod.allowed)
+            self.assertEqual(dec_mod.status, Status.CONFLICT)
+            self.assertEqual(dec_mod.modified_files, ["交付成品/04-论文与汇报/答辩PPT.pptx"])
+            self.assertEqual(dec_mod.extra_files, [])
+
+    def test_resolve_delivery_artifacts_t50(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            mp = self._make_manifest(
+                ws,
+                [
+                    {
+                        "path": "diagrams/er/old.svg",
+                        "encoding": "utf-8",
+                        "sha256": "0" * 64,
+                        "stage": "er",
+                        "origin": "generated",
+                    },
+                    {
+                        "path": "sql/dist/01_ddl.sql",
+                        "encoding": "utf-8",
+                        "sha256": "1" * 64,
+                        "stage": "sql",
+                        "origin": "generated",
+                    },
+                ],
+            )
+            # PASS -> only fresh_paths (preserves .assets/ hidden path)
+            self.assertEqual(
+                resolve_delivery_artifacts(ws, mp, "er", Status.PASS, ["./.assets/er.svg", ".assets/er.svg"]),
+                [".assets/er.svg"],
+            )
+            # SKIPPED with imported_paths -> imported
+            self.assertEqual(
+                resolve_delivery_artifacts(
+                    ws, mp, "er", Status.SKIPPED, [], imported_paths=["imports/er.svg"]
+                ),
+                ["imports/er.svg"],
+            )
+            # SKIPPED without imported_paths -> NEVER reuse historical generated output
+            self.assertEqual(
+                resolve_delivery_artifacts(ws, mp, "er", Status.SKIPPED, []),
+                [],
+            )
+            # Local refresh (--only deliverables) -> only prev_manifest entries for that stage
+            self.assertEqual(
+                resolve_delivery_artifacts(ws, mp, "er", "LOCAL_REFRESH", []),
+                ["diagrams/er/old.svg"],
+            )
+            self.assertEqual(
+                resolve_delivery_artifacts(ws, mp, "er", None, []),
+                ["diagrams/er/old.svg"],
+            )
+            # Failure statuses -> []
+            for bad in (Status.FAIL, Status.CONFLICT, Status.STALE, Status.CORRUPT):
+                self.assertEqual(
+                    resolve_delivery_artifacts(ws, mp, "er", bad, ["diagrams/er/fresh.svg"]),
+                    [],
+                )
+
+    def test_discover_global_er_spec_precedence_t51_t53(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            er_dir = ws / "specs" / "er"
+            er_dir.mkdir(parents=True)
+
+            # Empty
+            self.assertIsNone(discover_global_er_spec(ws, []).path)
+
+            # Tier 4: 00_overview.json + er_local_*.json -> 00_overview.json
+            overview = er_dir / "00_overview.json"
+            loc1 = er_dir / "er_local_purchase.json"
+            loc2 = er_dir / "er_local_sale.json"
+            overview.write_text('{"entities": []}', encoding="utf-8")
+            loc1.write_text('{"entities": []}', encoding="utf-8")
+            loc2.write_text('{"entities": []}', encoding="utf-8")
+            sel4 = discover_global_er_spec(ws, discover_diagram_specs(ws).er)
+            self.assertEqual(sel4.rel_path, "specs/er/00_overview.json")
+            self.assertEqual(sel4.source, "non_local_with_locals")
+
+            # Tier 2: er_global.json beats 00_overview.json
+            global_f = er_dir / "er_global.json"
+            global_f.write_text('{"entities": []}', encoding="utf-8")
+            sel2 = discover_global_er_spec(ws, discover_diagram_specs(ws))
+            self.assertEqual(sel2.rel_path, "specs/er/er_global.json")
+            self.assertEqual(sel2.source, "global_filename")
+
+            # Tier 1: explicit role="global" beats er_global.json
+            overview.write_text('{"role": "global", "entities": []}', encoding="utf-8")
+            sel1 = discover_global_er_spec(ws, [overview, global_f, loc1])
+            self.assertEqual(sel1.rel_path, "specs/er/00_overview.json")
+            self.assertEqual(sel1.source, "explicit_role")
+
+            # Tier 3: single file / bundle
+            sel3_single = discover_global_er_spec(ws, [loc1])
+            self.assertEqual(sel3_single.rel_path, "specs/er/er_local_purchase.json")
+            self.assertEqual(sel3_single.source, "single_or_bundle")
+
+            bundle = ws / "specs" / "er_bundle.json"
+            bundle.write_text('{"pages": [{}]}', encoding="utf-8")
+            sel3_bundle = discover_global_er_spec(ws, [bundle, loc1, loc2])
+            self.assertEqual(sel3_bundle.rel_path, "specs/er_bundle.json")
+            self.assertEqual(sel3_bundle.source, "single_or_bundle")
+
+            # Tier 5: deterministic fallback
+            alpha = er_dir / "alpha.json"
+            beta = er_dir / "beta.json"
+            alpha.write_text('{"entities": []}', encoding="utf-8")
+            beta.write_text('{"entities": []}', encoding="utf-8")
+            sel5 = discover_global_er_spec(ws, [beta, alpha])
+            self.assertEqual(sel5.rel_path, "specs/er/alpha.json")
+            self.assertEqual(sel5.source, "fallback_sorted")
+
+    def test_extract_ppt_image_deps_t59_t60(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            deck = ws / "ppt" / "deck.json"
+            deck.parent.mkdir(parents=True)
+            img1 = ws / ".ppt" / "assets" / "er.png"
+            img2 = ws / ".assets" / "logo.png"
+            img3 = ws / "diagrams" / "dfd.png"
+            img4 = ws / "ppt" / "fig_obj.png"
+            for p in (img1, img2, img3, img4):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"img")
+
+            deck.write_text(
+                json.dumps(
+                    {
+                        "title": "Demo",
+                        "logo": "../.assets/logo.png",
+                        "slides": [
+                            {
+                                "type": "bullets",
+                                "title": "S1",
+                                "image": "../.ppt/assets/er.png",
+                                "images": [{"path": "fig_obj.png"}, "diagrams/dfd.png", "https://example.com/a.png"],
+                                "figures": [{"src": "missing_fig.png"}],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            res = extract_ppt_image_deps(ws, deck)
+            self.assertEqual(
+                res.deps,
+                [".assets/logo.png", ".ppt/assets/er.png", "diagrams/dfd.png", "ppt/fig_obj.png"],
+            )
+            self.assertEqual(res.missing, ["ppt/missing_fig.png"])
+            self.assertEqual(res.errors, [])
+
+    def test_extract_typst_deps_recursive_t61_t62(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            main_typ = ws / "report" / "main.typ"
+            ch1 = ws / "report" / "chapters" / "01_intro.typ"
+            tbl = ws / "report" / "tables" / "dd.typ"
+            fig = ws / ".assets" / "er_global.svg"
+            for p in (main_typ, ch1, tbl, fig):
+                p.parent.mkdir(parents=True, exist_ok=True)
+            fig.write_text("<svg/>", encoding="utf-8")
+            tbl.write_text('#import "../chapters/01_intro.typ"\n#import "nonexistent.typ"\n', encoding="utf-8")  # real cycle + missing
+            ch1.write_text(
+                '// #include "ignored.typ"\n'
+                '/* /* nested comment #image("ignored.png") */ */\n'
+                '```\n#include "raw_block.typ"\n```\n'
+                '#include "../tables/dd.typ"\n'
+                '#image("../../.assets/er_global.svg", width: 85%)\n'
+                '#image("missing_pic.png")\n',
+                encoding="utf-8",
+            )
+            main_typ.write_text(
+                '#import "@preview/touying:0.5.3": *\n'
+                '#include "chapters/01_intro.typ"\n',
+                encoding="utf-8",
+            )
+            res = extract_typst_deps(ws, main_typ)
+            self.assertEqual(
+                res.deps,
+                [".assets/er_global.svg", "report/chapters/01_intro.typ", "report/tables/dd.typ"],
+            )
+            self.assertIn("report/chapters/missing_pic.png", res.missing)
+            self.assertIn("report/tables/nonexistent.typ", res.missing)
+            self.assertEqual(res.errors, [])
+
+    def test_schemas_support_anonymous_and_hidden_paths(self) -> None:
+        from core.lifecycle import _load_json_schema_mod
+
+        schema_mod = _load_json_schema_mod()
+        prac_schema = REPO_ROOT / "schemas" / "practicum.schema.json"
+        base_prac = {
+            "schema_version": 1,
+            "title": "Test",
+            "anonymous_submission": True,
+            "paths": {
+                "tfd_dir": "specs/tfd",
+                "dfd_dir": "specs/dfd",
+                "er_dir": "specs/er",
+                "dd_file": "specs/dd.json",
+                "relations_file": "specs/relations.json",
+            },
+        }
+        errs = [d for d in schema_mod.validate_against_schema(base_prac, prac_schema) if d.severity == "error"]
+        self.assertEqual(errs, [])
+
+        bad_prac = dict(base_prac, anonymous_submission="yes")
+        bad_errs = [d for d in schema_mod.validate_against_schema(bad_prac, prac_schema) if d.severity == "error"]
+        self.assertTrue(bad_errs)
+
+        # Build manifest accepts hidden dot-dirs and indirect dependencies
+        hidden_manifest = {
+            "schema_version": 1,
+            "encoding_mode": "utf8",
+            "src_hashes": {".assets/er.svg": "a" * 64},
+            "dist_files": [
+                {
+                    "path": ".ppt/out.pptx",
+                    "encoding": "utf-8",
+                    "sha256": "b" * 64,
+                    "inputs": ["ppt/deck.json", ".assets/er.svg", "report/chapters/01.typ"],
+                    "input_hashes": {".assets/er.svg": "a" * 64},
+                }
+            ],
+        }
+        self.assertEqual(validate_manifest_data(hidden_manifest), [])
 
 
 if __name__ == "__main__":
