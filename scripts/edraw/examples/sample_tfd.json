@@ -1,0 +1,36 @@
+{
+  "title": "物资领料业务流程图（TFD）",
+  "page_name": "领料TFD",
+  "roles": [
+    {"id": "dept", "name": "基层单位"},
+    {"id": "wh", "name": "仓库管理"},
+    {"id": "fin", "name": "财务部"}
+  ],
+  "nodes": [
+    {"id": "A1", "type": "action", "role": "dept", "name": "提出领料需求"},
+    {"id": "A2", "type": "action", "role": "wh", "name": "开领料单"},
+    {"id": "D1", "type": "document", "role": "wh", "name": "领料单\n(一式三联)", "copies": 3},
+    {"id": "A3", "type": "action", "role": "wh", "name": "查库存状态"},
+    {"id": "L1", "type": "ledger", "role": "wh", "code": "S1", "name": "库存账目"},
+    {"id": "Q1", "type": "decision", "role": "wh", "name": "库存充足？"},
+    {"id": "A4", "type": "action", "role": "wh", "name": "发货处理"},
+    {"id": "A5", "type": "action", "role": "wh", "name": "开缺货单"},
+    {"id": "D2", "type": "document", "role": "wh", "name": "缺货单"},
+    {"id": "A6", "type": "action", "role": "dept", "name": "领料签收"},
+    {"id": "A7", "type": "action", "role": "fin", "name": "核对记账"},
+    {"id": "L2", "type": "ledger", "role": "fin", "code": "S2", "name": "成本台账"}
+  ],
+  "flows": [
+    {"from": "A1", "to": "A2"},
+    {"from": "A2", "to": "D1"},
+    {"from": "D1", "to": "A3"},
+    {"from": "L1", "to": "A3", "dashed": true, "label": "余量"},
+    {"from": "A3", "to": "Q1"},
+    {"from": "Q1", "to": "A4", "label": "充足"},
+    {"from": "Q1", "to": "A5", "label": "缺货"},
+    {"from": "A4", "to": "A6", "label": "领料联"},
+    {"from": "A4", "to": "A7", "label": "财务联"},
+    {"from": "A5", "to": "D2"},
+    {"from": "A7", "to": "L2"}
+  ]
+}

@@ -62,6 +62,20 @@ def _svg_text_lines(
     return "\n  ".join(out)
 
 
+def _wavy_doc_svg_path(l: float, t: float, w: float, h: float) -> str:
+    amp = min(5.5, h * 0.11)
+    base_y = h - amp - 1.0
+    ctrl = amp / 0.288675
+    return (
+        f"M {_fmt(l)} {_fmt(t)} "
+        f"L {_fmt(l + w)} {_fmt(t)} "
+        f"L {_fmt(l + w)} {_fmt(t + base_y)} "
+        f"C {_fmt(l + w * 0.6667)} {_fmt(t + base_y - ctrl)} "
+        f"{_fmt(l + w * 0.3333)} {_fmt(t + base_y + ctrl)} "
+        f"{_fmt(l)} {_fmt(t + base_y)} Z"
+    )
+
+
 def _render_node(node: NodeShape) -> str:
     l, t, w, h = node.left, node.top, node.width, node.height
     font_px = node.font_size * 1.28
@@ -200,6 +214,136 @@ def _render_node(node: NodeShape) -> str:
             )
         )
 
+    elif node.kind == "tfd_lane":
+        hw = node.header_width if node.header_width > 0 else min(102.0, w * 0.14)
+        parts.append(
+            f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
+            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+        )
+        parts.append(
+            f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(hw)}" height="{_fmt(h)}" '
+            f'fill="#E2E8F0" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+        )
+        parts.append(
+            "  " + _svg_text_lines(
+                l + hw * 0.5, node.y, node.label,
+                font_px=font_px, bold=True, color="#0F172A",
+            )
+        )
+
+    elif node.kind == "tfd_actor":
+        parts.append(
+            f'  <ellipse cx="{_fmt(node.x)}" cy="{_fmt(node.y)}" rx="{_fmt(w * 0.5)}" ry="{_fmt(h * 0.5)}" '
+            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+        )
+        parts.append("  " + _svg_text_lines(node.x, node.y, node.label, font_px=font_px, bold=node.bold))
+
+    elif node.kind == "tfd_action":
+        parts.append(
+            f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
+            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+        )
+        if node.code:
+            band_h = max(17.0, min(22.0, h * node.header_ratio))
+            parts.append(
+                f'  <line x1="{_fmt(l)}" y1="{_fmt(t + band_h)}" x2="{_fmt(l + w)}" y2="{_fmt(t + band_h)}" '
+                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.85)}"/>'
+            )
+            parts.append(
+                "  " + _svg_text_lines(
+                    node.x, t + band_h * 0.5, node.code,
+                    font_px=max(10.0, font_px - 1.5), bold=True, color="#334155",
+                )
+            )
+            parts.append(
+                "  " + _svg_text_lines(
+                    node.x, t + band_h + (h - band_h) * 0.5, node.label,
+                    font_px=font_px, bold=node.bold,
+                )
+            )
+        else:
+            parts.append("  " + _svg_text_lines(node.x, node.y, node.label, font_px=font_px, bold=node.bold))
+
+    elif node.kind == "tfd_decision":
+        pts = f"{_fmt(l)},{_fmt(node.y)} {_fmt(node.x)},{_fmt(t)} {_fmt(l + w)},{_fmt(node.y)} {_fmt(node.x)},{_fmt(t + h)}"
+        parts.append(
+            f'  <polygon points="{pts}" fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+        )
+        parts.append("  " + _svg_text_lines(node.x, node.y, node.label, font_px=font_px, bold=node.bold))
+
+    elif node.kind == "tfd_document":
+        n_copies = max(1, min(3, node.copies))
+        for k in range(n_copies - 1, 0, -1):
+            d_back = _wavy_doc_svg_path(l + k * 4.5, t - k * 4.0, w, h)
+            parts.append(
+                f'  <path d="{d_back}" fill="{node.fill}" stroke="{node.stroke}" '
+                f'stroke-width="{_fmt(node.stroke_width * 0.92)}"/>'
+            )
+        d_front = _wavy_doc_svg_path(l, t, w, h)
+        parts.append(
+            f'  <path d="{d_front}" fill="{node.fill}" stroke="{node.stroke}" '
+            f'stroke-width="{_fmt(node.stroke_width)}"/>'
+        )
+        amp = min(5.5, h * 0.11)
+        base_y = h - amp - 1.0
+        parts.append("  " + _svg_text_lines(node.x, t + base_y * 0.5, node.label, font_px=font_px, bold=node.bold))
+
+    elif node.kind == "tfd_ledger":
+        parts.append(
+            f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
+            f'fill="{node.fill}" stroke="none"/>'
+        )
+        d = f"M {_fmt(l + w)} {_fmt(t)} L {_fmt(l)} {_fmt(t)} L {_fmt(l)} {_fmt(t + h)} L {_fmt(l + w)} {_fmt(t + h)}"
+        parts.append(
+            f'  <path d="{d}" fill="none" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+        )
+        if node.code:
+            id_w = max(26.0, min(38.0, w * 0.28))
+            parts.append(
+                f'  <line x1="{_fmt(l + id_w)}" y1="{_fmt(t)}" x2="{_fmt(l + id_w)}" y2="{_fmt(t + h)}" '
+                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.9)}"/>'
+            )
+            parts.append(
+                "  " + _svg_text_lines(
+                    l + id_w * 0.5, node.y, node.code,
+                    font_px=max(10.0, font_px - 1.0), bold=True,
+                )
+            )
+            parts.append(
+                "  " + _svg_text_lines(
+                    l + id_w + (w - id_w) * 0.5, node.y, node.label,
+                    font_px=font_px, bold=node.bold,
+                )
+            )
+        else:
+            accent_x = 10.0
+            parts.append(
+                f'  <line x1="{_fmt(l + accent_x)}" y1="{_fmt(t)}" x2="{_fmt(l + accent_x)}" y2="{_fmt(t + h)}" '
+                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.9)}"/>'
+            )
+            parts.append(
+                "  " + _svg_text_lines(
+                    l + accent_x + (w - accent_x) * 0.5, node.y, node.label,
+                    font_px=font_px, bold=node.bold,
+                )
+            )
+
+    elif node.kind == "tfd_card":
+        cut = min(14.0, w * 0.14, h * 0.28)
+        pts = (
+            f"{_fmt(l + cut)},{_fmt(t)} {_fmt(l + w)},{_fmt(t)} "
+            f"{_fmt(l + w)},{_fmt(t + h)} {_fmt(l)},{_fmt(t + h)} {_fmt(l)},{_fmt(t + cut)}"
+        )
+        parts.append(
+            f'  <polygon points="{pts}" fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+        )
+        parts.append(
+            "  " + _svg_text_lines(
+                node.x + cut * 0.15, node.y, node.label,
+                font_px=font_px, bold=node.bold,
+            )
+        )
+
     elif node.kind == "label":
         parts.append("  " + _svg_text_lines(node.x, node.y, node.label, font_px=font_px, bold=node.bold))
 
@@ -259,12 +403,13 @@ def _render_edge_labels(edge: EdgeConnector) -> str:
 def build_svg(page: DiagramPage) -> str:
     """Render a DiagramPage as a crisp standalone UTF-8 SVG document."""
     w, h = page.width, page.height
-    boundaries = [n for n in page.nodes if n.kind == "dfd_boundary"]
-    others = [n for n in page.nodes if n.kind != "dfd_boundary"]
+    bg_kinds = ("dfd_boundary", "tfd_lane")
+    backgrounds = [n for n in page.nodes if n.kind in bg_kinds]
+    others = [n for n in page.nodes if n.kind not in bg_kinds]
 
-    # Layer order: boundaries -> shapes -> connector lines -> connector labels (always readable)
+    # Layer order: boundaries & swimlanes -> shapes -> connector lines -> connector labels (always readable)
     parts = (
-        [_render_node(n) for n in boundaries]
+        [_render_node(n) for n in backgrounds]
         + [_render_node(n) for n in others]
         + [_render_edge_line(e) for e in page.edges]
         + [lbl for e in page.edges if (lbl := _render_edge_labels(e))]

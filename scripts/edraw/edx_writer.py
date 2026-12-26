@@ -365,6 +365,43 @@ def _diamond_geometry(w: float, h: float, *, inset_x: float = 0.0, inset_y: floa
     )
 
 
+def _wavy_document_geometry(w: float, h: float, *, dx: float = 0.0, dy: float = 0.0) -> str:
+    """Wavy-bottom document/form symbol using cubic Bezier CurveTo (Edraw 7.0 compatible)."""
+    amp = min(5.5, h * 0.11)
+    base_y = h - amp - 1.0
+    ctrl = amp / 0.288675
+    return (
+        "<Geometry>"
+        "<NoFill>FALSE</NoFill><NoLine>FALSE</NoLine><Closed>TRUE</Closed>"
+        "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
+        f'<MoveTo JointType="0"><X>{_fmt(dx)}</X><Y>{_fmt(dy)}</Y></MoveTo>'
+        f'<LineTo JointType="0"><X>{_fmt(dx + w)}</X><Y>{_fmt(dy)}</Y></LineTo>'
+        f'<LineTo JointType="0"><X>{_fmt(dx + w)}</X><Y>{_fmt(dy + base_y)}</Y></LineTo>'
+        f'<CurveTo JointType="0"><X>{_fmt(dx)}</X><Y>{_fmt(dy + base_y)}</Y>'
+        f'<A>{_fmt(dx + w * 0.6667)}</A><B>{_fmt(dy + base_y - ctrl)}</B>'
+        f'<C>{_fmt(dx + w * 0.3333)}</C><D>{_fmt(dy + base_y + ctrl)}</D></CurveTo>'
+        f'<LineTo JointType="0"><X>{_fmt(dx)}</X><Y>{_fmt(dy)}</Y></LineTo>'
+        "</Geometry>"
+    )
+
+
+def _chamfer_card_geometry(w: float, h: float) -> str:
+    """Top-left chamfered corner card symbol (收集/统计数据卡片)."""
+    cut = min(14.0, w * 0.14, h * 0.28)
+    return (
+        "<Geometry>"
+        "<NoFill>FALSE</NoFill><NoLine>FALSE</NoLine><Closed>TRUE</Closed>"
+        "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
+        f'<MoveTo JointType="0"><X>{_fmt(cut)}</X><Y>0</Y></MoveTo>'
+        f'<LineTo JointType="0"><X>{_fmt(w)}</X><Y>0</Y></LineTo>'
+        f'<LineTo JointType="0"><X>{_fmt(w)}</X><Y>{_fmt(h)}</Y></LineTo>'
+        f'<LineTo JointType="0"><X>0</X><Y>{_fmt(h)}</Y></LineTo>'
+        f'<LineTo JointType="0"><X>0</X><Y>{_fmt(cut)}</Y></LineTo>'
+        f'<LineTo JointType="0"><X>{_fmt(cut)}</X><Y>0</Y></LineTo>'
+        "</Geometry>"
+    )
+
+
 def _serialize_node(node: NodeShape) -> str:
     w, h = node.width, node.height
     name_map = {
@@ -376,10 +413,17 @@ def _serialize_node(node: NodeShape) -> str:
         "er_entity": ("Entity", "实体"),
         "er_relationship": ("Relationship", "联系"),
         "er_attribute": ("Attribute", "属性"),
+        "tfd_lane": ("Swimlane", "泳道"),
+        "tfd_actor": ("Actor", "业务单位"),
+        "tfd_action": ("Action", "操作"),
+        "tfd_decision": ("Decision", "判断"),
+        "tfd_document": ("Document", "单据"),
+        "tfd_ledger": ("Ledger", "台账存档"),
+        "tfd_card": ("Card", "统计卡片"),
         "label": ("Title", "标题"),
     }
     name_u, name_cn = name_map.get(node.kind, ("Shape", "形状"))
-    shape_type = "Ellipse" if node.kind in ("dfd_process_circle", "er_attribute") else "Shape"
+    shape_type = "Ellipse" if node.kind in ("dfd_process_circle", "er_attribute", "tfd_actor") else "Shape"
 
     transform = (
         "<Transform>"
@@ -549,6 +593,148 @@ def _serialize_node(node: NodeShape) -> str:
                 gpin_x=w * 0.5, gpin_y=h * 0.5,
                 font_pt=node.font_size, bold=node.bold, underline=node.underline,
                 color="#0F172A",
+            )
+        )
+    elif node.kind == "tfd_lane":
+        geoms.append(_rect_geometry(w, h))
+        hw = node.header_width if node.header_width > 0 else min(102.0, w * 0.14)
+        geoms.append(
+            "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
+            "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
+            f'<MoveTo JointType="0"><X>{_fmt(hw)}</X><Y>0</Y></MoveTo>'
+            f'<LineTo JointType="0"><X>{_fmt(hw)}</X><Y>{_fmt(h)}</Y></LineTo>'
+            "</Geometry>"
+        )
+        texts.append(
+            _text_block_xml(
+                1, node.label, width=hw - 10.0, height=h - 10.0,
+                gpin_x=hw * 0.5, gpin_y=h * 0.5,
+                font_pt=node.font_size, bold=True, color="#0F172A",
+            )
+        )
+    elif node.kind == "tfd_actor":
+        geoms.append(_ellipse_geometry(w, h))
+        texts.append(
+            _text_block_xml(
+                1, node.label, width=w * 0.84, height=h * 0.78,
+                gpin_x=w * 0.5, gpin_y=h * 0.5,
+                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+            )
+        )
+    elif node.kind == "tfd_action":
+        geoms.append(_rect_geometry(w, h))
+        if node.code:
+            band_h = max(17.0, min(22.0, h * node.header_ratio))
+            geoms.append(
+                "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
+                "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
+                f'<MoveTo JointType="0"><X>0</X><Y>{_fmt(band_h)}</Y></MoveTo>'
+                f'<LineTo JointType="0"><X>{_fmt(w)}</X><Y>{_fmt(band_h)}</Y></LineTo>'
+                "</Geometry>"
+            )
+            texts.append(
+                _text_block_xml(
+                    1, node.code, width=w - 8, height=band_h - 2,
+                    gpin_x=w * 0.5, gpin_y=band_h * 0.5,
+                    font_pt=max(8.5, node.font_size - 1.0), bold=True, color="#334155",
+                )
+            )
+            texts.append(
+                _text_block_xml(
+                    2, node.label, width=w - 10, height=h - band_h - 4,
+                    gpin_x=w * 0.5, gpin_y=band_h + (h - band_h) * 0.5,
+                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                )
+            )
+        else:
+            texts.append(
+                _text_block_xml(
+                    1, node.label, width=w - 10, height=h - 8,
+                    gpin_x=w * 0.5, gpin_y=h * 0.5,
+                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                )
+            )
+    elif node.kind == "tfd_decision":
+        geoms.append(_diamond_geometry(w, h))
+        texts.append(
+            _text_block_xml(
+                1, node.label, width=w * 0.72, height=h * 0.62,
+                gpin_x=w * 0.5, gpin_y=h * 0.5,
+                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+            )
+        )
+    elif node.kind == "tfd_document":
+        n_copies = max(1, min(3, node.copies))
+        for k in range(n_copies - 1, 0, -1):
+            geoms.append(_wavy_document_geometry(w, h, dx=k * 4.5, dy=-k * 4.0))
+        geoms.append(_wavy_document_geometry(w, h, dx=0.0, dy=0.0))
+        amp = min(5.5, h * 0.11)
+        base_y = h - amp - 1.0
+        texts.append(
+            _text_block_xml(
+                1, node.label, width=w - 12, height=base_y - 6,
+                gpin_x=w * 0.5, gpin_y=base_y * 0.5,
+                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+            )
+        )
+    elif node.kind == "tfd_ledger":
+        geoms.append(_rect_geometry(w, h, no_fill=False, no_line=True))
+        geoms.append(
+            "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
+            "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
+            f'<MoveTo JointType="0"><X>{_fmt(w)}</X><Y>0</Y></MoveTo>'
+            '<LineTo JointType="0"><X>0</X><Y>0</Y></LineTo>'
+            f'<LineTo JointType="0"><X>0</X><Y>{_fmt(h)}</Y></LineTo>'
+            f'<LineTo JointType="0"><X>{_fmt(w)}</X><Y>{_fmt(h)}</Y></LineTo>'
+            "</Geometry>"
+        )
+        if node.code:
+            id_w = max(26.0, min(38.0, w * 0.28))
+            geoms.append(
+                "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
+                "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
+                f'<MoveTo JointType="0"><X>{_fmt(id_w)}</X><Y>0</Y></MoveTo>'
+                f'<LineTo JointType="0"><X>{_fmt(id_w)}</X><Y>{_fmt(h)}</Y></LineTo>'
+                "</Geometry>"
+            )
+            texts.append(
+                _text_block_xml(
+                    1, node.code, width=id_w - 4, height=h - 4,
+                    gpin_x=id_w * 0.5, gpin_y=h * 0.5,
+                    font_pt=max(8.5, node.font_size - 0.5), bold=True, color="#0F172A",
+                )
+            )
+            texts.append(
+                _text_block_xml(
+                    2, node.label, width=w - id_w - 8, height=h - 4,
+                    gpin_x=id_w + (w - id_w) * 0.5, gpin_y=h * 0.5,
+                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                )
+            )
+        else:
+            accent_x = 10.0
+            geoms.append(
+                "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
+                "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
+                f'<MoveTo JointType="0"><X>{_fmt(accent_x)}</X><Y>0</Y></MoveTo>'
+                f'<LineTo JointType="0"><X>{_fmt(accent_x)}</X><Y>{_fmt(h)}</Y></LineTo>'
+                "</Geometry>"
+            )
+            texts.append(
+                _text_block_xml(
+                    1, node.label, width=w - accent_x - 8, height=h - 4,
+                    gpin_x=accent_x + (w - accent_x) * 0.5, gpin_y=h * 0.5,
+                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                )
+            )
+    elif node.kind == "tfd_card":
+        geoms.append(_chamfer_card_geometry(w, h))
+        cut = min(14.0, w * 0.14, h * 0.28)
+        texts.append(
+            _text_block_xml(
+                1, node.label, width=w - cut * 0.6 - 10, height=h - 8,
+                gpin_x=w * 0.5 + cut * 0.15, gpin_y=h * 0.5,
+                font_pt=node.font_size, bold=node.bold, color="#0F172A",
             )
         )
     elif node.kind == "label":
@@ -843,11 +1029,12 @@ def _serialize_page(page: DiagramPage, page_idx: int) -> str:
         "<HpScale>50</HpScale><HpPrecistion>00</HpPrecistion></Layout>"
     )
 
-    # Order: boundaries first (behind), then regular nodes, then edges on top
-    boundaries = [n for n in page.nodes if n.kind == "dfd_boundary"]
-    others = [n for n in page.nodes if n.kind != "dfd_boundary"]
+    # Order: boundaries & swimlanes first (behind), then regular nodes, then edges on top
+    bg_kinds = ("dfd_boundary", "tfd_lane")
+    backgrounds = [n for n in page.nodes if n.kind in bg_kinds]
+    others = [n for n in page.nodes if n.kind not in bg_kinds]
     shapes_xml = (
-        "".join(_serialize_node(n) for n in boundaries)
+        "".join(_serialize_node(n) for n in backgrounds)
         + "".join(_serialize_node(n) for n in others)
         + "".join(_serialize_edge(e) for e in page.edges)
     )

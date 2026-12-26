@@ -4,11 +4,14 @@
 Supports:
   - --mode dfd : 3-layer top-down Data Flow Diagrams (E/P/S/F + dashed boundary + 4-redline checks)
   - --mode er  : Chen E-R Diagrams (local E-R with underlined PKs & global E-R skeletons)
+  - --mode tfd : Business Flowcharts / TFD (swimlanes or circle actors, standalone action boxes,
+                 wavy documents, ledgers, cards, decision branches)
   - Single-page specs or multi-page specs ({"pages": [...]}) -> 1 multi-tab .edx + per-page .svg
 
 Usage:
   python3 scripts/edraw/generate_edraw.py --mode dfd --spec spec.json --out-edx out.edx --out-svg out.svg
   python3 scripts/edraw/generate_edraw.py --mode er  --spec spec.json --out-edx out.edx --out-svg out.svg
+  python3 scripts/edraw/generate_edraw.py --mode tfd --spec spec.json --out-edx out.edx --out-svg out.svg
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from edx_writer import write_edx
 from layout_dfd import build_dfd_page
 from layout_er import build_er_page
+from layout_tfd import build_tfd_page
 from model import DiagramPage
 from svg_writer import write_svg
 
@@ -37,7 +41,9 @@ def _build_page(mode: str, page_spec: dict[str, Any], page_idx: int) -> DiagramP
         return build_dfd_page(page_spec, id_start=id_start)
     if effective_mode == "er":
         return build_er_page(page_spec, id_start=id_start)
-    raise ValueError(f"Unsupported mode '{effective_mode}'. Use 'dfd' or 'er'.")
+    if effective_mode == "tfd":
+        return build_tfd_page(page_spec, id_start=id_start)
+    raise ValueError(f"Unsupported mode '{effective_mode}'. Use 'dfd', 'er', or 'tfd'.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -46,9 +52,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=("dfd", "er"),
+        choices=("dfd", "er", "tfd"),
         required=True,
-        help="Diagram mode: 'dfd' (Data Flow Diagram) or 'er' (Chen E-R Diagram).",
+        help="Diagram mode: 'dfd' (Data Flow Diagram), 'er' (Chen E-R Diagram), or 'tfd' (Business Flowchart / TFD).",
     )
     parser.add_argument(
         "--spec",

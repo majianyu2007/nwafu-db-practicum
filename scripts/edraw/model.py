@@ -14,6 +14,13 @@ ShapeKind = Literal[
     "er_entity",         # Rectangle (optionally weak double rectangle)
     "er_relationship",   # Diamond (optionally identifying double diamond)
     "er_attribute",      # Ellipse (optionally pk underlined, multivalued double, derived dashed)
+    "tfd_lane",          # Horizontal role/department swimlane band with left header
+    "tfd_actor",         # Circle: business actor / department / external unit
+    "tfd_action",        # Standalone rectangular action box (NWAFU 领料 style)
+    "tfd_decision",      # Diamond: inspection / condition branch
+    "tfd_document",      # Wavy-bottom form / document / report (optional multi-copy)
+    "tfd_ledger",        # Open-right ledger / archive box (台账/存档)
+    "tfd_card",          # Top-left chamfered card (收集/统计数据)
     "label",             # Borderless title / annotation text box
 ]
 
@@ -54,6 +61,8 @@ class NodeShape:
     bold: bool = False
     font_size: float = 10.5  # Font size in pt (Edraw FontHeight)
     header_ratio: float = 0.30  # For dfd_process top band or dfd_store left compartment
+    header_width: float = 0.0   # For tfd_lane left role header strip
+    copies: int = 1             # For tfd_document multi-copy stack (1..3)
     cpoints: list[CPoint] = field(default_factory=list)
 
     @property
@@ -142,7 +151,7 @@ def estimate_text_width(text: str, font_pt: float = 10.5) -> float:
 
 def build_standard_cpoints(width: float, height: float, kind: ShapeKind) -> list[CPoint]:
     """Create well-positioned Edraw CPoints with formulas matching Edraw 7.0 stencils."""
-    if kind == "er_relationship":
+    if kind in ("er_relationship", "tfd_decision"):
         # Diamond: 4 vertices + center (matches Chen ERD.edt Relationship)
         return [
             CPoint(1, width * 0.5, 0.0, "Width*0.5", "0", "top"),
@@ -152,7 +161,7 @@ def build_standard_cpoints(width: float, height: float, kind: ShapeKind) -> list
             CPoint(5, width * 0.5, height * 0.5, "Width*0.5", "Height*0.5", "center"),
         ]
 
-    if kind in ("er_attribute", "dfd_process_circle"):
+    if kind in ("er_attribute", "dfd_process_circle", "tfd_actor"):
         # Ellipse / circle: 4 cardinal + 4 diagonal points on ellipse perimeter
         rx, ry = width * 0.5, height * 0.5
         d = 0.70710678  # cos(45)
@@ -165,6 +174,44 @@ def build_standard_cpoints(width: float, height: float, kind: ShapeKind) -> list
             CPoint(6, rx * (1.0 + d), ry * (1.0 + d), "Width*0.85355", "Height*0.85355", "br"),
             CPoint(7, rx * (1.0 - d), ry * (1.0 + d), "Width*0.14645", "Height*0.85355", "bl"),
             CPoint(8, rx * (1.0 - d), ry * (1.0 - d), "Width*0.14645", "Height*0.14645", "tl"),
+        ]
+
+    if kind == "tfd_document":
+        # Wavy-bottom document: symmetric cubic Bezier crosses base_y exactly at x=0.5*w.
+        # Keep side center ports at Height*0.5 so horizontal action->document arrows stay dead-straight.
+        amp = min(5.5, height * 0.11)
+        base_y = height - amp - 1.0
+        base_ratio = base_y / height if height > 0 else 0.88
+        return [
+            CPoint(1, width * 0.5, 0.0, "Width*0.5", "0", "top"),
+            CPoint(2, width, height * 0.5, "Width*1", "Height*0.5", "right"),
+            CPoint(3, width * 0.5, base_y, "Width*0.5", f"Height*{base_ratio:.4f}", "bottom"),
+            CPoint(4, 0.0, height * 0.5, "0", "Height*0.5", "left"),
+            CPoint(5, width * 0.28, 0.0, "Width*0.28", "0", "top_l"),
+            CPoint(6, width * 0.72, 0.0, "Width*0.72", "0", "top_r"),
+            CPoint(7, width, base_y * 0.28, "Width*1", f"Height*{base_ratio * 0.28:.4f}", "right_t"),
+            CPoint(8, width, base_y * 0.72, "Width*1", f"Height*{base_ratio * 0.72:.4f}", "right_b"),
+            CPoint(9, width * 0.28, base_y, "Width*0.28", f"Height*{base_ratio:.4f}", "bottom_l"),
+            CPoint(10, width * 0.72, base_y, "Width*0.72", f"Height*{base_ratio:.4f}", "bottom_r"),
+            CPoint(11, 0.0, base_y * 0.28, "0", f"Height*{base_ratio * 0.28:.4f}", "left_t"),
+            CPoint(12, 0.0, base_y * 0.72, "0", f"Height*{base_ratio * 0.72:.4f}", "left_b"),
+        ]
+
+    if kind in ("tfd_action", "tfd_ledger", "tfd_card"):
+        # Centered side ports (0.50 / 0.28 / 0.72) for arrow-straight horizontal TFD flows
+        return [
+            CPoint(1, width * 0.5, 0.0, "Width*0.5", "0", "top"),
+            CPoint(2, width, height * 0.5, "Width*1", "Height*0.5", "right"),
+            CPoint(3, width * 0.5, height, "Width*0.5", "Height*1", "bottom"),
+            CPoint(4, 0.0, height * 0.5, "0", "Height*0.5", "left"),
+            CPoint(5, width * 0.28, 0.0, "Width*0.28", "0", "top_l"),
+            CPoint(6, width * 0.72, 0.0, "Width*0.72", "0", "top_r"),
+            CPoint(7, width, height * 0.28, "Width*1", "Height*0.28", "right_t"),
+            CPoint(8, width, height * 0.72, "Width*1", "Height*0.72", "right_b"),
+            CPoint(9, width * 0.28, height, "Width*0.28", "Height*1", "bottom_l"),
+            CPoint(10, width * 0.72, height, "Width*0.72", "Height*1", "bottom_r"),
+            CPoint(11, 0.0, height * 0.28, "0", "Height*0.28", "left_t"),
+            CPoint(12, 0.0, height * 0.72, "0", "Height*0.72", "left_b"),
         ]
 
     # Rectangles / Rounded Processes / Data Stores: 4 cardinal + 8 offset ports

@@ -41,11 +41,18 @@ python3 scripts/edraw/generate_edraw.py \
   --out-edx out/er_local.edx \
   --out-svg out/er_local.svg
 
-# 3. 仅做语义校验（DFD 红线 / E-R 引用与主码检查），加 --strict 将告警也视为失败
+# 3. 生成 TFD 业务流程图（角色泳道 + 独立矩形操作框 + 波浪底单据 + 台账存档 + 检验分支）
+python3 scripts/edraw/generate_edraw.py \
+  --mode tfd \
+  --spec scripts/edraw/examples/sample_tfd.json \
+  --out-edx out/tfd_lingliao.edx \
+  --out-svg out/tfd_lingliao.svg
+
+# 4. 仅做语义校验（DFD 红线 / E-R 引用与主码 / TFD 角色与长箭头标签检查），加 --strict 将告警也视为失败
 python3 scripts/edraw/generate_edraw.py --mode dfd --spec my_dfd.json --validate-only --strict
 ```
 
-- **多页打包**：在 JSON 顶层写 `{"pages": [page1_spec, page2_spec, ...]}`（每页可各自设 `"mode": "dfd"` 或 `"er"`），输出单个多标签 `.edx` 与 `<stem>_p1.svg`、`<stem>_p2.svg`...。
+- **多页打包**：在 JSON 顶层写 `{"pages": [page1_spec, page2_spec, ...]}`（每页可各自设 `"mode": "dfd"`、`"er"` 或 `"tfd"`），输出单个多标签 `.edx` 与 `<stem>_p1.svg`、`<stem>_p2.svg`...；实训建议至少准备 **3 个核心业务**的 TFD（可打包为同一 `.edx` 的多个标签页）。
 
 ---
 
@@ -75,6 +82,29 @@ python3 scripts/edraw/generate_edraw.py --mode dfd --spec my_dfd.json --validate
 | `relationships` | 是 | 联系列表：`{"id": "sc", "name": "选课", "identifying": false, "ends": [{"entity": "student", "card": "m"}, {"entity": "course", "card": "n"}], "attributes": [...]}` |
 
 属性项支持 `pk: true`（下划线主码）、`multivalued: true`（双椭圆）、`derived: true`（虚线椭圆）；支持二元/三元及自联系。完整示例见 `scripts/edraw/examples/`。
+
+---
+
+### 3.3 `--mode tfd`（业务流程图 / TFD）
+
+对齐课程教学视频与 PDF 规范：**独立矩形操作框**（而非把动词说明堆在箭头上）、波浪底单据（支持多联叠层）、右敞口台账存档、左上切角统计卡片、菱形条件/检验分支，支持横向角色泳道或经典圆圈角色两种风格。
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `title` / `page_name` | 否 | 图标题 / Edraw 页签名称 |
+| `roles`（或 `lanes`） | 否 | 角色/部门泳道列表：`{"id": "wh", "name": "仓库管理"}`；省略时进入无泳道自由流模式（可用 `type: "actor"` 画圆圈单位） |
+| `nodes` | 是 | 节点列表：`{"id": "A1", "type": "action", "role": "wh", "name": "开领料单"}`（可选 `code`, `col`, `x`, `y`；`document` 支持 `"copies": 1..3` 表示一式多联） |
+| `flows`（或 `edges`） | 是 | 有向流程线列表：`{"from": "Q1", "to": "A4", "label": "充足"}`（可选 `dashed`, `bidirectional`；`label` 仅写简短条件/联次，避免长句动词） |
+
+**`nodes[].type` 符号映射**：
+- `action`（默认，别名 `process`/`step`）：独立矩形操作框
+- `decision`（别名 `check`/`branch`）：菱形检验/条件分支
+- `document`（别名 `form`/`report`/`doc`）：波浪底单据/报表（`copies: 1..3` 叠层）
+- `ledger`（别名 `archive`/`store`/`file`）：右敞口台账/存档框
+- `card`（别名 `stat`/`stats`）：左上切角收集/统计数据卡片
+- `actor`（别名 `role`/`unit`/`department`）：圆圈业务处理单位/人员
+
+**内置校核**：自动拒绝缺失/重复 ID、未知 `type`/`role` 或悬空连线；当缺少独立 `action` 操作框或箭头 `label` 超过 14 字符时给出规范告警。完整示例见 [`scripts/edraw/examples/sample_tfd.json`](../../scripts/edraw/examples/sample_tfd.json)。
 
 ---
 
