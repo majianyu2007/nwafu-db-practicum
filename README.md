@@ -1,13 +1,13 @@
 # 西农数据库实践实训助手（`nwafu-db-practicum`）
 
-面向西北农林科技大学（NWAFU）《数据库综合实践》课程的可迁移 Agent Skill 与零依赖工具集。
+面向西北农林科技大学（NWAFU）《数据库综合实践》课程的**实用型、可迁移** Agent Skill 与零依赖工具集。
 
-本仓库以官方《数据库综合实践》**P0 规范**（6 阶段进度、三层 DFD + 五表数据字典、自底向上分/全局 E-R 图、3NF 关系模式与视图索引、**Oracle** SQL/PL-SQL 实施、课程论文与 5 分钟 PPT 汇报）为核心驱动，集成课堂笔记、可见托管浏览器、超星学习通只读 CLI、Typst 排版指南（含教师官方模板转换流程）以及自包含的 `qu-ai-wei` 中文去 AI 味规则集。
+本技能坚持**指令优先、按需切入、主动推荐可执行操作**（不死板卡时间节点或固定阶段顺序），以官方《数据库综合实践》质量要求（三层 DFD + 五表数据字典、自底向上分/全局 E-R 图、3NF 关系模式与视图索引、**Oracle** SQL/PL-SQL 实施、课程论文与 5 分钟 PPT 汇报）为参考基准，整合课堂笔记、可见托管浏览器、超星学习通只读 CLI、Typst 排版与教师模板转换指南，以及自包含的 `qu-ai-wei` 中文去 AI 味规则集。
 
 ## 核心特性
 
-- **P0 官方规范驱动**（[`references/practicum-requirements/README.md`](references/practicum-requirements/README.md)）：完整收录 12 月 28 日—1 月 8 日六阶段节点、硬性交付检查清单、成绩权重公式（论文及成果 50% + 交流汇报 20% + 超星 20% + 考勤 10%）与机房/指导老师安排。
-- **随行课堂笔记与 Oracle 口径**（[`references/course-notes/README.md`](references/course-notes/README.md)）：内置《数据库原理与应用》第 1–11 周全部 18 篇课堂笔记及 227 张板书/录屏截图（全相对路径），并按实训阶段建立索引与 Oracle 语法速查。
+- **官方质量参考与按需清单**（[`references/practicum-requirements/README.md`](references/practicum-requirements/README.md)）：汇总 6 大核心模块交付标准、成绩权重公式（论文及成果 50% + 交流汇报 20% + 超星 20% + 考勤 10%）、课程参考进度（仅作背景信息）与机房/指导老师安排，随时按需核查。
+- **随行课堂笔记与 Oracle 口径**（[`references/course-notes/README.md`](references/course-notes/README.md)）：内置《数据库原理与应用》第 1–11 周全部 18 篇课堂笔记及 227 张板书/录屏截图（全相对路径），并按实践模块建立索引与 Oracle 语法速查。
 - **可见持久化托管浏览器**（[`scripts/browser/`](scripts/browser/launch_managed_browser.sh) & [`references/browser/managed-browser.md`](references/browser/managed-browser.md)）：零第三方 Python 依赖，自动启动独立 Profile（`$HOME/.nwafu-db-practicum/chrome-profile`）并开放本地 CDP 端口，支持用户亲自完成超星/西农机构登录（`--nwafu` / `fid=2298`）并持久复用会话。
 - **超星学习通只读 CLI**（[`scripts/chaoxing/`](scripts/chaoxing/README.md) & [`references/chaoxing-api/README.md`](references/chaoxing-api/README.md)）：基于 Python 3.10+ 标准库，直接从托管浏览器同步 Cookie，查询课程、作业截止时间、实践任务要求并下载 `ananas` 附件。
 - **Typst 排版与教师模板转换**（[`references/typst/guide.md`](references/typst/guide.md) & [`templates/typst/`](templates/typst/README.md)）：内置跨平台字体预设（`macos` / `windows` / `linux` / `source-han`）、最小冒烟脚手架 `starter.typ` 与详细的「教师官方 Word/PDF 模板转 Typst 重建指南」，收到正式模板后可快速 1:1 复刻。
@@ -18,14 +18,14 @@
 
 ```text
 nwafu-db-practicum/
-├── SKILL.md                               # Agent Skill 主入口（P0 驱动工作流与模块导航）
+├── SKILL.md                               # Agent Skill 主入口（按需切入工作流与模块导航）
 ├── README.md                              # 项目说明文档
 ├── .gitignore                             # 忽略系统垃圾、Python 缓存、凭证与编译 PDF
 ├── references/
 │   ├── practicum-requirements/
-│   │   └── README.md                      # P0 官方实践规范、6 阶段清单与成绩权重
+│   │   └── README.md                      # 官方质量标准、按需模块清单、成绩权重与参考进度
 │   ├── course-notes/
-│   │   ├── README.md                      # 18 篇课堂笔记按阶段索引与 Oracle 语法口径
+│   │   ├── README.md                      # 18 篇课堂笔记按模块索引与 Oracle 语法口径
 │   │   └── 数据库原理与应用/               # 18 篇笔记 + 227 张离线截图
 │   ├── browser/
 │   │   └── managed-browser.md             # 托管浏览器与 CDP 协作指南
