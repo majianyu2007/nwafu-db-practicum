@@ -1,0 +1,43 @@
+# macOS
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Node / JS
+node_modules/
+
+# Credentials, cookies, and browser profiles
+.env
+.env.*
+secrets/
+*cookies*.json
+*session*.json
+browser-state.json
+*.cookies
+chrome-profile/
+user-data-dir/
+
+# Compiled outputs & temporary files
+build/
+dist/
+out/
+*.pdf
+*.log
+*.tmp
+*.bak
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
