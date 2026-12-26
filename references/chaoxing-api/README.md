@@ -86,6 +86,7 @@
   - 初始化：`POST /mooc2-ans/ai-evaluate/v2/answer/init`（form：`courseid`、`clazzid`、`cpi`、`publishRelationUuid`、`scene`）→ `{"data":{"recordUuid":"...","answerUuid":"...","picPreviewPrefix":"..."},"status":true}`；`dialogue-init --reuse-active` 可在 `recordStatus=0` 时直接复用未提交草稿而不新增消耗。
   - 单轮对话（SSE）：`POST /ai-ans/ai-evaluate/v2/scene-chat?<query>`（query：`courseId`、`clazzId`、`cpi`、`aiEnc`、`recordUuid`、`isPreview=0`、`isUseJson=true`、可选 `modelId`；form：`userMessage`、可选 `attachment` JSON `[objectId,...]`）。实际流帧为 `data:{"type":"text","content":"..."}`（`data:` 后无空格，首尾各带一帧 `content:""`，无 `[DONE]` 哨兵）。
   - 草稿恢复：未提交会话由 `load-data` 返回 `recordStatus=0`、`recordUuid`、`answerUuid` 与完整 `messages[]`（每项含 `role`/`messageId`/`content`）；启动页点击 `button.start-button` 会跳转 `/situationalDialogue/chat` 并恢复该草稿，不重复调用 `/answer/init`。
+  - 自然对话门禁（双端统一）：发送前可跑 `cli.py dialogue-check-style --text "<草稿>" --phase opening|middle|closing [--strict-style] [--json]`；`dialogue-send` 亦支持 `--phase`（默认 `middle`，强制「接上轮 + 具体举例 + 1 个追问」两拍推进，推荐 60–260 字，规范见 [`../qu-ai-wei/db-practicum-adaptation.md`](../qu-ai-wei/db-practicum-adaptation.md#5-超星-ai-对话学生口吻规范)）、`--strip-markdown` 与 `--strict-style`。
   - 结束评分（**仅人类确认后**）：`POST /mooc2-ans/ai-evaluate/v2/answer/submit`（form：`courseid`、`clazzid`、`cpi`、`recordUuid`）→ `EventSource` 订阅 `GET /ai-ans/ai-evaluate/v2/evaluate/stream?courseId=...&clazzId=...&cpi=...&aiEnc=...&recordUuid=...&isPreview=0&useJsonScheme=true`（事件：`message`/`status`/`step`/`file`）。
 
 ## 6. 分工与排障

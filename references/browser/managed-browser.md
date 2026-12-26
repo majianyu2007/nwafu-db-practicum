@@ -79,7 +79,7 @@ python3 scripts/browser/chaoxing_copilot.py dialogue-send --match situationalDia
 
 `dialogue-prefill` 先经 `execCommand('delete')`（回退原生 setter）清空输入，再调用 CDP `Input.insertText` 写入，兼容 `notAllowPaste=1` 与多行换行并触发 Vue 校验启用 `button.send-button`；启动页展示的“已练习/剩余练习次数”对应 `scoreCount`/`remainScoreCount`，`dialogue-info` 同时输出 `started_quota`（`answerCount`/`remainAnswerCount`）与 `active_record_uuid`。
 
-发往 AI 陪练/情景对话的消息须遵循[超星 AI 对话学生口吻规范](../qu-ai-wei/db-practicum-adaptation.md#5-超星-ai-对话学生口吻规范)（纯文本零 Markdown、单轮 80–280 字）；`ai-prefill`/`ai-send`/`dialogue-prefill`/`dialogue-send` 默认检查并输出 `STYLE_WARN`（JSON 含 `style_warnings`），支持 `--strip-markdown` 与 `--strict-style`（退出码 `2`）。
+发往 AI 陪练/情景对话的消息须遵循[超星 AI 对话学生口吻规范](../qu-ai-wei/db-practicum-adaptation.md#5-超星-ai-对话学生口吻规范)（「一答一问一举例」两拍推进、纯文本零 Markdown、推荐 60–260 字、超 320 字告警）；`ai-prefill`/`ai-send`/`dialogue-prefill`/`dialogue-send` 均支持 `--phase opening|middle|closing`（默认 `middle`）、`--strip-markdown` 与 `--strict-style`（退出码 `2`），并默认输出 `STYLE_WARN`/`STYLE_HINT`（JSON 含 `style_warnings` 与 `style_check`）。发送前可用 `python3 scripts/chaoxing/cli.py dialogue-check-style --text "<草稿>" --phase middle --strict-style --json` 离线自检。
 
 `work-attach` 读取实时 Cookie 与 `#uploadEnc`/`#uploadTimeStamp`/`#userId` 直传（上限 500MB，禁止 `.html`/`.gif`），仅插入编辑器并停在保存/提交前。
 

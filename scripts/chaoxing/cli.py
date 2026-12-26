@@ -42,7 +42,10 @@ from client import (
     ChaoxingAuthError,
     ChaoxingClient,
     ChaoxingError,
-    lint_student_chat_text,
+)
+from dialogue_style import (
+    VALID_PHASES,
+    check_student_chat_style,
     strip_markdown_for_chat,
 )
 from redact import redact_obj, redact_text, safe_identity_summary
@@ -535,6 +538,35 @@ def cmd_dialogue_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dialogue_check_style(args: argparse.Namespace) -> int:
+    text = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8").strip()
+    stripped = False
+    if args.strip_markdown:
+        text = strip_markdown_for_chat(text)
+        stripped = True
+    res = check_student_chat_style(text, phase=args.phase)
+    res["stripped"] = stripped
+    status = "PASS" if res["ok"] else "WARN"
+    lines = [
+        f"[{status}] phase={res['phase']} | chars={res['char_count']} | paras={res['paragraph_count']} "
+        f"| questions={res['question_count']} | example={str(res['has_example']).lower()} "
+        f"| continuity={str(res['has_continuity']).lower()}",
+    ]
+    for w in res["warnings"]:
+        lines.append(f"STYLE_WARN: {w}")
+    for h in res["hints"]:
+        lines.append(f"STYLE_HINT: {h}")
+    _emit(res, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
+    if args.strict_style and not res["ok"]:
+        print(
+            "REFUSED: --strict-style rejected draft due to style warning(s) above. "
+            "Rewrite as a short plain-text two-beat student turn (reply + concrete example + 1 question).",
+            file=sys.stderr,
+        )
+        return 2
+    return 0
+
+
 def cmd_dialogue_send(args: argparse.Namespace) -> int:
     if not (args.auto_send and args.ack_risk):
         print("REFUSED: dialogue-send requires BOTH --auto-send and --ack-risk.\n" + DIALOGUE_RISK_NOTICE, file=sys.stderr)
@@ -543,19 +575,23 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
     text = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8").strip()
     if args.strip_markdown:
         text = strip_markdown_for_chat(text)
-    style_warnings = lint_student_chat_text(text)
+    style_res = check_student_chat_style(text, phase=args.phase)
+    style_warnings = style_res["warnings"]
     for w in style_warnings:
         print(f"STYLE_WARN: {redact_text(w)}", file=sys.stderr)
-    if args.strict_style and style_warnings:
+    for h in style_res["hints"]:
+        print(f"STYLE_HINT: {redact_text(h)}", file=sys.stderr)
+    if args.strict_style and not style_res["ok"]:
         print(
             "REFUSED: --strict-style rejected message due to style warning(s) above. "
-            "Rewrite as short plain-text student message or pass --strip-markdown.",
+            "Rewrite as a short plain-text two-beat student turn or pass --strip-markdown.",
             file=sys.stderr,
         )
         return 2
     client = _client_with_cookies(args)
     res = client.dialogue_send(args.url, args.record_uuid, text, attachments=args.attachment, model_id=args.model_id)
     res["style_warnings"] = style_warnings
+    res["style_check"] = style_res
     _emit(res, as_json=args.json, out_path=args.out, human_text=res["reply"])
     return 0
 
@@ -775,6 +811,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_di.add_argument("--ack-risk", action="store_true", help="Acknowledge quota/record risks")
     p_di.set_defaults(func=cmd_dialogue_init)
 
+    p_dcs = sub.add_parser(
+        "dialogue-check-style",
+        parents=[common],
+        help="Read-only preflight check for two-beat natural student-dialogue style",
+    )
+    g_dcs = p_dcs.add_mutually_exclusive_group(required=True)
+    g_dcs.add_argument("--text", help="Draft message text to check")
+    g_dcs.add_argument("--file", help="UTF-8 file containing draft message text")
+    p_dcs.add_argument(
+        "--phase",
+        choices=VALID_PHASES,
+        default="middle",
+        help="Dialogue turn phase: opening | middle (default) | closing",
+    )
+    p_dcs.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers before checking")
+    p_dcs.add_argument("--strict-style", action="store_true", help="Exit with code 2 if any style warning is triggered")
+    p_dcs.set_defaults(func=cmd_dialogue_check_style)
+
     p_ds = sub.add_parser("dialogue-send", parents=[common], help="[Gated HTTP] Send one turn to situationalDialogue (requires --auto-send --ack-risk)")
     p_ds.add_argument("--url", required=True, help="situationalDialogue URL")
     p_ds.add_argument("--record-uuid", required=True, help="recordUuid from dialogue-init")
@@ -785,6 +839,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("--model-id", default=None, help="Optional modelId")
     p_ds.add_argument("--auto-send", action="store_true", help="Explicitly opt into sending a live turn automatically")
     p_ds.add_argument("--ack-risk", action="store_true", help="Acknowledge record/quota risks")
+    p_ds.add_argument(
+        "--phase",
+        choices=VALID_PHASES,
+        default="middle",
+        help="Dialogue turn phase: opening | middle (default) | closing",
+    )
     p_ds.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/sending")
     p_ds.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_ds.set_defaults(func=cmd_dialogue_send)

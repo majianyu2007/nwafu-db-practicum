@@ -17,6 +17,8 @@ compatibility: 需要 Python 3.10+（纯标准库即可运行检索、绘图、�
 3. **唯一通过条件**：仅当整体状态为 `PASS` 且所有必需检查均通过时，才能向用户声明已完成最终交付。
 4. **异常分级处置**：若出现 `FAIL`、`STALE`、`UNKNOWN`、`INCOMPLETE`、`MISSING`、`CORRUPT`、`MODIFIED`，须逐项报告具体原因并优先修复可自动解决的问题，再重跑第 1–2 步。
 5. **唯一清单依据**：最终提交文件范围、名称与完整性以本次成功构建生成的 `build_manifest.json` 为准。
+- **用户文件保护**：未登记为本工具生成的文件默认视为用户文件；已登记生成物若内容与历史哈希不一致，视为可能经过用户手工修改，必须保留原文件并报告冲突，绝不自动删除。
+- **构建失败恢复**：任一构建阶段失败时，正式交付目录及上次成功构建清单必须原样保留；各构建模块严禁在事务提交前直接修改正式交付目录。
 
 ## 一、核心执行规则
 
@@ -72,6 +74,6 @@ compatibility: 需要 Python 3.10+（纯标准库即可运行检索、绘图、�
 
 ## 三、关键执行协议
 
-- **超星联网分级**：有 Chromium 内核浏览器时用托管浏览器 + `sync-cookies` / `chaoxing_copilot.py`；无浏览器或受阻时改用 `cli.py import-cookies --cookie-file <path>` 或 `--cookie-stdin`，AI 陪练走文本接力；核心设计与校验工具全离线可用。AI 陪练发言须遵守[学生口吻规范](references/qu-ai-wei/db-practicum-adaptation.md#5-超星-ai-对话学生口吻规范)（纯文本 80–280 字、零 Markdown）；AI 概念回复一律以本地官方要求与校验结果复核。
+- **超星联网分级**：有 Chromium 内核浏览器时用托管浏览器 + `sync-cookies` / `chaoxing_copilot.py`；无浏览器或受阻时改用 `cli.py import-cookies --cookie-file <path>` 或 `--cookie-stdin`，AI 陪练走文本接力；核心设计与校验工具全离线可用。AI 陪练发言须遵守[学生口吻规范](references/qu-ai-wei/db-practicum-adaptation.md#5-超星-ai-对话学生口吻规范)（纯文本 60–260 字、零 Markdown、两拍自然推进：先接上轮再举具体例子提 1 问，可用 `cli.py dialogue-check-style` 自检）；AI 概念回复一律以本地官方要求与校验结果复核。
 - **工作区与交付目录**：项目文件一律写在技能仓库之外，上传或拷入机房时指向自动刷新的 **`交付成品/`**；临时调试、预览截图一律放入 `/tmp/` 或 `.tmp/`。
 - **排版与润色门禁**：教师模板未下发前不臆造封面版式；答辩 PPT 默认由纯标准库 `build_pptx.py` 生成 8–10 页可编辑 `.pptx`（零外部依赖并自动审计）；流水线内用 `qu-ai-wei` **内嵌模式**，严禁改动 SQL/PL-SQL、对象名、E-R 基数、3NF 推导与实测数值。

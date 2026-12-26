@@ -55,6 +55,9 @@ jobs:
       - name: Unit tests - chaoxing security
         run: python -B scripts/chaoxing/test_chaoxing_sec.py
 
+      - name: Unit tests - chaoxing dialogue style
+        run: python -B scripts/chaoxing/test_dialogue_style.py
+
       - name: Unit tests - ppt audit
         run: python -B scripts/ppt/test_audit_pptx.py
 

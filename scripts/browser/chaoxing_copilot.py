@@ -33,7 +33,11 @@ for _p in (SCRIPT_DIR, CHAOXING_DIR):
         sys.path.insert(0, str(_p))
 
 import cdp_client  # noqa: E402
-from client import lint_student_chat_text, strip_markdown_for_chat  # noqa: E402
+from dialogue_style import (  # noqa: E402
+    VALID_PHASES,
+    check_student_chat_style,
+    strip_markdown_for_chat,
+)
 from redact import redact_obj, redact_text  # noqa: E402
 
 DRAFT_NOTICE = (
@@ -701,22 +705,26 @@ def _load_prompt_text(args: argparse.Namespace) -> str:
     raise ValueError("Provide either --text or --file.")
 
 
-def _prepare_chat_text(args: argparse.Namespace) -> tuple[str, list[str], bool]:
-    """Load, optionally strip Markdown, and lint drafted student chat text."""
+def _prepare_chat_text(args: argparse.Namespace) -> tuple[str, list[str], bool, dict[str, Any]]:
+    """Load, optionally strip Markdown, and check two-beat natural student chat style."""
     text = _load_prompt_text(args)
     if getattr(args, "strip_markdown", False):
         text = strip_markdown_for_chat(text)
-    warnings = lint_student_chat_text(text)
+    phase = str(getattr(args, "phase", "middle") or "middle")
+    style_res = check_student_chat_style(text, phase=phase)
+    warnings = style_res["warnings"]
     for w in warnings:
         print(f"STYLE_WARN: {redact_text(w)}", file=sys.stderr)
-    blocked = bool(getattr(args, "strict_style", False) and warnings)
+    for h in style_res["hints"]:
+        print(f"STYLE_HINT: {redact_text(h)}", file=sys.stderr)
+    blocked = bool(getattr(args, "strict_style", False) and not style_res["ok"])
     if blocked:
         print(
             "REFUSED: --strict-style rejected message due to style warning(s) above. "
-            "Rewrite as short plain-text student message or pass --strip-markdown.",
+            "Rewrite as a short plain-text two-beat student turn or pass --strip-markdown.",
             file=sys.stderr,
         )
-    return text, warnings, blocked
+    return text, warnings, blocked, style_res
 
 
 def _wait_for_reply(
@@ -851,7 +859,7 @@ def cmd_ai_inspect(args: argparse.Namespace) -> int:
 def cmd_ai_prefill(args: argparse.Namespace) -> int:
     if not _require_draft_confirm(args, "ai-prefill"):
         return 2
-    text, style_warnings, blocked = _prepare_chat_text(args)
+    text, style_warnings, blocked, style_check = _prepare_chat_text(args)
     if blocked:
         return 2
     port = cdp_client.resolve_port(args.port)
@@ -862,6 +870,7 @@ def cmd_ai_prefill(args: argparse.Namespace) -> int:
         "sent": False,
         "tab_id": tab["id"],
         "style_warnings": style_warnings,
+        "style_check": style_check,
         **result,
     }
     _emit_json(payload)
@@ -921,7 +930,7 @@ def cmd_ai_send(args: argparse.Namespace) -> int:
 
     print(RISK_NOTICE, file=sys.stderr)
 
-    text, style_warnings, blocked = _prepare_chat_text(args)
+    text, style_warnings, blocked, style_check = _prepare_chat_text(args)
     if blocked:
         return 2
     port = cdp_client.resolve_port(args.port)
@@ -934,7 +943,7 @@ def cmd_ai_send(args: argparse.Namespace) -> int:
 
     prefill = _eval_json(ws_url, _build_prefill_js(text, args.surface)) or {}
     if not prefill.get("ok"):
-        _emit_json({"ok": False, "stage": "prefill", "style_warnings": style_warnings, **prefill})
+        _emit_json({"ok": False, "stage": "prefill", "style_warnings": style_warnings, "style_check": style_check, **prefill})
         return 1
 
     # Give reactive UI bindings a moment to enable the Send button.
@@ -946,6 +955,7 @@ def cmd_ai_send(args: argparse.Namespace) -> int:
                 "ok": False,
                 "stage": "send",
                 "style_warnings": style_warnings,
+                "style_check": style_check,
                 "prefill": prefill,
                 "click": click_res,
             }
@@ -958,6 +968,7 @@ def cmd_ai_send(args: argparse.Namespace) -> int:
         "sent": True,
         "tab_id": tab["id"],
         "style_warnings": style_warnings,
+        "style_check": style_check,
         "prefill": prefill,
         "click": click_res,
     }
@@ -1501,7 +1512,7 @@ def cmd_dialogue_info(args: argparse.Namespace) -> int:
 def cmd_dialogue_prefill(args: argparse.Namespace) -> int:
     if not _require_draft_confirm(args, "dialogue-prefill"):
         return 2
-    text, style_warnings, blocked = _prepare_chat_text(args)
+    text, style_warnings, blocked, style_check = _prepare_chat_text(args)
     if blocked:
         return 2
     port = cdp_client.resolve_port(args.port)
@@ -1513,6 +1524,7 @@ def cmd_dialogue_prefill(args: argparse.Namespace) -> int:
             "sent": False,
             "tab_id": tab["id"],
             "style_warnings": style_warnings,
+            "style_check": style_check,
             **res,
         }
     )
@@ -1564,7 +1576,7 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
         )
         return 2
     print(RISK_NOTICE, file=sys.stderr)
-    text, style_warnings, blocked = _prepare_chat_text(args)
+    text, style_warnings, blocked, style_check = _prepare_chat_text(args)
     if blocked:
         return 2
     port = cdp_client.resolve_port(args.port)
@@ -1577,7 +1589,7 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
 
     prefill = _dialogue_insert_text_via_cdp(ws_url, text)
     if not prefill.get("ok"):
-        _emit_json({"ok": False, "stage": "prefill", "style_warnings": style_warnings, **prefill})
+        _emit_json({"ok": False, "stage": "prefill", "style_warnings": style_warnings, "style_check": style_check, **prefill})
         return 1
     time.sleep(0.3)
     click_res = _eval_json(
@@ -1596,6 +1608,7 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
                 "ok": False,
                 "stage": "send",
                 "style_warnings": style_warnings,
+                "style_check": style_check,
                 "prefill": prefill,
                 "click": click_res,
             }
@@ -1608,6 +1621,7 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
         "finished": False,
         "tab_id": tab["id"],
         "style_warnings": style_warnings,
+        "style_check": style_check,
         "prefill": prefill,
         "click": click_res,
     }
@@ -1661,6 +1675,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--target", help="Target ID prefix")
     p_pre.add_argument("--match", help="Tab title/URL substring")
     p_pre.add_argument("--confirm-draft", action="store_true", help="Explicitly confirm draft-only prefill (never sends)")
+    p_pre.add_argument("--phase", choices=VALID_PHASES, default="middle", help="Dialogue turn phase: opening | middle (default) | closing")
     p_pre.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/prefilling")
     p_pre.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_pre.set_defaults(func=cmd_ai_prefill)
@@ -1693,6 +1708,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--poll", type=float, default=1.0)
     p_send.add_argument("--target", help="Target ID prefix")
     p_send.add_argument("--match", help="Tab title/URL substring")
+    p_send.add_argument("--phase", choices=VALID_PHASES, default="middle", help="Dialogue turn phase: opening | middle (default) | closing")
     p_send.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/sending")
     p_send.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_send.set_defaults(func=cmd_ai_send)
@@ -1740,6 +1756,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dp.add_argument("--confirm-draft", action="store_true", help="Explicitly confirm draft-only prefill (never sends)")
     p_dp.add_argument("--target", help="Target ID prefix")
     p_dp.add_argument("--match", help="Tab title/URL substring")
+    p_dp.add_argument("--phase", choices=VALID_PHASES, default="middle", help="Dialogue turn phase: opening | middle (default) | closing")
     p_dp.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/prefilling")
     p_dp.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_dp.set_defaults(func=cmd_dialogue_prefill)
@@ -1771,6 +1788,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("--poll", type=float, default=1.0)
     p_ds.add_argument("--target", help="Target ID prefix")
     p_ds.add_argument("--match", help="Tab title/URL substring")
+    p_ds.add_argument("--phase", choices=VALID_PHASES, default="middle", help="Dialogue turn phase: opening | middle (default) | closing")
     p_ds.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/sending")
     p_ds.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_ds.set_defaults(func=cmd_dialogue_send)

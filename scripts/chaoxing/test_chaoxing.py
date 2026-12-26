@@ -354,9 +354,38 @@ class ChaoxingPureHttpTests(unittest.TestCase):
             self.assertEqual(p_send.returncode, 2, msg=f"{subcmd}: {p_send.stderr}")
             self.assertIn("STYLE_WARN:", p_send.stderr)
 
-        # 4) --strip-markdown clears Markdown warnings so strict-style proceeds past style gate
-        # (fails later trying to reach CDP port with rc=1, NOT rc=2 style refusal)
+        # 4) --strip-markdown clears Markdown warnings; a two-beat conversational turn passes
+        # --strict-style past the style gate (fails later trying to reach CDP port with rc=1, NOT rc=2)
+        md_conversational = (
+            "嗯，这块我按你刚才说的改一下。**设备登记**放在 P4 下面，写入 `EquipStatus='正常'`。"
+            "比如刚入库的设备要送去维修的话，我单独加一条状态变更记录行不行？"
+        )
         p_stripped = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                copilot,
+                "--port",
+                "19999",
+                "dialogue-prefill",
+                "--text",
+                md_conversational,
+                "--confirm-draft",
+                "--strip-markdown",
+                "--strict-style",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        self.assertNotIn("STYLE_WARN:", p_stripped.stderr)
+        self.assertNotEqual(p_stripped.returncode, 2, msg=p_stripped.stderr)
+
+        # Stripping Markdown alone does NOT bypass the two-beat rule on a bare report fragment
+        p_bare = subprocess.run(
             [
                 sys.executable,
                 "-B",
@@ -377,8 +406,9 @@ class ChaoxingPureHttpTests(unittest.TestCase):
             errors="replace",
             check=False,
         )
-        self.assertNotIn("STYLE_WARN:", p_stripped.stderr)
-        self.assertNotEqual(p_stripped.returncode, 2, msg=p_stripped.stderr)
+        self.assertEqual(p_bare.returncode, 2, msg=p_bare.stderr)
+        self.assertIn("NO_FOLLOWUP_QUESTION", p_bare.stderr)
+        self.assertIn("NO_CONCRETE_EXAMPLE", p_bare.stderr)
 
 
 if __name__ == "__main__":
