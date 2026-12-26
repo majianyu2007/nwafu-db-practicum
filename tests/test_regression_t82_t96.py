@@ -628,11 +628,17 @@ class TestRegressionT82ToT96(unittest.TestCase):
             paths = manifest["paths"]
             base_src = collect_src_hashes(ws, paths)
 
-            # 1) Clean managed orphan staging dir -> removed
+            # 1) Clean managed orphan staging dir (with exact managed_hashes) -> removed
             clean_orphan = ws / ".staging_build-clean-001"
             clean_orphan.mkdir()
-            (clean_orphan / "a.txt").write_text("ok", encoding="utf-8")
-            write_managed_marker(clean_orphan, {"role": "deliverables"}, files=["a.txt"])
+            clean_file = clean_orphan / "a.txt"
+            clean_file.write_text("ok", encoding="utf-8")
+            write_managed_marker(
+                clean_orphan,
+                {"role": "deliverables"},
+                files=["a.txt"],
+                managed_hashes={"a.txt": sha256_file(clean_file)},
+            )
 
             # 2) Unmarked orphan staging dir -> preserved
             unmarked_orphan = ws / ".staging_build-unmarked-002"
