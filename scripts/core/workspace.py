@@ -449,9 +449,17 @@ class WorkspaceBuildLock:
         if not self._acquired:
             return
         try:
-            info, _ = self._read_lock_info()
-            if info is None or info.get("build_id") == self.build_id:
-                self.lock_path.unlink(missing_ok=True)
+            for attempt in range(5):
+                try:
+                    info, _ = self._read_lock_info()
+                    if info is None or info.get("build_id") == self.build_id:
+                        self.lock_path.unlink(missing_ok=True)
+                    break
+                except PermissionError:
+                    # Windows can transiently raise WinError 32 while a polling waiter reads the lock file.
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
         except OSError:
             pass
         finally:

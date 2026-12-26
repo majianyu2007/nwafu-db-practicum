@@ -287,32 +287,51 @@ class TestRegressionT21ToT32(unittest.TestCase):
 
     # T28: Two concurrent build subprocesses either fail cleanly with LOCKED or serialize safely
     def test_t28_concurrent_build_processes_serialized_or_rejected(self) -> None:
+        def _spawn_pair(lock_timeout: str, tmp_dir: Path, tag: str) -> list[tuple[int, str, str]]:
+            # Redirect stdout/stderr to files instead of PIPE to prevent the Windows 4KB pipe-buffer
+            # deadlock when a lock-holder blocks writing JSON while waiting on the other process.
+            procs: list[tuple[subprocess.Popen[bytes], Path, Path]] = []
+            for idx in (1, 2):
+                out_p = tmp_dir / f"{tag}_{idx}.out"
+                err_p = tmp_dir / f"{tag}_{idx}.err"
+                with out_p.open("wb") as out_f, err_p.open("wb") as err_f:
+                    proc = subprocess.Popen(
+                        [
+                            sys.executable,
+                            str(PRACTICUM),
+                            "build",
+                            "--dir",
+                            str(ws),
+                            "--encoding",
+                            "both",
+                            "--lock-timeout",
+                            lock_timeout,
+                            "--json",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=out_f,
+                        stderr=err_f,
+                    )
+                procs.append((proc, out_p, err_p))
+            results: list[tuple[int, str, str]] = []
+            for proc, out_p, err_p in procs:
+                rc = proc.wait(timeout=180)
+                results.append(
+                    (
+                        rc,
+                        out_p.read_text(encoding="utf-8", errors="replace"),
+                        err_p.read_text(encoding="utf-8", errors="replace"),
+                    )
+                )
+            return results
+
         with tempfile.TemporaryDirectory(prefix="reg_t28_") as tmp:
-            ws = Path(tmp) / "ws"
+            tmp_dir = Path(tmp)
+            ws = tmp_dir / "ws"
             self._init_and_build_sample(ws)
 
             # (a) Fail-fast conflict detection (lock-timeout=0)
-            p1 = subprocess.Popen(
-                [sys.executable, str(PRACTICUM), "build", "--dir", str(ws), "--encoding", "both", "--lock-timeout", "0", "--json"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            p2 = subprocess.Popen(
-                [sys.executable, str(PRACTICUM), "build", "--dir", str(ws), "--encoding", "both", "--lock-timeout", "0", "--json"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            out1, err1 = p1.communicate(timeout=120)
-            out2, err2 = p2.communicate(timeout=120)
-            results = [(p1.returncode, out1, err1), (p2.returncode, out2, err2)]
+            results = _spawn_pair("0", tmp_dir, "ff")
             successes = [r for r in results if r[0] == 0]
             self.assertGreaterEqual(len(successes), 1, f"At least one concurrent build must succeed: {results}")
             for rc, out, err in results:
@@ -321,30 +340,12 @@ class TestRegressionT21ToT32(unittest.TestCase):
                     self.assertEqual(payload.get("status"), "LOCKED", f"Unexpected concurrent failure: {out} {err}")
 
             # (b) Explicit wait timeout serializes both cleanly
-            p3 = subprocess.Popen(
-                [sys.executable, str(PRACTICUM), "build", "--dir", str(ws), "--encoding", "both", "--lock-timeout", "120", "--json"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            p4 = subprocess.Popen(
-                [sys.executable, str(PRACTICUM), "build", "--dir", str(ws), "--encoding", "both", "--lock-timeout", "120", "--json"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            out3, err3 = p3.communicate(timeout=180)
-            out4, err4 = p4.communicate(timeout=180)
+            ser_results = _spawn_pair("120", tmp_dir, "ser")
+            (rc3, out3, err3), (rc4, out4, err4) = ser_results
             self.assertEqual(
-                (p3.returncode, p4.returncode),
+                (rc3, rc4),
                 (0, 0),
-                f"p3=({p3.returncode}) {out3}{err3}\np4=({p4.returncode}) {out4}{err4}",
+                f"p3=({rc3}) {out3}{err3}\np4=({rc4}) {out4}{err4}",
             )
 
             # Final workspace must remain completely valid & uncorrupted
@@ -441,23 +442,25 @@ class TestRegressionT21ToT32(unittest.TestCase):
 
     # T31: Non-UTF-8 environment (PYTHONUTF8=0, no PYTHONIOENCODING) handles Chinese CLI & IO
     def test_t31_chinese_cli_and_io_under_non_utf8_env(self) -> None:
-        env = dict(os.environ)
-        env["PYTHONUTF8"] = "0"
-        env.pop("PYTHONIOENCODING", None)
-        if os.name != "nt":
-            env["LC_ALL"] = "C"
+        base_env = dict(os.environ)
+        base_env["PYTHONUTF8"] = "0"
+        base_env.pop("PYTHONIOENCODING", None)
 
-        # 1. search_kb Chinese query (fresh index build exercises UTF-8 path serialization)
+        strict_c_env = dict(base_env)
+        if os.name != "nt":
+            strict_c_env["LC_ALL"] = "C"
+
+        # 1. search_kb Chinese query (fresh index build under strict LC_ALL=C / PYTHONUTF8=0)
         with tempfile.TemporaryDirectory(prefix="reg_t31_kb_") as kb_tmp:
             kb_idx = Path(kb_tmp) / "kb-index.json"
-            r_kb = _run_py(SEARCH_KB, "DFD 父子平衡", "--index", str(kb_idx), "--rebuild", "--json", env=env)
+            r_kb = _run_py(SEARCH_KB, "DFD 父子平衡", "--index", str(kb_idx), "--rebuild", "--json", env=strict_c_env)
             self.assertEqual(r_kb.returncode, 0, r_kb.stderr or r_kb.stdout)
             self.assertNotIn("UnicodeEncodeError", r_kb.stderr)
             self.assertNotIn("UnicodeDecodeError", r_kb.stderr)
             kb_data = json.loads(r_kb.stdout)
             self.assertTrue(kb_data.get("hits"))
 
-        # 2. practicum init + check with Chinese title & path
+        # 2. practicum init (strict LC_ALL=C / PYTHONUTF8=0) + check (PYTHONUTF8=0, no PYTHONIOENCODING)
         with tempfile.TemporaryDirectory(prefix="reg_t31_") as tmp:
             ws = Path(tmp) / "中文工作区"
             r_init = _run_py(
@@ -469,14 +472,14 @@ class TestRegressionT21ToT32(unittest.TestCase):
                 str(ws),
                 "--with-sample",
                 "--json",
-                env=env,
+                env=strict_c_env,
             )
             self.assertEqual(r_init.returncode, 0, r_init.stderr or r_init.stdout)
             self.assertNotIn("UnicodeEncodeError", r_init.stderr)
             self.assertNotIn("UnicodeDecodeError", r_init.stderr)
             self.assertEqual(json.loads(r_init.stdout)["title"], "玩具进销存管理系统")
 
-            r_chk = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "draft", "--json", env=env)
+            r_chk = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "draft", "--json", env=base_env)
             self.assertEqual(r_chk.returncode, 0, r_chk.stderr or r_chk.stdout)
             self.assertNotIn("UnicodeEncodeError", r_chk.stderr)
             self.assertNotIn("UnicodeDecodeError", r_chk.stderr)
