@@ -46,6 +46,7 @@ CORE_REPO_FILES = (
     "scripts/oracle/package_sql.py",
     "scripts/ppt/build_pptx.py",
     "scripts/ppt/audit_pptx_quality.py",
+    "scripts/kb/search_kb.py",
     "scripts/practicum.py",
     "scripts/doctor.py",
     "scripts/install.sh",
@@ -53,6 +54,7 @@ CORE_REPO_FILES = (
     "templates/typst/starter.typ",
     "references/install.md",
     "references/workspace.md",
+    "references/kb/README.md",
     "references/practicum-requirements/README.md",
     "references/official-docs/README.md",
     "references/course-notes/README.md",
@@ -365,7 +367,11 @@ def check_browser(skip_network: bool = False) -> dict[str, Any]:
     else:
         status = "warn"
         summary = "No Chromium browser (Chrome/Edge/Chromium/Brave) detected"
-        hint = "Install Chrome, Edge, or Brave (or set MANAGED_BROWSER_BIN) for visible Chaoxing login."
+        hint = (
+            "Tier 1: install Chrome/Edge/Brave (or set MANAGED_BROWSER_BIN). "
+            "Tier 2 (no Chromium/CDP): use cli.py import-cookies or Clipboard Relay mode. "
+            "Tier 3: all core practicum tools work 100% offline."
+        )
 
     return {
         "name": "browser",

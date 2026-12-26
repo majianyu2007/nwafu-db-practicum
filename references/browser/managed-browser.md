@@ -78,7 +78,19 @@ python3 scripts/browser/chaoxing_copilot.py ai-send \
 
 ---
 
-## 4. 协作闭环与排障
+## 4. 三层降级与无浏览器兼容协议
+
+同学环境未安装 Chrome/Chromium 或无法打开 CDP 端口时，按以下三层自动降级（核心实训功能不受影响）：
+
+| 层级 | 适用环境 | 可用能力与切换方式 |
+|---|---|---|
+| **Tier 1（默认）** | 本机有 Chrome / **Microsoft Edge（Windows 10/11 自带）** / Chromium / Brave | `python3 scripts/browser/launch_managed_browser.py --nwafu` 零依赖（无需 Playwright/pip）拉起可见窗口并启用本地 CDP；支持 `sync-cookies` 与 `chaoxing_copilot.py` 双模式控制 |
+| **Tier 2（无 Chromium / SSH / Safari / Firefox / CDP 被阻断）** | 无法启动 Chromium CDP | **只读超星查询**：改用 `python3 scripts/chaoxing/cli.py import-cookies --cookie-header "..."`（从任意浏览器 DevTools 复制 `Cookie:`）、`--from-file cookies.txt --format netscape` 或 `login`（非 SSO）。<br>**AI 助教 / AI 陪练**：退化为**文本接力模式（Clipboard Relay）**——Agent 基于 `scripts/kb/search_kb.py` 起草单轮提示词 → 用户粘贴到超星 App/浏览器发送并把回复贴回 → Agent 核对权威资料后再起草下一轮 |
+| **Tier 3（纯离线）** | 无网络或完全不用浏览器 | `search_kb.py`、Edraw TFD/DFD/E-R（`.edx`/`.svg`）、QA 校验、SSOT 表格渲染、Oracle 19c 校验与 UTF-8/GBK 打包、`qu-ai-wei`、Typst、零依赖 `.pptx` 构建器及 `practicum.py` **100% 离线运行** |
+
+---
+
+## 5. 协作闭环与排障
 
 1. **Cookie 同步**：拉起浏览器并请用户手动登录 → `cdp_client.py tabs` 确认已离开 `passport2.chaoxing.com/login` → 运行 `python3 scripts/chaoxing/cli.py sync-cookies`（详见 [`../chaoxing-api/README.md`](../chaoxing-api/README.md)）。
 2. **Chrome 136+ 端口不开放**：务必使用专用 `--profile`（通过 `launch_managed_browser.py` 启动）。

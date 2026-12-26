@@ -3,14 +3,14 @@
 面向西北农林科技大学（NWAFU）《数据库综合实践》（**Oracle 19c + PL/SQL Developer**）的跨平台 Agent Skill（支持 macOS / Linux / Windows 及 Antigravity / Claude Code / Codex）。
 
 > **核心理念：你不需要读任何文档，也不需要记命令。**
-> 运行一条安装脚本后，直接用自然语言和 AI 对话即可——AI 会静默查阅内置的官方技术规范、超星 4 份教学文档与 4 节实践视频精读、18 篇课堂笔记、《数据库系统概论（第6版）》全书文本，并自动通过统一工作区 CLI（`init`/`build`/`check`）编排浏览器协作、超星只读查询/AI 陪练副驾、**Edraw 7.0 & 8–14 原生 `.edx` + `.svg`**（TFD/DFD/E-R）、SSOT Typst/Markdown 表格渲染、DFD/DD/3NF 自动化 QA、Oracle 19c SQL 静态校验与跨系统 **UTF-8/GBK** 打包、Typst 论文排版、零依赖可编辑 `.pptx` 5 分钟答辩 PPT 及 `qu-ai-wei` 去 AI 味润色。
+> 运行一条安装脚本后，直接用自然语言和 AI 对话即可——AI 会通过内置低上下文 BM25 检索引擎（`scripts/kb/search_kb.py`）精准查阅官方技术规范、超星 4 份教学文档与 4 节实践视频精读、18 篇课堂笔记、《数据库系统概论（第6版）》全书文本并在回复中附上引用依据；通过统一工作区 CLI（`init`/`build`/`check`）编排三层降级浏览器协作（Edge/Chrome CDP、Cookie 导入/文本接力、纯离线）、超星只读查询/AI 陪练副驾、**Edraw 7.0 & 8–14 原生 `.edx` + `.svg`**（TFD/DFD/E-R）、SSOT Typst/Markdown 表格渲染、DFD/DD/3NF 自动化 QA、Oracle 19c SQL 静态校验与跨系统 **UTF-8/GBK** 打包、Typst 论文排版、零依赖可编辑 `.pptx` 5 分钟答辩 PPT 及 `qu-ai-wei` 去 AI 味润色。
 
 ---
 
 ## 直接这样对 AI 说
 
 - **一键建项目工作区**：「在技能仓库外帮我初始化一个新选题工作区，后面帮我一键构建所有图表/SQL/PPT 并出总检报告」（底层调用 `scripts/practicum.py init|build|check`）
-- **查超星资料、作业与 AI 陪练**：「帮我看看超星《数据库综合实践》有哪些资料、作业、任务点和 AI 实践」/「帮我在超星 AI 陪练里预填一个需求分析问题」
+- **查超星资料、作业与 AI 陪练（没装 Chrome 也可用）**：「帮我看看超星《数据库综合实践》有哪些资料、作业、任务点和 AI 实践」/「帮我在超星 AI 陪练里预填一个需求分析问题」（无 Chromium/Edge 时自动支持 Cookie 导入、文本接力或全离线推进）
 - **选题、需求分析与自动 QA**：「评估一下这个选题，按官方标准生成 TFD 业务流程图、三层 DFD（直出 Edraw `.edx` + `.svg`）和五表数据字典，并自动做平衡与一致性检查」
 - **概念、逻辑设计与 3NF 核验**：「画出分 E-R 和全局 E-R（`.edx` + `.svg`），转关系模式并用 Armstrong 闭包自动验证每表达到 3NF，再直接渲染成论文用的 Typst 三线表和 Markdown 表」
 - **Oracle 19c 实装与跨系统打包**：「生成能在 PL/SQL Developer 直接跑的 Oracle 19c 建表、每表 15 行真实数据、视图、索引、存储过程与触发器，跑完静态校验再打包成 UTF-8 主包 + Windows GBK/CRLF 镜像脚本包」
