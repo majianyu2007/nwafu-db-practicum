@@ -1,6 +1,6 @@
 # 西北农林科技大学《数据库综合实践》技术交付标准（P0 权威基准）
 
-> **Agent 使用协议**：本文档是本技能对课程**全部技术交付标准、硬性质量规范与产出权重的唯一权威汇总（SSOT）**，已整合超星 4 份官方教学文档（分篇详版见 [`../official-docs/README.md`](../official-docs/README.md)）。
+> **Agent 使用协议**：本文档是本技能对课程**全部技术交付标准、硬性质量规范与产出权重的唯一权威汇总（SSOT）**，已整合超星 4 份官方教学文档与 4 节教学视频精读（分篇详版见 [`../official-docs/README.md`](../official-docs/README.md)）。
 > - **聚焦干活、按需切入**：本文不列排期表或行政事务；用户指令切入哪一模块，Agent 即按对应标准执行并在完成后给 1–3 个下一步建议。
 > - **口径分工**：Oracle 19c 详细 SQL/PL-SQL 语法与 PL/SQL Developer 窗口/排错口径统一查阅 [`../course-notes/README.md`](../course-notes/README.md#三nwafu-课堂-oracle-19c-与-plsql-developer-口径备忘)；范式与设计理论查阅 [`../textbook/README.md`](../textbook/README.md)。
 
@@ -29,7 +29,7 @@
   3. **数据流（`Fn`）**：编号、名称、简述、来源、去向、组成、数据流量、高峰流量；
   4. **处理逻辑（`Pn.m`）**：编号、名称、简述、输入流、处理、输出流、处理频率（**仅写最底层基本处理**）；
   5. **数据存储（`Sn`）**：编号、名称、简述、组成、相关联的处理。
-- **深度查库与出图**：[`../official-docs/requirements-analysis-guide.md`](../official-docs/requirements-analysis-guide.md)、[`../edraw/README.md`](../edraw/README.md)（`scripts/edraw/generate_edraw.py --mode dfd` 直出 Edraw 7.0 `.edx` + `.svg`）、[`../textbook/chapters/ch07-数据库设计.md`](../textbook/chapters/ch07-数据库设计.md)（7.1–7.2，p.201–211）、[`第11周笔记`](../course-notes/数据库原理与应用/2026-11-16%20第11周%20第三范式、数据库设计概述与故障恢复.md)。
+- **深度查库、出图与自动校验**：[`../official-docs/requirements-analysis-guide.md`](../official-docs/requirements-analysis-guide.md)、[`../official-docs/practicum-videos.md`](../official-docs/practicum-videos.md)（视频增量避坑：`P0` 用动词、TFD ≥3 项核心业务、`S` 须有写入流、`E` 不入 DD 等）、[`../edraw/README.md`](../edraw/README.md)（`scripts/edraw/generate_edraw.py --mode dfd` 直出 `.edx` + `.svg`）、[`../qa/README.md`](../qa/README.md)（`scripts/qa/check_artifacts.py` 自动核验 DFD/DD 平衡与对应）、[`../textbook/chapters/ch07-数据库设计.md`](../textbook/chapters/ch07-数据库设计.md)（7.1–7.2，p.201–211）。
 
 ### 模块二：概念结构设计
 - **自底向上两步法**：
@@ -44,7 +44,7 @@
   2. **逐表 3NF 证明（强制要求）**：写出每表候选码与基本函数依赖集，证明满足 1NF/2NF/3NF；若不满足，按“一事一地”分解并证明**无损连接性**与**保持函数依赖**。
   3. **外模式（视图 View）**：面向角色权限隔离、用户别名习惯与简化多表查询设计视图，写明用途与基表来源。
 - **物理设计（索引 Index）**：针对高频 `WHERE`、外键 `JOIN`、`ORDER BY`/`GROUP BY` 与唯一业务列设计索引，用表格列明索引名、表、列、类型与理由（注意 PK/UNIQUE 在 Oracle 中自动建唯一索引，勿重复建）。
-- **深度查库**：[`../textbook/chapters/ch06-关系数据理论.md`](../textbook/chapters/ch06-关系数据理论.md)、[`../textbook/chapters/ch09-关系数据库存储管理.md`](../textbook/chapters/ch09-关系数据库存储管理.md)、[`第10周`](../course-notes/数据库原理与应用/2026-11-09%20第10周%20前触发器、函数依赖与第二范式.md) & [`第11周`](../course-notes/数据库原理与应用/2026-11-16%20第11周%20第三范式、数据库设计概述与故障恢复.md)、[`第4周 09-30 索引`](../course-notes/数据库原理与应用/2026-09-30%20第4周%20表结构修改与索引原理.md)、[`第7周 视图`](../course-notes/数据库原理与应用/2026-10-19%20第7周%20空值处理与视图更新.md)。
+- **深度查库与自动校验**：[`../qa/README.md`](../qa/README.md)（`scripts/qa/check_artifacts.py` 自动跑 E-R 映射、Armstrong `X+` 候选码与 2NF/3NF 判定）、[`../textbook/chapters/ch06-关系数据理论.md`](../textbook/chapters/ch06-关系数据理论.md)、[`../textbook/chapters/ch09-关系数据库存储管理.md`](../textbook/chapters/ch09-关系数据库存储管理.md)、[`第10周`](../course-notes/数据库原理与应用/2026-11-09%20第10周%20前触发器、函数依赖与第二范式.md) & [`第11周`](../course-notes/数据库原理与应用/2026-11-16%20第11周%20第三范式、数据库设计概述与故障恢复.md)、[`第4周 09-30 索引`](../course-notes/数据库原理与应用/2026-09-30%20第4周%20表结构修改与索引原理.md)、[`第7周 视图`](../course-notes/数据库原理与应用/2026-10-19%20第7周%20空值处理与视图更新.md)。
 
 ### 模块四：Oracle 19c 数据库实施
 - **严格遵循 Oracle 19c + PL/SQL Developer 口径**：所有数据类型、约束、窗口分工（SQL/Command/Test Window）、独立行 `/`、`SHOW ERRORS`、`USER_ERRORS` 与 `ORA-04091` 避坑规范统一以 [`../course-notes/README.md`](../course-notes/README.md#三nwafu-课堂-oracle-19c-与-plsql-developer-口径备忘) 为唯一准绳。
@@ -55,8 +55,7 @@
   4. **视图**：`CREATE OR REPLACE VIEW ... [WITH CHECK OPTION]` 并做查询/更新验证；
   5. **存储过程**：覆盖 `IN`/`OUT` 参数、游标、`EXCEPTION` 与事务控制；
   6. **触发器**：覆盖业务校验/联动/日志（改本表列值必须用 `BEFORE ... FOR EACH ROW` 赋 `:NEW`）。
-- **推荐 5 层可重跑脚本结构**（Command Window 一键跑通）：
-  `01_schema_tables.sql` → `02_seed_data.sql` → `03_indexes_views.sql` → `04_procedures_triggers.sql` → `05_verification_queries.sql`（含正常路径、视图、过程调用、触发器与违约拦截测试）。
+- **自动化校验与分步打包**：通过 [`../oracle/README.md`](../oracle/README.md) 调用 `scripts/oracle/validate_oracle_sql.py`（检查方言红线、独立行 `/`、`COMMIT;`、`ORA-04091`、每表 10–20 行与 6 类对象完整度）及 `scripts/oracle/package_sql.py` 生成 PL/SQL Developer Command Window 可一键运行的 `01_schema.sql`..`04_verify.sql`、`run_all.sql` 与 `exp`/`imp` 脚本模板。
 - **备份与迁移**：按 [`../official-docs/oracle-import-export.md`](../official-docs/oracle-import-export.md) 使用 `exp`/`imp`（导入时“忽略创建错误”与“导入整个导出文件”均答 `yes`），同时保留纯文本 `.sql` 脚本。
 
 ### 模块五：撰写综合训练课程论文（占总评 50%）
@@ -64,7 +63,7 @@
 - **配套流水线**：[`../typst/guide.md`](../typst/guide.md)（教师模板转 Typst 排版编译）+ [`../qu-ai-wei/db-practicum-adaptation.md`](../qu-ai-wei/db-practicum-adaptation.md)（内嵌模式去 AI 味）。
 
 ### 模块六：汇报交流与完善提交（占总评 20%）
-- **~5 分钟汇报 PPT（建议 8–10 页，严控超时）**：封面（15s）→ 选题背景与核心 DFD（45s）→ 分/全局 E-R 与冲突消解（45s）→ 关系模式 + 典型表 3NF 分解 + 视图/索引（60s）→ Oracle 19c 真实数据与 1–2 个高含金量存储过程/触发器实测截图（90s）→ 真实踩坑复盘与改进 + 致谢（45s）。
+- **~5 分钟汇报 PPT（建议 8–10 页，严控超时）**：默认走 [`../ppt/README.md`](../ppt/README.md)（内嵌 `nature-paper2ppt` 流程 + **幻灯片正文与逐页讲稿双端强制 `qu-ai-wei` 去 AI 味** + `scripts/ppt/audit_pptx_quality.py` 质量/时长审计；用户要求时亦可输出离线 16:9 Typst 幻灯片 `scripts/ppt/typst_slides_starter.typ`）。
 - 汇报后根据反馈修订论文，归档全套材料（论文、Oracle SQL 脚本/`.dmp`、PPT、阶段文档）。
 
 ---
