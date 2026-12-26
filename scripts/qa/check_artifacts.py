@@ -45,7 +45,14 @@ def run_qa(
     schema_summary: SchemaSummary | None = None
 
     if dfd_files or dfd_dirs:
-        paths, path_issues = collect_dfd_paths(dfd_files or [], dfd_dirs or [])
+        exclude = {
+            Path(p).expanduser().resolve()
+            for p in (dd_file, er_file, relations_file)
+            if p
+        }
+        paths, path_issues = collect_dfd_paths(
+            dfd_files or [], dfd_dirs or [], exclude_paths=exclude
+        )
         all_issues.extend(path_issues)
         dfd_summary = check_dfd(paths)
         all_issues.extend(dfd_summary.issues)

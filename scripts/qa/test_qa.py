@@ -43,6 +43,37 @@ class TestValidProject(unittest.TestCase):
         self.assertEqual(report["counts"]["errors"], 0)
         self.assertEqual(report["counts"]["warnings"], 0)
 
+    def test_cli_mixed_dfd_dir_skips_non_dfd_specs_strict(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(CLI),
+                "--strict",
+                "--dfd-dir", str(VALID_DIR),
+                "--dd", str(VALID_DIR / "dd.json"),
+                "--er", str(VALID_DIR / "er_global.json"),
+                "--relations", str(VALID_DIR / "relations.json"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+        self.assertIn("[DFD] pages=5 flows=21 stores=4 parents=4 leaves=9", proc.stdout)
+        self.assertIn("Summary: PASS (0 error(s), 0 warning(s)", proc.stdout)
+
+    def test_dfd_dir_only_ignores_non_dfd_json(self) -> None:
+        report = run_qa(dfd_dirs=[str(VALID_DIR)])
+        self.assertTrue(report["ok"], msg=report["issues"])
+        self.assertEqual(report["counts"]["errors"], 0)
+        self.assertEqual(report["counts"]["warnings"], 0)
+        self.assertEqual(report["dfd"]["pages"], 5)
+
+    def test_explicit_dfd_flag_stays_strict_on_non_dfd_file(self) -> None:
+        report = run_qa(dfd_files=[str(VALID_DIR / "dd.json")])
+        self.assertFalse(report["ok"])
+        self.assertIn("DFD-R3-ISOLATED", _codes(report, "error"))
+
     def test_cli_multi_dfd_args_pass_strict(self) -> None:
         dfd_files = sorted(str(p) for p in VALID_DIR.glob("dfd_*.json"))
         proc = subprocess.run(

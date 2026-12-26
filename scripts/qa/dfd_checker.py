@@ -137,17 +137,59 @@ def load_dfd_specs(paths: list[Path]) -> tuple[list[tuple[str, dict[str, Any]]],
     return specs, issues
 
 
-def collect_dfd_paths(dfd_files: list[str], dfd_dirs: list[str]) -> tuple[list[Path], list[Issue]]:
+_NON_DFD_KEYS = frozenset(
+    {"data_items", "data_structures", "data_flows", "data_stores", "entities", "relationships", "relations"}
+)
+
+
+def _looks_like_dfd_obj(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if any(k in obj for k in _NON_DFD_KEYS):
+        return False
+    return any(k in obj for k in ("flows", "externals", "stores", "boundary", "processes"))
+
+
+def _is_dfd_spec_file(path: Path) -> bool:
+    """Return True if a JSON file looks like a DFD spec (used when auto-scanning --dfd-dir)."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        # Keep unreadable/broken JSON so load_dfd_specs reports an explicit error.
+        return True
+    if not isinstance(raw, dict):
+        return False
+    if isinstance(raw.get("pages"), list):
+        pages = [p for p in raw["pages"] if isinstance(p, dict)]
+        return bool(pages) and any(_looks_like_dfd_obj(p) for p in pages)
+    return _looks_like_dfd_obj(raw)
+
+
+def collect_dfd_paths(
+    dfd_files: list[str],
+    dfd_dirs: list[str],
+    *,
+    exclude_paths: set[Path] | None = None,
+) -> tuple[list[Path], list[Issue]]:
     paths: list[Path] = []
     issues: list[Issue] = []
+    excluded = {p.resolve() for p in (exclude_paths or set())}
     for d in dfd_dirs:
         dp = Path(d).expanduser()
         if not dp.is_dir():
             issues.append(Issue("error", "DFD-DIR-NOT-FOUND", f"DFD directory not found: {dp}"))
             continue
-        found = sorted(p for p in dp.glob("*.json") if p.is_file())
+        found = []
+        for p in sorted(dp.glob("*.json")):
+            if not p.is_file():
+                continue
+            if p.resolve() in excluded:
+                continue
+            if not _is_dfd_spec_file(p):
+                continue
+            found.append(p)
         if not found:
-            issues.append(Issue("warning", "DFD-DIR-EMPTY", f"No .json files found in DFD directory: {dp}"))
+            issues.append(Issue("warning", "DFD-DIR-EMPTY", f"No DFD .json files found in DFD directory: {dp}"))
         paths.extend(found)
     for f in dfd_files:
         paths.append(Path(f).expanduser())
