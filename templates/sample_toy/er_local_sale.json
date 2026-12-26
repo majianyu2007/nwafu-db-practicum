@@ -1,0 +1,73 @@
+{
+  "title": "玩具进销存管理系统——销售与报损局部 E-R 图",
+  "page_name": "销售与报损局部E-R图",
+  "show_attributes": true,
+  "entities": [
+    {
+      "id": "customer",
+      "name": "顾客",
+      "attributes": [
+        {"name": "CustNo", "pk": true},
+        {"name": "CustName"},
+        {"name": "Phone"}
+      ]
+    },
+    {
+      "id": "sale",
+      "name": "销售单",
+      "attributes": [
+        {"name": "SaleNo", "pk": true},
+        {"name": "SaleDate"}
+      ]
+    },
+    {
+      "id": "toy",
+      "name": "玩具商品",
+      "attributes": [
+        {"name": "ToyNo", "pk": true},
+        {"name": "ToyName"},
+        {"name": "StockQty"}
+      ]
+    },
+    {
+      "id": "damage",
+      "name": "报损单",
+      "attributes": [
+        {"name": "DmgNo", "pk": true},
+        {"name": "DmgQty"},
+        {"name": "Reason"},
+        {"name": "DmgDate"}
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "r_order",
+      "name": "购买",
+      "ends": [
+        {"entity": "customer", "card": "1"},
+        {"entity": "sale", "card": "n"}
+      ]
+    },
+    {
+      "id": "r_sell_item",
+      "name": "销售明细",
+      "ends": [
+        {"entity": "toy", "card": "m"},
+        {"entity": "sale", "card": "n"}
+      ],
+      "attributes": [
+        {"name": "Qty"},
+        {"name": "UnitPrice"}
+      ]
+    },
+    {
+      "id": "r_loss",
+      "name": "报损登记",
+      "ends": [
+        {"entity": "toy", "card": "1"},
+        {"entity": "damage", "card": "n"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "data_items": [
+    {"id": "DI-1", "name": "SupNo", "meaning": "供应商编号", "relation": "—", "type": "VARCHAR2", "length": 12, "range": "非空唯一"},
+    {"id": "DI-2", "name": "SupName", "meaning": "供应商名称", "relation": "—", "type": "VARCHAR2", "length": 80, "range": "非空"},
+    {"id": "DI-3", "name": "ToyNo", "meaning": "玩具编号", "relation": "—", "type": "VARCHAR2", "length": 12, "range": "非空唯一"},
+    {"id": "DI-4", "name": "ToyName", "meaning": "玩具名称", "relation": "—", "type": "VARCHAR2", "length": 80, "range": "非空"},
+    {"id": "DI-5", "name": "Qty", "meaning": "数量", "relation": "—", "type": "NUMBER", "length": 10, "range": ">0"},
+    {"id": "DI-6", "name": "UnitPrice", "meaning": "单价", "relation": "—", "type": "NUMBER", "length": "10,2", "range": ">0"},
+    {"id": "DI-7", "name": "Amount", "meaning": "金额", "relation": "Qty*UnitPrice", "type": "NUMBER", "length": "12,2", "range": ">=0"},
+    {"id": "DI-8", "name": "OrderNo", "meaning": "业务单据编号（采购/报损/销售统一口径）", "relation": "—", "type": "VARCHAR2", "length": 16, "range": "非空唯一"},
+    {"id": "DI-9", "name": "BizDate", "meaning": "业务日期", "relation": "—", "type": "DATE", "length": "", "range": "有效日期"},
+    {"id": "DI-10", "name": "CustNo", "meaning": "客户编号", "relation": "—", "type": "VARCHAR2", "length": 12, "range": "非空唯一"},
+    {"id": "DI-11", "name": "Reason", "meaning": "报损或调整原因", "relation": "—", "type": "VARCHAR2", "length": 120, "range": "非空"},
+    {"id": "DI-12", "name": "SupPhone", "meaning": "供应商联系电话", "relation": "—", "type": "VARCHAR2", "length": 20, "range": "非空唯一"},
+    {"id": "DI-13", "name": "StockQty", "meaning": "玩具当前在库数量", "relation": "—", "type": "NUMBER", "length": 10, "range": ">=0"},
+    {"id": "DI-14", "name": "SalePrice", "meaning": "玩具标准售价", "relation": "—", "type": "NUMBER", "length": "10,2", "range": ">0"},
+    {"id": "DI-15", "name": "CustName", "meaning": "客户姓名", "relation": "—", "type": "VARCHAR2", "length": 60, "range": "非空"},
+    {"id": "DI-16", "name": "Phone", "meaning": "客户联系电话", "relation": "—", "type": "VARCHAR2", "length": 20, "range": "非空唯一"},
+    {"id": "DI-17", "name": "PurNo", "meaning": "采购入库单编号", "relation": "—", "type": "VARCHAR2", "length": 16, "range": "非空唯一"},
+    {"id": "DI-18", "name": "PurDate", "meaning": "采购入库日期", "relation": "—", "type": "DATE", "length": "", "range": "有效日期"},
+    {"id": "DI-19", "name": "DmgNo", "meaning": "报损单编号", "relation": "—", "type": "VARCHAR2", "length": 16, "range": "非空唯一"},
+    {"id": "DI-20", "name": "DmgQty", "meaning": "报损数量", "relation": "—", "type": "NUMBER", "length": 10, "range": ">0"},
+    {"id": "DI-21", "name": "DmgDate", "meaning": "报损登记日期", "relation": "—", "type": "DATE", "length": "", "range": "有效日期"},
+    {"id": "DI-22", "name": "SaleNo", "meaning": "销售单编号", "relation": "—", "type": "VARCHAR2", "length": 16, "range": "非空唯一"},
+    {"id": "DI-23", "name": "SaleDate", "meaning": "销售日期", "relation": "—", "type": "DATE", "length": "", "range": "有效日期"}
+  ],
+  "data_structures": [
+    {"id": "DS-1", "name": "SupplierInfo", "meaning": "供应商基础信息", "composition": ["DI-1", "DI-2", "DI-12"]},
+    {"id": "DS-2", "name": "LineItem", "meaning": "商品明细行", "composition": ["DI-3", "DI-4", "DI-5", "DI-6"]},
+    {"id": "DS-3", "name": "OrderHeader", "meaning": "单据头", "composition": ["DI-8", "DI-9", "DI-7"]},
+    {"id": "DS-4", "name": "CustomerInfo", "meaning": "客户基础信息", "composition": ["DI-10", "DI-15", "DI-16"]}
+  ],
+  "data_flows": [
+    {"id": "F1", "name": "采购订货单", "description": "向供应商发出的订货单", "source": "P1.1", "target": "E1", "composition": ["DS-3", "DS-1", "DS-2"], "volume": "30次/月", "peak_volume": "60次/月"},
+    {"id": "F2", "name": "送货单与发票", "description": "供应商随货提交的凭证", "source": "E1", "target": "P1.2", "composition": ["DS-3", "DS-1", "DS-2"], "volume": "30次/月", "peak_volume": "60次/月"},
+    {"id": "F3", "name": "货款支付凭据", "description": "采购结算付款回执", "source": "P1.3", "target": "E1", "composition": ["DI-8", "DI-1", "DI-7", "DI-9"], "volume": "30次/月", "peak_volume": "60次/月"},
+    {"id": "F4", "name": "购货请求与货款", "description": "顾客选购明细及付款", "source": "E2", "target": "P3.1", "composition": ["DS-4", "DS-2", "DI-7"], "volume": "500次/月", "peak_volume": "1200次/月"},
+    {"id": "F5", "name": "销售小票", "description": "打印给顾客的销售凭证", "source": "P3.2", "target": "E2", "composition": ["DS-3", "DS-4", "DS-2"], "volume": "500次/月", "peak_volume": "1200次/月"},
+    {"id": "F6", "name": "采购明细", "description": "写入采购记录的明细", "source": "P1.3", "target": "S2", "composition": ["DI-17", "DI-18", "DS-1", "DS-2"], "volume": "30次/月", "peak_volume": "60次/月"},
+    {"id": "F7", "name": "入库数量", "description": "验收后增加库存数量", "source": "P1.2", "target": "S1", "composition": ["DI-3", "DI-13", "DI-9"], "volume": "30次/月", "peak_volume": "60次/月"},
+    {"id": "F8", "name": "当前库存清单", "description": "盘点读取的账面库存", "source": "S1", "target": "P2.1", "composition": ["DI-3", "DI-4", "DI-13", "DI-14"], "volume": "4次/月", "peak_volume": "8次/月"},
+    {"id": "F9", "name": "盘点修正量", "description": "按实盘修正账面库存", "source": "P2.2", "target": "S1", "composition": ["DI-3", "DI-13", "DI-11"], "volume": "4次/月", "peak_volume": "8次/月"},
+    {"id": "F10", "name": "报损记录单", "description": "登记破损商品及数量", "source": "P2.3", "target": "S3", "composition": ["DI-19", "DI-3", "DI-20", "DI-11", "DI-21"], "volume": "10次/月", "peak_volume": "20次/月"},
+    {"id": "F11", "name": "库存校验", "description": "查询商品可用库存", "source": "S1", "target": "P3.1", "composition": ["DI-3", "DI-13"], "volume": "500次/月", "peak_volume": "1200次/月"},
+    {"id": "F12", "name": "出库扣减", "description": "售出后扣减库存数量", "source": "P3.2", "target": "S1", "composition": ["DI-3", "DI-13", "DI-9"], "volume": "500次/月", "peak_volume": "1200次/月"},
+    {"id": "F13", "name": "销售明细", "description": "写入销售记录的明细", "source": "P3.3", "target": "S4", "composition": ["DI-22", "DI-23", "DS-4", "DS-2"], "volume": "500次/月", "peak_volume": "1200次/月"},
+    {"id": "F14", "name": "历史采购汇总", "description": "用于核对的采购流水", "source": "S2", "target": "P2.1", "composition": ["DI-17", "DI-18", "DI-3", "DI-5"], "volume": "4次/月", "peak_volume": "8次/月"},
+    {"id": "F15", "name": "报损补货参考", "description": "近月报损数据辅助采购", "source": "S3", "target": "P1.1", "composition": ["DI-3", "DI-20", "DI-11"], "volume": "10次/月", "peak_volume": "20次/月"},
+    {"id": "F16", "name": "销售流水核对", "description": "用于核对的销售流水", "source": "S4", "target": "P2.1", "composition": ["DI-22", "DI-23", "DI-3", "DI-5"], "volume": "4次/月", "peak_volume": "8次/月"},
+    {"id": "F17", "name": "验收单", "description": "入库验收确认单", "source": "P1.2", "target": "P1.3", "composition": ["DS-3", "DS-1", "DS-2"], "volume": "30次/月", "peak_volume": "60次/月"},
+    {"id": "F18", "name": "盘盈盘亏结果", "description": "账实比对差异清单", "source": "P2.1", "target": "P2.2", "composition": ["DI-3", "DI-13", "DI-11"], "volume": "4次/月", "peak_volume": "8次/月"},
+    {"id": "F19", "name": "损坏商品清单", "description": "盘点发现的破损商品", "source": "P2.1", "target": "P2.3", "composition": ["DI-3", "DI-20", "DI-11"], "volume": "4次/月", "peak_volume": "10次/月"},
+    {"id": "F20", "name": "有效订单", "description": "库存充足的待结订单", "source": "P3.1", "target": "P3.2", "composition": ["DS-4", "DS-2", "DI-7"], "volume": "500次/月", "peak_volume": "1200次/月"},
+    {"id": "F21", "name": "已结订单", "description": "已完成扣减的销售单", "source": "P3.2", "target": "P3.3", "composition": ["DI-22", "DI-23", "DS-4", "DS-2"], "volume": "500次/月", "peak_volume": "1200次/月"}
+  ],
+  "processes": [
+    {"id": "P1.1", "name": "制定采购单", "description": "依据报损补货参考生成采购订货单", "inputs": ["F15"], "logic": "统计需补货玩具并生成订货单发给供应商", "outputs": ["F1"], "frequency": "30次/月"},
+    {"id": "P1.2", "name": "验收入库", "description": "核对送货单与发票并更新库存", "inputs": ["F2"], "logic": "清点数量合格后入库并传递验收单", "outputs": ["F7", "F17"], "frequency": "30次/月"},
+    {"id": "P1.3", "name": "采购结算", "description": "依据验收单付款并记账", "inputs": ["F17"], "logic": "核算应付金额并记录采购明细", "outputs": ["F3", "F6"], "frequency": "30次/月"},
+    {"id": "P2.1", "name": "账实核对", "description": "综合库存与进销流水核对差异", "inputs": ["F8", "F14", "F16"], "logic": "比对账面与实盘差异并分流破损商品", "outputs": ["F18", "F19"], "frequency": "4次/月"},
+    {"id": "P2.2", "name": "库存修正", "description": "按差异更新账面库存", "inputs": ["F18"], "logic": "将盘盈盘亏数量写入库存账目", "outputs": ["F9"], "frequency": "4次/月"},
+    {"id": "P2.3", "name": "报损登记", "description": "记录破损商品与原因", "inputs": ["F19"], "logic": "生成报损记录单并归档", "outputs": ["F10"], "frequency": "10次/月"},
+    {"id": "P3.1", "name": "选购校验", "description": "核验顾客购货库存充足性", "inputs": ["F4", "F11"], "logic": "比对请求数量与可用库存，通过则生成有效订单", "outputs": ["F20"], "frequency": "500次/月"},
+    {"id": "P3.2", "name": "出库结算", "description": "扣减库存并出具小票", "inputs": ["F20"], "logic": "扣减库存数量，打印销售小票并转交记账", "outputs": ["F5", "F12", "F21"], "frequency": "500次/月"},
+    {"id": "P3.3", "name": "销售记账", "description": "归档已结销售单明细", "inputs": ["F21"], "logic": "将已结订单写入销售记录", "outputs": ["F13"], "frequency": "500次/月"}
+  ],
+  "data_stores": [
+    {"id": "S1", "name": "库存账目", "description": "玩具当前在库数量与售价记录", "composition": ["DI-3", "DI-4", "DI-13", "DI-14", "DI-9"], "related_processes": ["P1.2", "P2.1", "P2.2", "P3.1", "P3.2"]},
+    {"id": "S2", "name": "采购记录", "description": "采购单与明细档案", "composition": ["DI-17", "DI-18", "DS-1", "DS-2"], "related_processes": ["P1.3", "P2.1"]},
+    {"id": "S3", "name": "报损记录", "description": "玩具报损记录档案", "composition": ["DI-19", "DI-3", "DI-20", "DI-11", "DI-21"], "related_processes": ["P1.1", "P2.3"]},
+    {"id": "S4", "name": "销售记录", "description": "销售单与明细档案", "composition": ["DI-22", "DI-23", "DS-4", "DS-2"], "related_processes": ["P2.1", "P3.3"]}
+  ]
+}

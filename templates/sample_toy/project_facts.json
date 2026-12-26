@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "project_title": "玩具进销存管理系统",
+  "business_scope": "面向中小型玩具门店与仓库的采购入库、盘存报损、销售出库全流程数据库设计与 Oracle 19c 实现（不做前端界面）。",
+  "confirmed_requirements": [
+    "覆盖供应商、采购单、玩具商品、采购明细、报损单、客户、销售单与销售明细 8 张核心业务表。",
+    "每张表录入 10 行真实中文业务数据，满足 Oracle 19c 主键、外键与 CHECK 约束。",
+    "提供三层 DFD（0层/1层/2层）、五类数据字典、全局与局部 E-R 图及 3NF 关系模式。",
+    "提供索引、视图、补货存储过程及销售出库扣库存触发器。"
+  ],
+  "design_decisions": [
+    "采购明细与销售明细拆分多对多联系，分别使用联合主键 (PurNo, ToyNo) 与 (SaleNo, ToyNo)。",
+    "在销售明细插入后由 trg_si_after_insert 自动扣减 Toy.StockQty，结合 ck_toy_stock 防止负库存。",
+    "常用外键列 SupNo、CustNo、ToyNo 建立独立非唯一索引。"
+  ],
+  "implemented_features": [
+    "采购入库与供应商档案维护",
+    "库存盘点与报损登记",
+    "客户销售出库与自动库存扣减",
+    "玩具销售汇总与在库商品视图查询",
+    "sp_restock_toy 安全补货存储过程"
+  ],
+  "verified_results": [
+    "全部 8 张关系表经闭包包与候选码验证满足 3NF。",
+    "Oracle 19c 静态校验通过，覆盖表、约束、索引、视图、存储过程、触发器六类对象。",
+    "答辩幻灯片与课程论文统一采用玩具进销存管理系统同一业务事实。"
+  ],
+  "known_limitations": [
+    "当前样例数据集为每表 10 行，仅验证约束与逻辑正确性，不代表大表性能基准。"
+  ],
+  "teacher_feedback": [],
+  "evidence": [
+    "specs/dfd/",
+    "specs/er/er_global.json",
+    "specs/dd.json",
+    "specs/relations.json",
+    "sql/src/"
+  ],
+  "counts": {
+    "tables": 8,
+    "indexes": 3,
+    "views": 2,
+    "procedures": 1,
+    "functions": 0,
+    "triggers": 1,
+    "packages": 0,
+    "sequences": 0,
+    "rows_per_table": "10..10"
+  },
+  "objects": {
+    "tables": ["Supplier", "Toy", "Customer", "Purchase", "PurchaseItem", "Damage", "Sale", "SaleItem"],
+    "indexes": ["idx_purchase_supno", "idx_sale_custno", "idx_damage_toyno"],
+    "views": ["v_toy_sales_summary", "v_instock_toys"],
+    "procedures": ["sp_restock_toy"],
+    "triggers": ["trg_si_after_insert"]
+  }
+}

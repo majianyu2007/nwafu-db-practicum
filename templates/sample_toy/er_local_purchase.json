@@ -1,0 +1,56 @@
+{
+  "title": "玩具进销存管理系统——采购管理局部 E-R 图",
+  "page_name": "采购局部E-R图",
+  "show_attributes": true,
+  "entities": [
+    {
+      "id": "supplier",
+      "name": "供应商",
+      "attributes": [
+        {"name": "SupNo", "pk": true},
+        {"name": "SupName"},
+        {"name": "SupPhone"}
+      ]
+    },
+    {
+      "id": "purchase",
+      "name": "采购单",
+      "attributes": [
+        {"name": "PurNo", "pk": true},
+        {"name": "PurDate"}
+      ]
+    },
+    {
+      "id": "toy",
+      "name": "玩具商品",
+      "attributes": [
+        {"name": "ToyNo", "pk": true},
+        {"name": "ToyName"},
+        {"name": "StockQty"},
+        {"name": "SalePrice"}
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "r_supply",
+      "name": "供货",
+      "ends": [
+        {"entity": "supplier", "card": "1"},
+        {"entity": "purchase", "card": "n"}
+      ]
+    },
+    {
+      "id": "r_buy",
+      "name": "采购明细",
+      "ends": [
+        {"entity": "purchase", "card": "m"},
+        {"entity": "toy", "card": "n"}
+      ],
+      "attributes": [
+        {"name": "Qty"},
+        {"name": "UnitPrice"}
+      ]
+    }
+  ]
+}

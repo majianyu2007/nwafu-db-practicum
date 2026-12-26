@@ -1,0 +1,229 @@
+{
+  "title": "玩具进销存管理系统",
+  "short_title": "玩具进销存数据库设计",
+  "author": "NWAFU",
+  "expected_minutes": 5,
+  "theme": {
+    "primary": "#1B5E20",
+    "accent": "#B7791F",
+    "font_sans": "Microsoft YaHei",
+    "font_mono": "Consolas"
+  },
+  "slides": [
+    {
+      "type": "cover",
+      "kicker": "西北农林科技大学 · 《数据库综合实践》课程汇报",
+      "title": "玩具进销存管理系统",
+      "subtitle": "面向中小型玩具门店的采购、盘存报损与销售数据库设计",
+      "meta": [
+        { "label": "汇报人", "value": "姓名 · 班级 / 学号" },
+        { "label": "指导教师", "value": "教师姓名" },
+        { "label": "运行环境", "value": "Oracle 19c（orcl / AL32UTF8）" }
+      ],
+      "seconds": 15,
+      "notes": "各位老师好，今天我汇报的题目是玩具进销存管理系统。实验环境为 Oracle 19c 和 PL/SQL Developer，重点围绕需求分析、E-R 建模、第三范式规范化以及触发器和存储过程的数据一致性保护展开。"
+    },
+    {
+      "type": "bullets",
+      "kicker": "01 · 选题背景与范围",
+      "title": "手工记账易超卖漏损，把库存校验放进数据库",
+      "lead": "聚焦玩具门店日常进货、盘点报损和销售出库，不做前端网页，直接在数据库层守住数据规则。",
+      "cards": [
+        {
+          "title": "进货与库存脱节",
+          "items": [
+            "纸质采购单手工转录",
+            "到货数量易漏加错加"
+          ]
+        },
+        {
+          "title": "报损账实不符",
+          "items": [
+            "破损玩具缺乏独立台账",
+            "月底盘点难追溯原因"
+          ]
+        },
+        {
+          "title": "销售易出负库存",
+          "items": [
+            "售出未及时扣减库存",
+            "商品单价与明细难核对"
+          ]
+        }
+      ],
+      "bullets": [
+        { "lead": "角色范围", "text": "覆盖供应商与顾客两类外部实体，以及采购、盘存报损、销售三项核心业务。" },
+        { "lead": "数据规模", "text": "共设计 8 张核心表，每张表录入 10 行真实中文业务数据。" }
+      ],
+      "seconds": 30,
+      "notes": "这个题目针对中小型玩具店常见的三个问题：进货和库存账本分开记，报损玩具没有单独台账导致月底对不上，销售出库不及时扣减还会出现负库存。本次实践不做前端界面，重点用 Oracle 19c 的约束、触发器和存储过程保证进销存账实一致，共设计了 8 张核心表，每表录入 10 行测试数据。"
+    },
+    {
+      "type": "two_col",
+      "kicker": "02 · 需求分析",
+      "title": "三层数据流程图理清流向，五类数据字典全覆盖",
+      "left_title": "建模与核对重点",
+      "split": 0.43,
+      "stats": [
+        { "value": "3 层", "label": "0 层 / 1 层 / 2 层" },
+        { "value": "5 类", "label": "DI · DS · F · P · S" }
+      ],
+      "bullets": [
+        { "lead": "层次平衡", "text": "父子图边界输入输出数据流严格守恒，无孤立加工。" },
+        { "lead": "四类账目", "text": "区分库存账目、采购记录、报损记录与销售记录四个存储。" },
+        { "lead": "字段对齐", "text": "23 个数据项覆盖全部建表物理列，类型长度保持一致。" }
+      ],
+      "diagram": {
+        "title": "核心业务链路（L1 视图）",
+        "direction": "vertical",
+        "nodes": [
+          { "title": "P1 采购管理", "sub": "供应商供货 → 验收入库与采购记录 S2" },
+          { "title": "P2 盘存与报损", "sub": "比对库存 S1 与流水 → 修正与报损登记 S3", "highlight": true },
+          { "title": "P3 销售管理", "sub": "校验可用库存 → 扣减 S1 并写入销售记录 S4" }
+        ]
+      },
+      "caption": "完整三层数据流程图包含 0 层、1 层和 3 张 2 层细化图。",
+      "seconds": 40,
+      "notes": "需求分析阶段先用业务流程图梳理顾客、门店仓库和供应商之间的单据流转，再画出顶层、1 层和 3 张 2 层细化数据流程图，对应维护了 5 类数据字典。其中库存账目、采购记录、报损记录和销售记录分别支撑 P1 采购、P2 盘存报损和 P3 销售三个模块，23 个数据项与后面建表字段逐一对应。"
+    },
+    {
+      "type": "two_col",
+      "kicker": "03 · 概念设计",
+      "title": "合并采购与销售局部 E-R 图，明确基数关系",
+      "left_title": "概念建模处理要点",
+      "split": 0.44,
+      "bullets": [
+        { "lead": "统一编号口径", "text": "玩具编号统一为 ToyNo，供应商与顾客分别用 SupNo、CustNo。" },
+        { "lead": "拆分多对多", "text": "采购单和玩具、销售单和玩具均为 m:n，联系挂数量与单价。" },
+        { "lead": "独立报损实体", "text": "报损单挂接 ToyNo 与原因 Reason，支持按单追溯损耗。" },
+        { "lead": "冗余可控", "text": "StockQty 保留在玩具表方便查询，由过程与触发器协同更新。" }
+      ],
+      "callout": {
+        "title": "全局 E-R 核心联系",
+        "items": [
+          { "lead": "供应商 — 供货 — 采购单（1:n）", "text": "一家供应商可对应多张采购入库单。" },
+          { "lead": "采购单 — 采购明细 — 玩具（m:n）", "text": "记录每次采购的 Qty 与 UnitPrice。" },
+          { "lead": "玩具 — 报损登记 — 报损单（1:n）", "text": "记录每次报损数量、原因及日期。" },
+          { "lead": "顾客 — 购买 — 销售单（1:n）", "text": "销售单再经销售明细与玩具关联（m:n）。" }
+        ]
+      },
+      "seconds": 40,
+      "notes": "概念设计阶段先绘制采购和销售报损两张局部 E-R 图，再合并成全局 E-R 图。合并时统一了编号命名规则，把采购单与玩具、销售单与玩具这两组多对多联系分别拆成明细关系并挂上数量和单价，同时把报损单作为独立实体关联到玩具，方便月底核对报损原因。"
+    },
+    {
+      "type": "table",
+      "kicker": "04 · 逻辑与物理设计",
+      "title": "8 张核心表全部满足 3NF，配套 3 个索引与 2 个视图",
+      "lead": "主键、外键与检查约束直接落库，避免应用层漏校验。",
+      "style": "shaded",
+      "headers": ["表名", "主码 / 外码 / 检查约束", "设计要点", "样本量"],
+      "col_widths": [1.25, 2.45, 1.85, 0.65],
+      "align": ["l", "l", "l", "c"],
+      "rows": [
+        ["Supplier", "SupNo (PK), SupPhone (NN, UQ)", "3NF · 供应商档案独立建表", "10 行"],
+        ["Toy", "ToyNo (PK), StockQty >= 0, SalePrice > 0", "3NF · 售价与库存下限保护", "10 行"],
+        ["Customer", "CustNo (PK), Phone (NN, UQ)", "3NF · 客户联系方式唯一", "10 行"],
+        ["Purchase", "PurNo (PK), SupNo (FK)", "3NF · 引用供应商主键", "10 行"],
+        ["PurchaseItem", "(PurNo, ToyNo) (PK/FK), Qty/Price > 0", "3NF · 消除采购多对多重复", "10 行"],
+        ["Damage", "DmgNo (PK), ToyNo (FK), DmgQty > 0", "3NF · 独立记录报损原因", "10 行"],
+        ["Sale", "SaleNo (PK), CustNo (FK)", "3NF · 引用客户主键", "10 行"],
+        ["SaleItem", "(SaleNo, ToyNo) (PK/FK), Qty/Price > 0", "3NF · 消除销售多对多重复", "10 行"]
+      ],
+      "caption": "视图：v_toy_sales_summary、v_instock_toys    |    索引：idx_purchase_supno、idx_sale_custno、idx_damage_toyno",
+      "seconds": 45,
+      "notes": "转换得到 8 张关系表，逐表检查函数依赖与候选码后均达到第三范式。两个明细表采用联合主键同时兼作外键，库存、售价、数量和单价都设置了 CHECK 约束。另外建了 3 个常用外键索引，以及销售汇总视图 v_toy_sales_summary 和在库玩具视图 v_instock_toys。"
+    },
+    {
+      "type": "code",
+      "kicker": "05 · Oracle 19c 实现",
+      "title": "1 个补货过程与 1 个出库触发器保障库存准确",
+      "filename": "03_objects.sql",
+      "code": [
+        "CREATE OR REPLACE PROCEDURE sp_restock_toy (",
+        "    p_toy_no IN Toy.ToyNo%TYPE,",
+        "    p_qty    IN NUMBER",
+        ") IS",
+        "BEGIN",
+        "    IF p_qty <= 0 THEN",
+        "        RAISE_APPLICATION_ERROR(-20001, '补货数量必须大于 0');",
+        "    END IF;",
+        "    UPDATE Toy SET StockQty = StockQty + p_qty",
+        "    WHERE ToyNo = p_toy_no;",
+        "    IF SQL%ROWCOUNT = 0 THEN",
+        "        RAISE_APPLICATION_ERROR(-20002, '未找到指定玩具编号');",
+        "    END IF;",
+        "    COMMIT;",
+        "END sp_restock_toy;",
+        "/",
+        "CREATE OR REPLACE TRIGGER trg_si_after_insert",
+        "AFTER INSERT ON SaleItem FOR EACH ROW",
+        "BEGIN",
+        "    UPDATE Toy SET StockQty = StockQty - :NEW.Qty",
+        "    WHERE ToyNo = :NEW.ToyNo;",
+        "END trg_si_after_insert;",
+        "/"
+      ],
+      "highlights_title": "对象协同逻辑",
+      "highlights": [
+        { "lead": "补货校验", "text": "sp_restock_toy 拒绝非正数补货与不存在的玩具编号。" },
+        { "lead": "自动扣减", "text": "trg_si_after_insert 在新增销售明细时扣减对应玩具库存。" },
+        { "lead": "下限兜底", "text": "若扣减导致 StockQty 小于 0，ck_toy_stock 拒绝并回滚。" }
+      ],
+      "seconds": 45,
+      "notes": "核心业务编程对象包含 1 个存储过程和 1 个触发器。补货过程 sp_restock_toy 会先拦截小于等于 0 的数量以及不存在的玩具编号，再更新库存并提交；销售明细表上的行级触发器 trg_si_after_insert 在插入明细后自动扣减 Toy 表库存，如果超卖使库存变成负数，建表时的检查约束 ck_toy_stock 会直接报错回滚。"
+    },
+    {
+      "type": "two_col",
+      "kicker": "06 · 测试与验证",
+      "title": "核验对象编译状态、数据行数及约束拦截",
+      "left_title": "验证内容与边界",
+      "split": 0.42,
+      "bullets": [
+        { "lead": "行数核验", "text": "UNION ALL 汇总 8 张表记录数，确认均为 10 行样本。" },
+        { "lead": "视图核验", "text": "查询 v_toy_sales_summary 按销售额倒序核对统计。" },
+        { "lead": "异常拦截", "text": "负库存、零数量及无效外键均被 Oracle 约束直接拒绝。" },
+        { "lead": "规模说明", "text": "当前每表仅 10 行样本，用于验证功能与约束逻辑。" }
+      ],
+      "callout": {
+        "title": "关键约束与预期报错",
+        "items": [
+          { "lead": "ORA-02291 · 无效外键", "text": "采购或销售明细引用不存在的玩具编号时被拒绝。" },
+          { "lead": "ORA-02290 · 检查约束违例", "text": "库存扣为负数或数量为 0 时触发 CHECK 拦截。" },
+          { "lead": "ORA-20001 · 非法补货数量", "text": "调用 sp_restock_toy 传入非正数时抛出业务错误。" },
+          { "lead": "ORA-20002 · 玩具不存在", "text": "补货目标编号未命中 Toy 表时中止更新。" }
+        ]
+      },
+      "seconds": 45,
+      "notes": "验证脚本通过 UNION ALL 汇总全部 8 张表的行数并查询销售汇总视图，同时检验几类关键报错：引用不存在的玩具编号会触发 ORA-02291，库存变负数或数量为零触发 ORA-02290，给补货过程传非法数量或编号会抛出 ORA-20001 和 ORA-20002。因为样本量较小，这里仅说明功能逻辑和约束正确。"
+    },
+    {
+      "type": "summary",
+      "kicker": "07 · 总结与展望",
+      "title": "设计收获与后续可扩展方向",
+      "achievements_title": "核心设计收获",
+      "achievements": [
+        { "lead": "导数顺序清晰", "text": "严格先父表后子表导入数据，末尾统一执行 COMMIT。" },
+        { "lead": "触发器职责单一", "text": "仅更新关联的 Toy 表库存，避免行级触发器查改本表。" }
+      ],
+      "limitations_title": "后续改进方向",
+      "limitations": [
+        { "lead": "扩大测试数据量", "text": "后续可补大批量测试数据，分析组合索引查询计划。" },
+        { "lead": "完善角色与备份", "text": "可增加店员与财务角色授权以及定期 exp/imp 恢复演练。" }
+      ],
+      "seconds": 40,
+      "notes": "最后总结两点经验：一是导入样本时严格按照先父表后子表的顺序并在结尾显式 COMMIT，避免了外键报错；二是销售明细触发器只去更新 Toy 表而不回查 SaleItem 本表，规避了变异表问题。后续可以继续扩展大表索引评测、角色权限控制和备份恢复演练。备答：如果老师问为什么拆出 PurchaseItem 和 SaleItem，答多对多联系挂数量和单价；如果问防负库存，答触发器扣减配合 CHECK 约束。"
+    },
+    {
+      "type": "closing",
+      "kicker": "西北农林科技大学 · 《数据库综合实践》课程汇报",
+      "title": "请各位老师批评指正！",
+      "subtitle": "感谢聆听，欢迎提问交流",
+      "meta": [
+        { "label": "汇报人", "value": "姓名 · 班级 / 学号" },
+        { "label": "指导教师", "value": "教师姓名" }
+      ],
+      "seconds": 10,
+      "notes": "我的汇报到此结束，感谢各位老师和同学，请各位老师批评指正。"
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "title": "玩具进销存管理系统核心业务流程图（TFD）",
+  "page_name": "玩具进销存TFD",
+  "roles": [
+    {"id": "cust", "name": "顾客"},
+    {"id": "store", "name": "门店与仓库"},
+    {"id": "sup", "name": "供应商"}
+  ],
+  "nodes": [
+    {"id": "A1", "type": "action", "role": "cust", "name": "提交购货请求"},
+    {"id": "A2", "type": "action", "role": "store", "name": "查询玩具库存"},
+    {"id": "L1", "type": "ledger", "role": "store", "code": "S1", "name": "库存账目"},
+    {"id": "Q1", "type": "decision", "role": "store", "name": "库存充足？"},
+    {"id": "A3", "type": "action", "role": "store", "name": "出库结算扣减"},
+    {"id": "D1", "type": "document", "role": "store", "name": "销售小票\n(一式二联)", "copies": 2},
+    {"id": "L4", "type": "ledger", "role": "store", "code": "S4", "name": "销售记录"},
+    {"id": "A4", "type": "action", "role": "store", "name": "制定采购订货单"},
+    {"id": "D2", "type": "document", "role": "store", "name": "采购订货单"},
+    {"id": "A5", "type": "action", "role": "sup", "name": "供货并附发票"},
+    {"id": "A6", "type": "action", "role": "store", "name": "验收入库结算"},
+    {"id": "L2", "type": "ledger", "role": "store", "code": "S2", "name": "采购记录"},
+    {"id": "L3", "type": "ledger", "role": "store", "code": "S3", "name": "报损记录"}
+  ],
+  "flows": [
+    {"from": "A1", "to": "A2", "label": "购货明细"},
+    {"from": "L1", "to": "A2", "dashed": true, "label": "在库数量"},
+    {"from": "A2", "to": "Q1"},
+    {"from": "Q1", "to": "A3", "label": "充足"},
+    {"from": "Q1", "to": "A4", "label": "缺货"},
+    {"from": "A3", "to": "D1"},
+    {"from": "A3", "to": "L4", "label": "销售明细"},
+    {"from": "L3", "to": "A4", "dashed": true, "label": "报损参考"},
+    {"from": "A4", "to": "D2"},
+    {"from": "D2", "to": "A5", "label": "订货单"},
+    {"from": "A5", "to": "A6", "label": "送货单与发票"},
+    {"from": "A6", "to": "L1", "label": "入库数量"},
+    {"from": "A6", "to": "L2", "label": "采购明细"}
+  ]
+}
