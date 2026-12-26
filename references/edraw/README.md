@@ -30,7 +30,28 @@ python3 scripts/edraw/generate_edraw.py --mode dfd --spec my_dfd.json --no-dup-s
 
 **多页打包**：JSON 顶层写 `{"pages": [page1, page2, ...]}`（每页可设 `"mode": "dfd"|"er"|"tfd"`），输出单文件多页签 `.edx` 与 `<stem>_p1.svg`、`<stem>_p2.svg`...。课程至少需 **3 个核心业务**的 TFD。
 
-## 3. JSON 规格 Schema
+## 3. JSON 字段速查表（直接按表或样例写，勿翻 `.py` 源码）
+
+完整可过检样例见 [`../../scripts/qa/examples/valid_project/`](../../scripts/qa/examples/valid_project/) 与 [`../../scripts/edraw/examples/`](../../scripts/edraw/examples/)。
+
+```text
+DFD (dfd_*.json)
+  root      : externals*, processes*, flows* | stores, boundary({id,label}|str), title, page_name, process_style("rounded"|"circle"), duplicate_stores(bool)
+  externals : id*(E<n>), name* | side("left"|"right"), x, y
+  processes : id*(P0/P<n>/P<n>.<m>), name* | x, y
+  stores    : id*(S<n>), name* | inside_boundary(bool), x, y
+  flows     : id*(F<n>), from*, to*, label* | bidirectional(bool), dashed(bool)
+
+E-R (er_*.json)
+  root          : entities*, relationships* | title, page_name, show_attributes(bool)
+  entities      : id*, name* | weak(bool), attributes([{name*, pk, multivalued, derived}]), x, y
+  relationships : id*, name*, ends*([{entity*, card*, role}]) | identifying(bool), attributes([...]), x, y
+
+TFD (tfd_*.json)
+  root  : nodes*, flows*(别名 edges) | roles(别名 lanes: [{id*, name*}]), title, page_name
+  nodes : id*, type*, name* | role(别名 lane), code, copies(1..3), col, x, y
+  flows : from*, to* | label, dashed(bool), bidirectional(bool)
+```
 
 ### 3.1 `--mode dfd`
 
@@ -56,7 +77,7 @@ python3 scripts/edraw/generate_edraw.py --mode dfd --spec my_dfd.json --no-dup-s
 | `entities` | 是 | `{"id": "student", "name": "学生", "weak": false, "attributes": [{"name": "学号", "pk": true}]}` |
 | `relationships` | 是 | `{"id": "sc", "name": "选课", "identifying": false, "ends": [{"entity": "student", "card": "m"}, {"entity": "course", "card": "n"}], "attributes": [...]}` |
 
-属性支持 `pk: true`（下划线）、`multivalued: true`（双椭圆）、`derived: true`（虚线椭圆）；支持二元/三元及自联系。示例见 `scripts/edraw/examples/`。
+`ends[]` 可选 `role`；属性支持 `pk: true`（下划线）、`multivalued: true`（双椭圆）、`derived: true`（虚线椭圆）；支持二元/三元及自联系。示例见 `scripts/edraw/examples/`。
 
 ### 3.3 `--mode tfd`
 
@@ -64,7 +85,7 @@ python3 scripts/edraw/generate_edraw.py --mode dfd --spec my_dfd.json --no-dup-s
 |---|---|---|
 | `title` / `page_name` | 否 | 图标题 / 页签名称 |
 | `roles`（或 `lanes`） | 否 | 泳道列表：`{"id": "wh", "name": "仓库管理"}`；省略时为无泳道自由流 |
-| `nodes` | 是 | `{"id": "A1", "type": "action", "role": "wh", "name": "开领料单"}`（可选 `code`, `col`, `x`, `y`；`document` 支持 `copies: 1..3`） |
+| `nodes` | 是 | `{"id": "A1", "type": "action", "role": "wh", "name": "开领料单"}`（可选 `lane`、`code`、`col`、`x`、`y`；`document` 支持 `copies: 1..3`） |
 | `flows`（或 `edges`） | 是 | `{"from": "Q1", "to": "A4", "label": "充足"}`（可选 `dashed`, `bidirectional`） |
 
 `nodes[].type` 映射：`action`（别名 `process`/`step`，独立矩形）、`decision`（`check`/`branch`，菱形）、`document`（`form`/`report`/`doc`，波浪底单据）、`ledger`（`archive`/`store`/`file`，右敞口台账）、`card`（`stat`/`stats`，左上切角卡片）、`actor`（`role`/`unit`/`department`，圆圈单位）。缺少独立 `action` 框或箭头标签 >14 字符时告警。示例见 [`scripts/edraw/examples/sample_tfd.json`](../../scripts/edraw/examples/sample_tfd.json)。

@@ -68,7 +68,20 @@ python3 scripts/render/test_render.py
 - **Markdown**：转义 `|` 为 `\|`，换行转 `<br>`，动态反引号围栏。
 - **Excel**：`inlineStr` 自动转义 XML 特殊字符、剥离非法控制字符并保留换行。
 
-## 4. `relations.json` 可选物理元数据
+## 4. JSON 字段速查表（直接按此或样例写，勿翻 `.py` 源码）
+
+完整样例见 [`../../scripts/qa/examples/valid_project/`](../../scripts/qa/examples/valid_project/)。带 `*` 为必填，`|` 后为可选：
+
+```text
+dd.json        : data_items*[id,name,meaning,type,range | relation, length, constraints/constraint/约束规则, primary_key, nullable, unique]
+                 data_structures*[id,name,meaning,composition] | data_flows*[id,name,description,source,target,composition,volume,peak_volume]
+                 processes*[id,name,description,inputs,logic,outputs,frequency] | data_stores*[id,name,description,composition,related_processes]
+relations.json : relations*[name*, attributes*, primary_key* | source_er, description/comment, unique_keys,
+                 foreign_keys([{columns,ref_table,ref_columns}]), functional_dependencies([{lhs,rhs}]), column_specs]
+column_specs.* : type, length, nullable, primary_key, unique, default, check, description/meaning/comment
+```
+
+`relations.json` 物理元数据示例：
 
 ```json
 {

@@ -49,7 +49,21 @@ python3 scripts/qa/test_qa.py
   - `REL-3NF-VIOLATION`：存在非超码决定的非主属性传递依赖 → `2NF`；
   - `REL-BCNF-NOTE`（info）：满足 3NF 但存在非超码决定主属性。
 
-## 3. 输入 JSON 骨架
+## 3. JSON 字段速查表与骨架（直接按此或样例写，勿翻 `.py` 源码）
+
+完整过检样例见 [`../../scripts/qa/examples/valid_project/`](../../scripts/qa/examples/valid_project/)（`dfd_*.json`、`er_global.json`、`dd.json`、`relations.json`）。带 `*` 为必填，括号内为可选。
+
+```text
+dfd_*.json     : externals*[id,name], processes*[id,name], flows*[id,from,to,label] | stores[id,name,inside_boundary], boundary({id,label}|str), pages([...])
+er_global.json : entities*[id,name], relationships*[id,name,ends[{entity,card}]] | show_attributes, pages([...])
+dd.json        : data_items*[id,name,meaning,type,range | relation/constraints/约束规则, length]
+                 data_structures*[id,name,meaning,composition(list)]
+                 data_flows*[id,name,description,source,target,composition(list),volume,peak_volume]
+                 processes*[id(叶子),name,description,inputs(list),logic,outputs(list),frequency]
+                 data_stores*[id,name,description,composition(list),related_processes(list)]
+relations.json : relations*[name*, attributes*(list), primary_key*(list) | source_er(str|list), unique_keys(list[list]),
+                 foreign_keys([{columns,ref_table,ref_columns}]), functional_dependencies([{lhs,rhs}])]
+```
 
 ### `dd.json`
 ```json

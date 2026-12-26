@@ -1,5 +1,7 @@
 # 5 分钟答辩 PPT 工作流（`references/ppt/`）
 
+> **零依赖直出 `.pptx`**：**直接运行内置纯标准库 `scripts/ppt/build_pptx.py` 生成 `.pptx`（无需安装 `python-pptx`）**！
+
 本目录内嵌完整 `nature-paper2ppt` 设计与自审规范（[`nature-paper2ppt/`](./nature-paper2ppt/core/workflow.md)），并针对西北农林科技大学《数据库综合实践》5 分钟课程答辩（8–10 页，占总评 20%）做了**课堂大字号、满画布、去 AI 味、零泄漏**覆盖。
 
 ## 一、内嵌 `nature-paper2ppt` 参考
@@ -55,7 +57,7 @@
 
 ## 六、执行流程
 
-1. 锁定表名、列名、约束、行数和真实 `ORA-*` 码，全文逐字一致；**不编造未测结果，不放空占位框**。
+1. 锁定表名、列名、约束、行数和真实 `ORA-*` 码，全文逐字一致；**不编造未测结果**；默认不放空占位框（改放核心 SQL + 预期结果表），仅当用户明确要求「截图只占位并告知放什么」时放全宽显式补图占位框（含图号、窗口/操作、预期画面要点）并附编号清单。
 2. 撰写正常大二本科生口吻的 JSON 稿（讲稿 900–1100 字，对应 ~5 分钟）。
 3. 运行 `build_pptx.py --spec <deck.json> --out <deck.pptx>`（自动触发 `audit_pptx_quality.py`）。
 4. 运行 `render_pptx_preview.py <deck.pptx> --out-dir /tmp/ppt-preview`，**逐页看图检查**留白、折行、遮挡与字号。
