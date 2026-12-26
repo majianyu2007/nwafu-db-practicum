@@ -66,7 +66,9 @@ DD_TABLE_DEFS: list[dict[str, Any]] = [
         ],
         "fields": ["id", "name", "meaning", "relation", "type", "length", "range"],
         "code_fields": {"id", "name", "type"},
-        "typst_columns": ("0.95fr", "1.15fr", "1.45fr", "1.35fr", "1.0fr", "0.65fr", "1.2fr"),
+        "typst_columns": ("0.88fr", "1.40fr", "1.30fr", "1.65fr", "0.95fr", "0.52fr", "1.15fr"),
+        "typst_text_size": "8pt",
+        "typst_inset_x": "3.5pt",
         "typst_align": ("center", "left", "left", "left", "center", "center", "left"),
         "md_align": ("center", "left", "left", "left", "center", "center", "left"),
     },
@@ -78,7 +80,9 @@ DD_TABLE_DEFS: list[dict[str, Any]] = [
         "headers": ["数据结构编号", "数据结构名", "数据结构含义", "组成"],
         "fields": ["id", "name", "meaning", "composition"],
         "code_fields": {"id", "name"},
-        "typst_columns": ("1.0fr", "1.3fr", "1.8fr", "2.6fr"),
+        "typst_columns": ("1.05fr", "1.75fr", "1.80fr", "2.60fr"),
+        "typst_text_size": "8pt",
+        "typst_inset_x": "4pt",
         "typst_align": ("center", "left", "left", "left"),
         "md_align": ("center", "left", "left", "left"),
     },
@@ -108,7 +112,9 @@ DD_TABLE_DEFS: list[dict[str, Any]] = [
             "peak_volume",
         ],
         "code_fields": {"id", "source", "target"},
-        "typst_columns": ("0.72fr", "1.05fr", "1.45fr", "0.75fr", "0.75fr", "1.45fr", "0.82fr", "0.82fr"),
+        "typst_columns": ("0.88fr", "1.05fr", "1.35fr", "0.88fr", "0.88fr", "1.45fr", "0.80fr", "0.80fr"),
+        "typst_text_size": "7.5pt",
+        "typst_inset_x": "3pt",
         "typst_align": ("center", "left", "left", "center", "center", "left", "center", "center"),
         "md_align": ("center", "left", "left", "center", "center", "left", "center", "center"),
     },
@@ -128,7 +134,9 @@ DD_TABLE_DEFS: list[dict[str, Any]] = [
         ],
         "fields": ["id", "name", "description", "inputs", "logic", "outputs", "frequency"],
         "code_fields": {"id"},
-        "typst_columns": ("0.85fr", "1.05fr", "1.35fr", "0.9fr", "1.75fr", "0.9fr", "0.85fr"),
+        "typst_columns": ("1.02fr", "1.06fr", "1.22fr", "1.02fr", "1.78fr", "1.02fr", "0.78fr"),
+        "typst_text_size": "7.8pt",
+        "typst_inset_x": "3.5pt",
         "typst_align": ("center", "left", "left", "center", "left", "center", "center"),
         "md_align": ("center", "left", "left", "center", "left", "center", "center"),
     },
@@ -146,7 +154,9 @@ DD_TABLE_DEFS: list[dict[str, Any]] = [
         ],
         "fields": ["id", "name", "description", "composition", "related_processes"],
         "code_fields": {"id"},
-        "typst_columns": ("0.85fr", "1.1fr", "1.7fr", "1.85fr", "1.4fr"),
+        "typst_columns": ("1.05fr", "1.15fr", "1.70fr", "1.75fr", "1.45fr"),
+        "typst_text_size": "8pt",
+        "typst_inset_x": "4pt",
         "typst_align": ("center", "left", "left", "left", "left"),
         "md_align": ("center", "left", "left", "left", "left"),
     },
@@ -175,6 +185,9 @@ _TYPST_ESCAPE_TABLE = str.maketrans(
 
 _LINE_START_MARKUP_RE = re.compile(r"^([=+\-])")
 _LABEL_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_SOFT_BREAK_RE = re.compile(
+    r"((?<=[A-Za-z0-9)}\u4e00-\u9fff])(?:\\_|[+,→])|(?<=[A-Za-z0-9)}\u4e00-\u9fff])(?<![\\/])/(?![\\/]))(?=[A-Za-z0-9\u4e00-\u9fff])"
+)
 
 
 def _clean_text(val: Any, *, empty: str = "—") -> str:
@@ -198,6 +211,8 @@ def escape_typst_markup(text: Any) -> str:
         esc = esc.replace("//", "\\/\\/")
         # Prevent leading `=`, `+`, `-` from triggering heading/list syntax in table cells.
         esc = _LINE_START_MARKUP_RE.sub(r"\\\1", esc)
+        # Insert soft break hints after _, +, /, ,, → inside dense expressions.
+        esc = _SOFT_BREAK_RE.sub(r"\1#sym.zws;", esc)
         escaped_lines.append(esc)
     return " #linebreak() ".join(escaped_lines)
 
@@ -209,11 +224,11 @@ def escape_typst_string(text: Any) -> str:
 
 
 def typst_code_inline(text: Any) -> str:
-    """Render an inline monospace token safely via `#raw(...)`."""
+    """Render an inline monospace token safely with zero-width break points."""
     s = _clean_text(text)
     if s == "—":
         return "[—]"
-    return f'[#raw("{escape_typst_string(s)}")]'
+    return f'[#_ssot-code("{escape_typst_string(s)}")]'
 
 
 def typst_content_cell(text: Any) -> str:
@@ -341,16 +356,32 @@ def render_md_table(
 # ---------------------------------------------------------------------------
 
 TYPST_HELPER_BLOCK = """\
+#let _ssot-code(s) = {
+  let parts = ()
+  let buf = ""
+  for ch in s.clusters() {
+    buf += ch
+    if ch in ("_", ",", "+", "/", "→", ";") {
+      parts.push(buf)
+      buf = ""
+    }
+  }
+  if buf != "" { parts.push(buf) }
+  parts.map(p => raw(p)).join(sym.zws)
+}
 #let _ssot-three-line-table(
   columns: auto,
   align: left + horizon,
-  text-size: 8.5pt,
-  inset-x: 4.5pt,
-  inset-y: 4pt,
+  text-size: 8pt,
+  inset-x: 4pt,
+  inset-y: 3.5pt,
   header: (),
   ..rows,
 ) = {
-  let cells = rows.pos().map(r => if type(r) == array { r } else { (r,) }).flatten()
+  let cells = rows.pos().map(r => {
+    let row = if type(r) == array { r } else { (r,) }
+    row.map(c => block(breakable: false, c))
+  }).flatten()
   set par(first-line-indent: 0pt, justify: false, leading: 0.55em)
   set text(size: text-size)
   table(
@@ -368,6 +399,7 @@ TYPST_HELPER_BLOCK = """\
 #show figure.where(kind: table): set block(breakable: true)
 #show figure.where(kind: table): set figure(supplement: [表])
 #show figure.where(kind: table): set figure.caption(position: top)
+#show figure.caption: it => block(sticky: true, it)
 #show raw: set text(ligatures: false)
 """
 
@@ -434,7 +466,10 @@ def _wrap_typst_figure_table(
     rows: list[list[str]],
     caption: str,
     label: str,
-    text_size: str = "8.5pt",
+    text_size: str = "8pt",
+    inset_x: str = "4pt",
+    inset_y: str = "3.5pt",
+    breakable: bool | None = None,
 ) -> str:
     cols_expr = "(" + ", ".join(columns) + ")"
     align_expr = "(" + ", ".join(f"{a} + horizon" for a in aligns) + ")"
@@ -443,17 +478,29 @@ def _wrap_typst_figure_table(
     for r in rows:
         row_lines.append("    (" + ", ".join(r) + ",),")
     rows_body = "\n".join(row_lines) if row_lines else f"    ({', '.join('[—]' for _ in headers)},),"
-    return (
+    fig_block = (
         "#figure(\n"
         "  _ssot-three-line-table(\n"
         f"    columns: {cols_expr},\n"
         f"    align: {align_expr},\n"
         f"    text-size: {text_size},\n"
+        f"    inset-x: {inset_x},\n"
+        f"    inset-y: {inset_y},\n"
         f"    header: {hdr_expr},\n"
         f"{rows_body}\n"
         "  ),\n"
         f"  caption: [{escape_typst_markup(caption)}],\n"
         f") <{label}>\n"
+    )
+    is_breakable = (len(rows) > 14) if breakable is None else breakable
+    if is_breakable:
+        return fig_block
+    indented = "\n".join("  " + line if line else "" for line in fig_block.rstrip().splitlines())
+    return (
+        "#[\n"
+        "  #show figure.where(kind: table): set block(breakable: false)\n"
+        f"{indented}\n"
+        "]\n"
     )
 
 
@@ -462,7 +509,54 @@ def _wrap_typst_figure_table(
 # ---------------------------------------------------------------------------
 
 
-def _dd_cell_value(row: dict[str, Any], field: str, ref_index: dict[str, str], expand_refs: bool) -> str:
+def _collect_explicit_di_constraints(row: dict[str, Any]) -> list[str]:
+    """Collect explicit `约束规则` / `constraints` / `constraint` values from a DI row."""
+    tokens: list[str] = []
+    for explicit_key in ("约束规则", "constraints", "constraint"):
+        val = row.get(explicit_key)
+        if isinstance(val, list):
+            for item in val:
+                tok = _clean_text(item, empty="")
+                if tok and tok not in ("—", "-"):
+                    tokens.append(tok)
+        elif val is not None:
+            tok = _clean_text(val, empty="")
+            if tok and tok not in ("—", "-"):
+                tokens.append(tok)
+    if row.get("primary_key") is True:
+        tokens.append("主键")
+    if row.get("nullable") is False:
+        tokens.append("非空")
+    if row.get("unique") is True:
+        tokens.append("唯一")
+    return list(dict.fromkeys(tokens))
+
+
+def _resolve_di_relation_display(row: dict[str, Any]) -> str:
+    """Resolve `与其它数据项关系` uniformly across `relation`, `constraints`, and `约束规则`."""
+    rel = _clean_text(row.get("relation"), empty="")
+    if rel in ("—", "-"):
+        rel = ""
+    explicit = _collect_explicit_di_constraints(row)
+    if rel and explicit:
+        return f"{rel}；{'、'.join(explicit)}"
+    if rel:
+        return rel
+    if explicit:
+        return "、".join(explicit)
+    return "—"
+
+
+def _dd_cell_value(
+    row: dict[str, Any],
+    field: str,
+    ref_index: dict[str, str],
+    expand_refs: bool,
+    *,
+    table_key: str = "",
+) -> str:
+    if table_key == "data_items" and field == "relation":
+        return _resolve_di_relation_display(row)
     val = row.get(field)
     if isinstance(val, list):
         return _format_list_value(val, ref_index=ref_index, expand_refs=expand_refs)
@@ -487,7 +581,7 @@ def render_dd_markdown(dd: dict[str, Any], *, expand_refs: bool = False) -> str:
                 continue
             cells: list[str] = []
             for field in spec["fields"]:
-                text = _dd_cell_value(row, field, ref_index, expand_refs)
+                text = _dd_cell_value(row, field, ref_index, expand_refs, table_key=spec["key"])
                 if field in spec["code_fields"]:
                     cells.append(md_code_inline(text))
                 else:
@@ -529,13 +623,12 @@ def render_dd_typst(
                 continue
             cells: list[str] = []
             for field in spec["fields"]:
-                text = _dd_cell_value(row, field, ref_index, expand_refs)
+                text = _dd_cell_value(row, field, ref_index, expand_refs, table_key=spec["key"])
                 if field in spec["code_fields"]:
                     cells.append(typst_code_inline(text))
                 else:
                     cells.append(typst_content_cell(text))
             typ_rows.append(cells)
-        text_size = "8pt" if spec["key"] == "data_flows" else "8.5pt"
         chunks.append(
             _wrap_typst_figure_table(
                 columns=spec["typst_columns"],
@@ -544,7 +637,8 @@ def render_dd_typst(
                 rows=typ_rows,
                 caption=spec["title"],
                 label=spec["label"],
-                text_size=text_size,
+                text_size=spec.get("typst_text_size", "8pt"),
+                inset_x=spec.get("typst_inset_x", "4pt"),
             )
         )
     return "\n".join(chunks).rstrip() + "\n"
@@ -629,26 +723,7 @@ def _display_width(text: str) -> float:
 
 def _resolve_di_constraints(row: dict[str, Any]) -> str:
     """Build the official `约束规则` column value from optional DD fields gracefully."""
-    tokens: list[str] = []
-
-    for explicit_key in ("约束规则", "constraints", "constraint"):
-        val = row.get(explicit_key)
-        if isinstance(val, list):
-            for item in val:
-                tok = _clean_text(item, empty="")
-                if tok and tok not in ("—", "-"):
-                    tokens.append(tok)
-        elif val is not None:
-            tok = _clean_text(val, empty="")
-            if tok and tok not in ("—", "-"):
-                tokens.append(tok)
-
-    if row.get("primary_key") is True:
-        tokens.append("主键")
-    if row.get("nullable") is False:
-        tokens.append("非空")
-    if row.get("unique") is True:
-        tokens.append("唯一")
+    tokens: list[str] = _collect_explicit_di_constraints(row)
 
     rel = _clean_text(row.get("relation"), empty="")
     if rel and rel not in ("—", "-"):
@@ -694,7 +769,7 @@ def _extract_xlsx_sheet_rows(
             if not isinstance(row, dict):
                 continue
             rows.append(
-                [_dd_cell_value(row, field, ref_index, expand_refs) for field in fields]
+                [_dd_cell_value(row, field, ref_index, expand_refs, table_key=spec["key"]) for field in fields]
             )
     if not rows:
         rows.append(["—" for _ in spec["headers"]])
@@ -1509,13 +1584,14 @@ def render_relations_typst(
             )
         chunks.append(
             _wrap_typst_figure_table(
-                columns=("1.2fr", "1.35fr", "1.8fr", "2.1fr"),
+                columns=("1.3fr", "1.35fr", "1.9fr", "1.95fr"),
                 aligns=("left", "center", "left", "left"),
                 headers=["列名", "数据类型(Oracle 19c)", "约束", "说明"],
                 rows=typ_rows,
                 caption=caption,
                 label=label,
-                text_size="8.5pt",
+                text_size="8pt",
+                inset_x="4pt",
             )
         )
 
@@ -1541,13 +1617,14 @@ def render_relations_typst(
         )
     chunks.append(
         _wrap_typst_figure_table(
-            columns=("1.0fr", "1.05fr", "0.95fr", "1.8fr", "0.65fr", "1.9fr"),
+            columns=("1.40fr", "1.12fr", "0.98fr", "1.95fr", "0.82fr", "1.40fr"),
             aligns=("left", "left", "left", "left", "center", "left"),
             headers=["关系模式", "候选码", "主码", "函数依赖集", "范式等级", "规范化说明"],
             rows=nf_rows,
             caption="关系模式函数依赖与 3NF 范式判定汇总",
             label="tbl-schema-3nf-summary",
-            text_size="8.5pt",
+            text_size="7.5pt",
+            inset_x="3.5pt",
         )
     )
     return "\n".join(chunks).rstrip() + "\n"

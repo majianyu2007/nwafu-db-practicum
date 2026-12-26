@@ -487,6 +487,138 @@ class TestRenderTables(unittest.TestCase):
             self.assertIn("DS-1（Stress_Header）", sheets["数据流"][1][5])
             self.assertIn("包含 <a&b> 与 $金额 的流量测试\n第二行说明", sheets["数据流"][1][2])
 
+    def test_typst_soft_wrap_row_guard_sticky_caption_and_unified_constraints(self) -> None:
+        dd = {
+            "data_items": [
+                {
+                    "id": "DI-14",
+                    "name": "ExpireDate",
+                    "meaning": "到期时间",
+                    "relation": "OpenDate+DurationDays",
+                    "type": "DATE",
+                    "length": "",
+                    "range": ">=OpenDate",
+                    "constraints": "非空",
+                },
+                {
+                    "id": "DI-33",
+                    "name": "CheckinResult",
+                    "meaning": "签到核验结果",
+                    "relation": "—",
+                    "type": "VARCHAR2",
+                    "length": 12,
+                    "range": "通过/拒绝",
+                    "约束规则": ["非空", "仅限枚举"],
+                },
+                {
+                    "id": "DI-54",
+                    "name": "ScheduleStatus",
+                    "meaning": "排课状态",
+                    "relation": "—",
+                    "type": "VARCHAR2",
+                    "length": 12,
+                    "range": "开放/已满",
+                    "nullable": False,
+                    "unique": True,
+                },
+            ],
+            "data_structures": [
+                {"id": "DS-9", "name": "EquipmentRepairInfo", "meaning": "设备报修明细", "composition": ["DI-14", "DI-33"]},
+            ],
+            "data_flows": [
+                {
+                    "id": "F50",
+                    "name": "课次签到通知",
+                    "description": "同步开课信息",
+                    "source": "P2.1",
+                    "target": "P2.4",
+                    "composition": ["DS-9"],
+                    "volume": "20次/日",
+                    "peak_volume": "60次/日",
+                }
+            ],
+            "processes": [
+                {
+                    "id": "P2.1",
+                    "name": "排课管理",
+                    "description": "发布课表",
+                    "inputs": ["F50"],
+                    "logic": "校验冲突",
+                    "outputs": ["F50"],
+                    "frequency": "20次/日",
+                }
+            ],
+            "data_stores": [
+                {"id": "S1", "name": "课程排班存储", "description": "存储课表", "composition": ["DS-9"], "related_processes": ["P2.1"]},
+            ],
+        }
+        relations = {
+            "relations": [
+                {
+                    "name": "COURSE_SCHEDULE",
+                    "description": "课程排班表",
+                    "attributes": ["ScheduleNo", "CourseNo", "CoachNo", "ClassDate", "StartTime", "EndTime"],
+                    "primary_key": ["ScheduleNo"],
+                    "functional_dependencies": [
+                        {"lhs": ["ScheduleNo"], "rhs": ["CourseNo", "CoachNo", "ClassDate", "StartTime", "EndTime"]},
+                    ],
+                },
+                {
+                    "name": "COURSE_BOOKING",
+                    "description": "课程预约表",
+                    "attributes": ["BookingNo", "MemberNo", "ScheduleNo", "OrderNo", "BookingStatus"],
+                    "primary_key": ["BookingNo"],
+                    "unique_keys": [["MemberNo", "ScheduleNo"]],
+                    "functional_dependencies": [
+                        {"lhs": ["BookingNo"], "rhs": ["MemberNo", "ScheduleNo", "OrderNo", "BookingStatus"]},
+                        {"lhs": ["MemberNo", "ScheduleNo"], "rhs": ["BookingNo"]},
+                    ],
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dd_path = tmp_path / "dd.json"
+            rel_path = tmp_path / "relations.json"
+            dd_path.write_text(json.dumps(dd, ensure_ascii=False, indent=2), encoding="utf-8")
+            rel_path.write_text(json.dumps(relations, ensure_ascii=False, indent=2), encoding="utf-8")
+            out_dir = tmp_path / "out"
+
+            proc = _run_cli(["--dd", str(dd_path), "--relations", str(rel_path), "--format", "all", "--out-dir", str(out_dir)])
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+
+            dd_typ = (out_dir / "dd_tables.typ").read_text(encoding="utf-8")
+            dd_md = (out_dir / "dd_tables.md").read_text(encoding="utf-8")
+            rel_typ = (out_dir / "schema_tables.typ").read_text(encoding="utf-8")
+            sheets = _read_xlsx_workbook(self, out_dir / "dd_tables.xlsx")
+
+            # Typst soft-wrap helpers, per-row break guard, sticky caption, and small-table keep-together
+            self.assertIn("#let _ssot-code(s)", rel_typ)
+            self.assertIn('#_ssot-code("COURSE_SCHEDULE")', rel_typ)
+            self.assertIn('#_ssot-code("COURSE_BOOKING")', rel_typ)
+            self.assertIn("block(breakable: false, c)", rel_typ)
+            self.assertIn("#show figure.caption: it => block(sticky: true, it)", rel_typ)
+            self.assertIn("#show figure.where(kind: table): set block(breakable: false)", rel_typ)
+            self.assertIn("OpenDate+#sym.zws;DurationDays", dd_typ)
+            self.assertIn("通过/#sym.zws;拒绝", dd_typ)
+            self.assertIn('#_ssot-code("EquipmentRepairInfo")', dd_typ)
+
+            # Unified constraints/约束规则/relation handling across Typst, MD, and XLSX
+            self.assertIn("OpenDate+DurationDays；非空", dd_md)
+            self.assertIn("非空、仅限枚举", dd_md)
+            self.assertIn("非空、唯一", dd_md)
+            self.assertIn("非空、仅限枚举", dd_typ)
+            di_by_id = {r[0]: r for r in sheets["数据项"][1:]}
+            self.assertIn("非空", di_by_id["DI-14"][6])
+            self.assertIn("关系：OpenDate+DurationDays", di_by_id["DI-14"][6])
+            self.assertEqual(di_by_id["DI-33"][6], "非空、仅限枚举")
+            self.assertEqual(di_by_id["DI-54"][6], "非空、唯一")
+
+            # Live Typst compilation check with wrapper
+            wrapper = out_dir / "regression_wrapper.typ"
+            wrapper.write_text(TYPST_WRAPPER_TEMPLATE, encoding="utf-8")
+            _assert_typst_compiles_cleanly(self, wrapper, out_dir / "regression.pdf")
+
 
 if __name__ == "__main__":
     unittest.main()
