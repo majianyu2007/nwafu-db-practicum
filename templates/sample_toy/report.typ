@@ -42,6 +42,8 @@
   #text(font: fonts.sans, size: 18pt, weight: "bold")[玩具进销存管理系统数据库设计与实现]
   #v(0.4em)
   #text(size: 10pt, fill: luma(90))[西北农林科技大学 · 《数据库综合实践》课程论文（样例）]
+  #v(0.2em)
+  #text(size: 9.5pt, fill: luma(90))[作者：王一明 · 软件工程2501 / 2025010001　|　指导教师：陈立峰]
 ]
 
 = 概述与需求分析

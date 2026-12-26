@@ -57,7 +57,21 @@
           },
           "highlights": { "type": "array" },
           "highlights_title": { "type": "string" },
-          "image": { "type": ["string", "object"] },
+          "image": {
+            "oneOf": [
+              { "type": "string", "minLength": 1 },
+              {
+                "type": "object",
+                "required": ["path"],
+                "additionalProperties": false,
+                "properties": {
+                  "path": { "type": "string", "minLength": 1 },
+                  "fit": { "type": "string", "enum": ["contain", "cover"] },
+                  "alt": { "type": "string" }
+                }
+              }
+            ]
+          },
           "diagram": { "type": "object" },
           "callout": { "type": "object" },
           "left_title": { "type": "string" },

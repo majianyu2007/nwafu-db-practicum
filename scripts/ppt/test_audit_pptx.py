@@ -99,6 +99,8 @@ def run_audit(
     json_out: Path | None = None,
     expected_minutes: float | None = None,
     fail_on: str = "high",
+    profile: str | None = None,
+    anonymous: bool = False,
 ) -> tuple[int, dict]:
     cmd = [sys.executable, str(AUDIT_SCRIPT), str(pptx_path), "--json"]
     if json_out is not None:
@@ -106,6 +108,10 @@ def run_audit(
     cmd.extend(["--fail-on", fail_on])
     if expected_minutes is not None:
         cmd.extend(["--expected-minutes", str(expected_minutes)])
+    if profile is not None:
+        cmd.extend(["--profile", profile])
+    if anonymous:
+        cmd.append("--anonymous")
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -319,6 +325,45 @@ def test_context_aware_dev_trace_vs_domain_topics(tmp: Path) -> None:
         assert any(needle in m for m in msgs), f"Missing expected leak detection {needle!r} in {msgs}"
 
 
+def test_unfilled_template_field_profiles_and_anonymous(tmp: Path) -> None:
+    """T66/T68: draft logs low hints; release blocks as high; --anonymous allows anonymous decks."""
+    slide = make_slide_xml(
+        make_text_shape(500000, 400000, 10000000, 600000, "汇报人：姓名 · 班级 / 学号", sz_pt=18.0)
+        + make_text_shape(500000, 1200000, 10000000, 600000, "指导教师：教师姓名", sz_pt=18.0)
+        + make_text_shape(500000, 2000000, 10000000, 600000, "模板变量：{{student_name}}  学号：202XXXXXXX / XXXXXXXX", sz_pt=16.0)
+        + make_pic_shape(500000, 2900000, 6800000, 3200000)
+        + make_text_shape(10200000, 6440000, 1400000, 290000, "1 / 1", name="FooterPageNum", sz_pt=12.0)
+    )
+    note = make_notes_xml("各位老师好，这是课程实践汇报。", 1)
+    pptx = tmp / "template_fields.pptx"
+    build_pptx(pptx, [slide], [note])
+
+    # draft (default): low hints, does NOT block fail-on=high
+    rc_draft, data_draft = run_audit(pptx, None, fail_on="high", profile="draft")
+    assert rc_draft == 0, f"draft profile must not block on placeholders: {data_draft['findings']}"
+    draft_fields = [f for f in data_draft["findings"] if f["code"] == "unfilled_template_field"]
+    assert len(draft_fields) >= 4, draft_fields
+    assert all(f["severity"] == "low" for f in draft_fields), draft_fields
+    assert data_draft["profile"] == "draft"
+    assert data_draft["anonymous"] is False
+
+    # T66 release: high blockers, exits 1
+    rc_rel, data_rel = run_audit(pptx, None, fail_on="high", profile="release")
+    assert rc_rel == 1, f"release profile must block unfilled placeholders: {data_rel['findings']}"
+    rel_fields = [f for f in data_rel["findings"] if f["code"] == "unfilled_template_field"]
+    assert all(f["severity"] == "high" for f in rel_fields), rel_fields
+    msgs = " ".join(f["message"] for f in rel_fields)
+    for label in ("姓名 · 班级 / 学号", "教师姓名", "{{...}}", "XXXXXXXX"):
+        assert label in msgs, f"missing {label!r} in {msgs}"
+
+    # T68 release + --anonymous: passes cleanly without false-positive missing name/ID
+    rc_anon, data_anon = run_audit(pptx, None, fail_on="high", profile="release", anonymous=True)
+    assert rc_anon == 0, f"--anonymous should allow release submission: {data_anon['findings']}"
+    anon_fields = [f for f in data_anon["findings"] if f["code"] == "unfilled_template_field"]
+    assert not anon_fields, f"unexpected unfilled_template_field under --anonymous: {anon_fields}"
+    assert data_anon["anonymous"] is True
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nwafu-ppt-audit-") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -328,7 +373,8 @@ def main() -> int:
         test_meta_craft_brag_blocker(tmp)
         test_r2_qa_cheatsheet_template_prompt_and_number_mismatch(tmp)
         test_context_aware_dev_trace_vs_domain_topics(tmp)
-    print("OK: clean, defective, anti-leak, meta-junk, meta-craft-brag, buzzword, font-size, Q/A, consistency, and context-aware audit self-tests passed.")
+        test_unfilled_template_field_profiles_and_anonymous(tmp)
+    print("OK: clean, defective, anti-leak, meta-junk, meta-craft-brag, buzzword, font-size, Q/A, consistency, context-aware, and profile/anonymous audit self-tests passed.")
     return 0
 
 

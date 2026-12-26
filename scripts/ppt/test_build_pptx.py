@@ -120,7 +120,10 @@ def test_sample_defense_deck(tmp: Path) -> None:
     assert summary["slide_count"] == 9, summary
     assert summary["notes_count"] == 9, summary
     assert summary["media_count"] == 0, summary
-    assert summary["audit"]["finding_counts"] == {"high": 0, "medium": 0, "low": 0}, summary["audit"]["findings"]
+    assert summary["audit"]["finding_counts"]["high"] == 0, summary["audit"]["findings"]
+    assert summary["audit"]["finding_counts"]["medium"] == 0, summary["audit"]["findings"]
+    # Sample deck intentionally carries placeholder cover/closing names reported as low in draft profile.
+    assert all(f["code"] == "unfilled_template_field" for f in summary["audit"]["findings"]), summary["audit"]["findings"]
 
     validate_ooxml_package(out, expected_slides=9, expected_notes=9, expected_media=0)
 
@@ -273,13 +276,112 @@ def test_embedded_png_and_jpeg_parser(tmp: Path) -> None:
     validate_ooxml_package(out_pptx, expected_slides=2, expected_notes=2, expected_media=1)
 
 
+def test_image_object_contract_and_hidden_dir(tmp: Path) -> None:
+    """T63: image object {path, fit, alt} and hidden directory (.assets/) work seamlessly."""
+    assets_dir = tmp / ".assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    png_path = assets_dir / "er_obj.png"
+    png_path.write_bytes(make_tiny_png(640, 360))
+
+    spec_contain = {
+        "title": "image 对象契约测试",
+        "expected_minutes": 1,
+        "slides": [
+            {
+                "type": "two_col",
+                "kicker": "测试 · contain",
+                "title": "对象格式 image 字段与隐藏目录支持",
+                "bullets": [
+                    "支持 path / fit / alt 对象结构",
+                    "隐藏目录 .assets/ 不被 lstrip 截断",
+                ],
+                "image": {"path": ".assets/er_obj.png", "fit": "contain", "alt": "全局 E-R 图对象测试"},
+                "seconds": 30,
+                "notes": "这一页测试 image 字段使用对象结构传入隐藏目录路径、contain 缩放和替代文本 alt。" * 3,
+            },
+        ],
+    }
+    contain_spec_path = tmp / "img_obj_contain.json"
+    contain_spec_path.write_text(json.dumps(spec_contain, ensure_ascii=False), encoding="utf-8")
+    contain_pptx = tmp / "img_obj_contain.pptx"
+
+    proc = subprocess.run(
+        [sys.executable, str(BUILD_SCRIPT), "--spec", str(contain_spec_path), "--out", str(contain_pptx), "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, f"img obj contain build failed:\n{proc.stdout}\n{proc.stderr}"
+    summary = json.loads(proc.stdout)
+    assert summary["media_count"] == 1, summary
+    assert summary["audit"]["finding_counts"]["high"] == 0, summary["audit"]["findings"]
+    validate_ooxml_package(contain_pptx, expected_slides=1, expected_notes=1, expected_media=1)
+
+    with zipfile.ZipFile(contain_pptx, "r") as zf:
+        s1 = zf.read("ppt/slides/slide1.xml").decode("utf-8")
+        assert 'descr="全局 E-R 图对象测试"' in s1, s1
+        assert "<a:srcRect" not in s1, "contain mode must not emit srcRect crop"
+
+    spec_cover = {
+        "title": "image cover 契约测试",
+        "expected_minutes": 1,
+        "slides": [
+            {
+                "type": "two_col",
+                "kicker": "测试 · cover",
+                "title": "cover 模式写入裁剪属性并保留 alt",
+                "bullets": [
+                    "fit=cover 时居中裁剪填满容器",
+                ],
+                "image": {"path": ".assets/er_obj.png", "fit": "cover", "alt": "cover 裁剪测试"},
+                "seconds": 30,
+                "notes": "这一页测试 image 对象使用 cover 填充模式时，能够写入居中的裁剪属性和描述文本。" * 2,
+            },
+        ],
+    }
+    cover_spec_path = tmp / "img_obj_cover.json"
+    cover_spec_path.write_text(json.dumps(spec_cover, ensure_ascii=False), encoding="utf-8")
+    cover_pptx = tmp / "img_obj_cover.pptx"
+
+    proc_cover = subprocess.run(
+        [sys.executable, str(BUILD_SCRIPT), "--spec", str(cover_spec_path), "--out", str(cover_pptx), "--no-audit", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc_cover.returncode == 0, f"img obj cover build failed:\n{proc_cover.stdout}\n{proc_cover.stderr}"
+    validate_ooxml_package(cover_pptx, expected_slides=1, expected_notes=1, expected_media=1)
+
+    with zipfile.ZipFile(cover_pptx, "r") as zf:
+        s2 = zf.read("ppt/slides/slide1.xml").decode("utf-8")
+        assert 'descr="cover 裁剪测试"' in s2, s2
+        assert "<a:srcRect" in s2, "cover mode should emit srcRect crop when aspect ratios differ"
+
+    # Reject invalid image object contract (empty path / bad fit)
+    sys.path.insert(0, str(SCRIPT_DIR))
+    import build_pptx  # type: ignore
+
+    for bad_spec in ({"fit": "contain"}, {"path": ""}, {"path": "a.png", "fit": "stretch"}):
+        try:
+            build_pptx._resolve_image_spec(bad_spec)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected ValueError for invalid image spec: {bad_spec}")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nwafu-build-pptx-") as tmp_dir:
         tmp = Path(tmp_dir)
         test_sample_defense_deck(tmp)
         test_legacy_takeaway_ignored_and_no_empty_placeholder(tmp)
         test_embedded_png_and_jpeg_parser(tmp)
-    print("OK: sample 9-slide deck, closing banner, legacy compatibility, embedded PNG/JPEG, XML escaping, and auto-audit tests passed.")
+        test_image_object_contract_and_hidden_dir(tmp)
+    print("OK: sample 9-slide deck, closing banner, legacy compatibility, embedded PNG/JPEG, image object contract, XML escaping, and auto-audit tests passed.")
     return 0
 
 

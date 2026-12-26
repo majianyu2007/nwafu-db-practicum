@@ -442,7 +442,61 @@ def textbox(
     )
 
 
-def pic_shape(sid: int, name: str, rel_id: str, x: int, y: int, w: int, h: int, descr: str = "") -> str:
+def _resolve_image_spec(raw_image: Any) -> tuple[str, str, str] | None:
+    """Resolve slide `image` field (string path or {path, fit, alt} object).
+
+    Returns ``(path, fit, alt)`` or ``None`` when absent/empty.
+    """
+    if raw_image is None:
+        return None
+    if isinstance(raw_image, str):
+        path = raw_image.strip()
+        return (path, "contain", "") if path else None
+    if isinstance(raw_image, dict):
+        path = str(raw_image.get("path") or "").strip()
+        if not path:
+            raise ValueError("Slide 'image' object must specify a non-empty 'path'.")
+        fit = str(raw_image.get("fit") or "contain").strip().lower()
+        if fit not in ("contain", "cover"):
+            raise ValueError(f"Unsupported image fit {fit!r}; expected 'contain' or 'cover'.")
+        alt = str(raw_image.get("alt") or "").strip()
+        return (path, fit, alt)
+    raise ValueError(
+        f"Unsupported slide 'image' value type {type(raw_image).__name__}; expected string or object."
+    )
+
+
+def cover_crop_rect(box_w: int, box_h: int, img_w: int, img_h: int) -> dict[str, int] | None:
+    """Compute centered OOXML `<a:srcRect>` values (1/100000 units) for `fit='cover'`."""
+    img_ratio = img_w / img_h
+    box_ratio = box_w / box_h
+    if abs(img_ratio - box_ratio) < 1e-4:
+        return None
+    if img_ratio > box_ratio:
+        crop_frac = (1.0 - box_ratio / img_ratio) / 2.0
+        val = max(0, min(49000, int(round(crop_frac * 100000))))
+        return {"l": val, "r": val, "t": 0, "b": 0} if val else None
+    crop_frac = (1.0 - img_ratio / box_ratio) / 2.0
+    val = max(0, min(49000, int(round(crop_frac * 100000))))
+    return {"l": 0, "r": 0, "t": val, "b": val} if val else None
+
+
+def pic_shape(
+    sid: int,
+    name: str,
+    rel_id: str,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    descr: str = "",
+    src_rect: dict[str, int] | None = None,
+) -> str:
+    src_rect_xml = (
+        f'<a:srcRect l="{src_rect["l"]}" r="{src_rect["r"]}" t="{src_rect["t"]}" b="{src_rect["b"]}"/>'
+        if src_rect
+        else ""
+    )
     return (
         "<p:pic>"
         "<p:nvPicPr>"
@@ -452,6 +506,7 @@ def pic_shape(sid: int, name: str, rel_id: str, x: int, y: int, w: int, h: int, 
         "</p:nvPicPr>"
         "<p:blipFill>"
         f'<a:blip r:embed="{rel_id}"/>'
+        f"{src_rect_xml}"
         "<a:stretch><a:fillRect/></a:stretch>"
         "</p:blipFill>"
         "<p:spPr>"
@@ -1053,10 +1108,10 @@ class DeckBuilder:
         t = self.theme
         fs = t["font_sans"]
 
-        image_path = slide.get("image")
+        image_spec = _resolve_image_spec(slide.get("image"))
         diagram = slide.get("diagram")
         callout = slide.get("callout")
-        has_right = bool(image_path) or isinstance(diagram, dict) or isinstance(callout, dict)
+        has_right = image_spec is not None or isinstance(diagram, dict) or isinstance(callout, dict)
 
         left_bullets = slide.get("bullets") or slide.get("left_bullets") or []
         stats = slide.get("stats") or []
@@ -1132,8 +1187,9 @@ class DeckBuilder:
         box_h = BODY_H - cap_h - (80000 if caption else 0)
 
         caption_y = BODY_Y + box_h + 80000
-        if image_path:
-            zip_name, iw, ih = self._register_image(str(image_path))
+        if image_spec is not None:
+            image_path_str, image_fit, image_alt = image_spec
+            zip_name, iw, ih = self._register_image(image_path_str)
             pad = 114300  # 9 pt crisp margin inside aligned white container frame
             shapes.append(
                 rect_shape(
@@ -1142,10 +1198,23 @@ class DeckBuilder:
                     fill_hex=t["white"], line_hex=t["border"], line_pt=0.75,
                 )
             )
-            ix, iy, fw, fh = fit_aspect_box(right_x + pad, BODY_Y + pad, right_w - 2 * pad, box_h - 2 * pad, iw, ih)
+            inner_x, inner_y = right_x + pad, BODY_Y + pad
+            inner_w, inner_h = right_w - 2 * pad, box_h - 2 * pad
+            if image_fit == "cover":
+                ix, iy, fw, fh = inner_x, inner_y, inner_w, inner_h
+                src_rect = cover_crop_rect(inner_w, inner_h, iw, ih)
+            else:
+                ix, iy, fw, fh = fit_aspect_box(inner_x, inner_y, inner_w, inner_h, iw, ih)
+                src_rect = None
             rel_id = f"rId{len(slide_img_rels) + 3}"
             slide_img_rels.append((rel_id, f"../media/{zip_name}"))
-            shapes.append(pic_shape(ids.next_id(), f"Figure_{zip_name}", rel_id, ix, iy, fw, fh, descr=caption or Path(str(image_path)).name))
+            descr = image_alt or caption or Path(image_path_str).name
+            shapes.append(
+                pic_shape(
+                    ids.next_id(), f"Figure_{zip_name}", rel_id, ix, iy, fw, fh,
+                    descr=descr, src_rect=src_rect,
+                )
+            )
             caption_y = BODY_Y + box_h + 90000
         elif isinstance(diagram, dict):
             self._render_diagram(shapes, ids, right_x, BODY_Y, right_w, box_h, diagram)

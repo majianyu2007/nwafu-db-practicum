@@ -193,6 +193,98 @@ class DialogueStyleRuleTests(unittest.TestCase):
             self.assertEqual(normalize_cli_text(surrogate_escaped), sample)
         self.assertEqual(normalize_cli_text(sample), sample)
 
+    def test_t54_strip_preserves_negative_math_and_subtraction(self) -> None:
+        text = "- 100 + 30 = -70\n结果是 2 ** 3 + x**2 = 12"
+        stripped = strip_markdown_for_chat(text)
+        self.assertEqual(stripped, text)
+        # Ensure normal Chinese bullet still gets stripped alongside preserved math line
+        mixed = "- 先建会员卡表\n- 100 + 30 = -70"
+        mixed_stripped = strip_markdown_for_chat(mixed)
+        self.assertIn("先建会员卡表", mixed_stripped)
+        self.assertNotIn("- 先建会员卡表", mixed_stripped)
+        self.assertIn("- 100 + 30 = -70", mixed_stripped)
+        # Bold still stripped while exponentiation preserved
+        bold_and_pow = "这里是**重点内容**，计算 2 ** 3 和 x**2 都得保留"
+        bp_stripped = strip_markdown_for_chat(bold_and_pow)
+        self.assertIn("重点内容", bp_stripped)
+        self.assertNotIn("**重点内容**", bp_stripped)
+        self.assertIn("2 ** 3", bp_stripped)
+        self.assertIn("x**2", bp_stripped)
+        # Linter must NOT emit false MARKDOWN_BOLD or MARKDOWN_BULLET on math
+        res = check_student_chat_style(
+            "嗯，比如退卡扣款按 - 100 + 30 = -70 算，权重按 2 ** 3 来估，这样写对吗？",
+            phase="middle",
+        )
+        self.assertNotIn("MARKDOWN_BOLD", res["codes"])
+        self.assertNotIn("MARKDOWN_BULLET", res["codes"])
+        self.assertTrue(res["ok"], msg=res)
+
+    def test_t55_strip_preserves_sql_subtraction_and_col_expr(self) -> None:
+        sql_text = "SELECT amount\n- discount AS total FROM orders;"
+        self.assertEqual(strip_markdown_for_chat(sql_text), sql_text)
+        col_expr = "amount\n- col"
+        self.assertEqual(strip_markdown_for_chat(col_expr), col_expr)
+        # Linter should not report SQL subtraction line as a Markdown bullet
+        res = check_student_chat_style(
+            "SELECT amount\n- discount AS total FROM orders;",
+            phase="confirm",
+        )
+        self.assertNotIn("MARKDOWN_BULLET", res["codes"])
+
+    def test_t56_strip_preserves_fenced_code_and_inline_code_semantics(self) -> None:
+        fenced = (
+            "先看这段：\n"
+            "```sql\n"
+            "SELECT amount\n"
+            "- discount AS total,\n"
+            "  2 ** 3 AS power_val\n"
+            "FROM orders;\n"
+            "```\n"
+            "以及行内 `x**2 - 100` 和 **加粗说明**"
+        )
+        stripped = strip_markdown_for_chat(fenced)
+        self.assertNotIn("```", stripped)
+        self.assertNotIn("`", stripped)
+        self.assertIn("- discount AS total,", stripped)
+        self.assertIn("2 ** 3 AS power_val", stripped)
+        self.assertIn("x**2 - 100", stripped)
+        self.assertIn("加粗说明", stripped)
+        self.assertNotIn("**加粗说明**", stripped)
+
+    def test_confirm_phase_and_repetitive_opening_hint(self) -> None:
+        short_confirm = "行，这块就按刚才定的来。"
+        res_confirm = check_student_chat_style(short_confirm, phase="confirm")
+        self.assertTrue(res_confirm["ok"], msg=res_confirm)
+        self.assertEqual(res_confirm["codes"], [])
+        self.assertNotIn("WEAK_CONTINUITY", res_confirm["hint_codes"])
+
+        # Same short confirm in middle phase still warns (too short / missing Q & example)
+        res_mid = check_student_chat_style(short_confirm, phase="middle")
+        self.assertFalse(res_mid["ok"])
+        self.assertIn("TOO_SHORT", res_mid["codes"])
+
+        # Consecutive repetitive opening emits non-blocking REPETITIVE_OPENING hint
+        repeated = (
+            "我明白了，预约单和消课记录分开建表。"
+            "比如会员周一约了周三的课，周二取消了，那这种情况直接改状态行不行？"
+        )
+        recent_same = [
+            "我明白了，会员卡先独立建表。比如办卡后冻结怎么记？",
+            "我明白了，教练排班加唯一约束。比如撞车时怎么提示？",
+        ]
+        res_rep = check_student_chat_style(repeated, phase="middle", recent_turns=recent_same)
+        self.assertTrue(res_rep["ok"], msg=f"Hint must not block: {res_rep}")
+        self.assertIn("REPETITIVE_OPENING", res_rep["hint_codes"])
+        self.assertTrue(any("2 consecutive turn" in h for h in res_rep["hints"]))
+
+        # Different recent opener does NOT emit REPETITIVE_OPENING
+        varied_recent = [
+            "我明白了，会员卡先独立建表。比如办卡后冻结怎么记？",
+            "有道理，刚才我没考虑排班冲突。要是两位会员同时约一个教练呢？",
+        ]
+        res_ok = check_student_chat_style(repeated, phase="middle", recent_turns=varied_recent)
+        self.assertNotIn("REPETITIVE_OPENING", res_ok["hint_codes"])
+
 
 class DialogueStyleCliTests(unittest.TestCase):
     def test_dialogue_check_style_under_non_utf8_locale(self) -> None:

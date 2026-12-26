@@ -81,13 +81,16 @@
   - **禁字段清单与汇报腔**：不连甩 3+ 个英文 `camelCase`/`snake_case` 字段列表，不写 `综上`、`闭环`、`维度`、`如下所示`、`核心痛点`、`方案如下`、`以下为`；
   - **短消息**：推荐 **60–260 字**（1–2 段大白话），超过 **320 字**报 `TOO_LONG`，少于 **25 字**报 `TOO_SHORT`，超过 **2 个段落**报 `TOO_MANY_PARAGRAPHS`。
 
-### 5.2 三个对话阶段（`--phase`）
+### 5.2 四个对话阶段（`--phase`）
 
 | 阶段 | 用途 | 门禁要求 |
 |---|---|---|
 | `opening` | 首轮开场：简短介绍自己选题背景，带具体例子抛出第 1 个想确认的问题 | 须含 **1–2 个问句** + **具体举例**；无排版/汇报腔/超长 |
 | `middle`（默认） | 中段推进：先口语接上轮，再举业务小例子并抛出 1 个具体追问 | 须含 **1–2 个问句** + **具体举例**；缺少自然接话词时给温和提示（`WEAK_CONTINUITY`，不强拦截） |
+| `confirm` | 简短确认：对上一轮的单个小点直接回应确认（如“行，这块就按刚才定的来”），避免每轮机械套用“我明白了……比如……那如果……呢？” | 允许短句（≥6 字）、**0 个问句**，不强求新举例；仍拦截排版/汇报腔/超长与连环盘问 |
 | `closing` | 收尾确认：总结刚敲定的 1–2 个点并自然收口，不再强行挖新坑 | 允许 **0 个问句**，不强求新举例；仍拦截排版/汇报腔/超长与连环盘问 |
+
+> 连续轮次去模板化：`check_student_chat_style(..., recent_turns=[...])` 会检测连续多轮重复同一开头句式并给出温和提示 `REPETITIVE_OPENING`（`hint`，不强拦截），提醒自然切换起手语。
 
 ### 5.3 Bad（AI 跟 AI 对话）vs Good（真人学生两拍推进）
 
@@ -101,6 +104,8 @@
   > 你好，我这次数据库实训选的是健身房会员与私教预约系统，目前在理需求。比如新会员刚办完月卡，前台登记完他就可以直接约私教课了。我就想先跟你确认一下，像这种会员办卡和预约体验课，我先从办卡到预约这段开始梳业务流程，会不会太宽？
 - ✅ **Good · `middle`（中段：接上轮 + 举例抛 1 问）**：
   > 嗯，这块我按你刚才提醒的改一下。设备登记和巡检我放在 P4 下面，主要记设备编号、名称、所在实验室和当前状态，刚入库默认就是“正常”。那像维修中、报废这种状态变更，我单独拉一个子加工放 P4 下面行不行？
+- ✅ **Good · `confirm`（简短确认：自然承接，不强行编例子）**：
+  > 行，那这块就按刚才定的来，先不拆额外子表了。
 - ✅ **Good · `closing`（收尾：口语简短确认，不强行再挖新坑）**：
   > 行，那这一块我就先按刚才聊的定下来：会员卡、预约单和消课记录分开建表，取消时按状态回滚剩余次数。谢谢你刚才帮我顺了一遍，我去画图整理一下数据字典。
 
@@ -108,7 +113,7 @@
 
 `scripts/chaoxing/dialogue_style.py` 统一驱动 HTTP 与浏览器双端检查：
 - 发送前只读自检：`python3 scripts/chaoxing/cli.py dialogue-check-style --text "<草稿>" --phase middle [--strict-style] [--json]`
-- 发送/预填参数：`cli.py dialogue-send` 与 `chaoxing_copilot.py` 的 `ai-prefill`/`ai-send`/`dialogue-prefill`/`dialogue-send` 均支持 `--phase opening|middle|closing`（默认 `middle`）、`--strip-markdown`（清理常见 Markdown）与 `--strict-style`（有告警时退出码 `2` 拦截）。
+- 发送/预填参数：`cli.py dialogue-send` 与 `chaoxing_copilot.py` 的 `ai-prefill`/`ai-send`/`dialogue-prefill`/`dialogue-send` 均支持 `--phase opening|middle|confirm|closing`（默认 `middle`）、`--strip-markdown`（语义安全清理常见 Markdown：保留代码块内部字符、行内代码内容、负数/减号、SQL 减法与乘方 `**`）与 `--strict-style`（有告警时退出码 `2` 拦截）。
 
 ## 6. 交付物零泄漏、学生口吻与实机截图协议
 

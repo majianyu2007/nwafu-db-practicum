@@ -161,6 +161,16 @@ META_CRAFT_BRAG_PATTERNS = [
     ("三线表排版", re.compile(r"三线表排版")),
 ]
 
+# Unfilled student/teacher template placeholders (low in draft profile, high in release unless --anonymous)
+UNFILLED_TEMPLATE_PATTERNS = [
+    ("姓名 · 班级 / 学号", re.compile(r"姓名\s*[·•]\s*班级\s*/\s*学号")),
+    ("教师姓名", re.compile(r"教师姓名")),
+    ("模板变量 {{...}}", re.compile(r"\{\{\s*[^{}\n]{1,64}\s*\}\}")),
+    ("占位学号 XXXXXXXX", re.compile(r"\b20\d{0,2}[Xx]{4,}\b|\b[Xx]{6,}\b")),
+]
+
+VALID_PROFILES = ("draft", "release")
+
 # Hard HIGH-severity blockers: corporate / AI-architect buzzwords
 BUZZWORD_PATTERNS = [
     ("下沉库内", re.compile(r"下沉库内")),
@@ -499,7 +509,15 @@ def _scan_pattern_group(
             )
 
 
-def add_content_policy_findings(findings: list[Finding], slide_no: int, text: str, source: str) -> None:
+def add_content_policy_findings(
+    findings: list[Finding],
+    slide_no: int,
+    text: str,
+    source: str,
+    *,
+    profile: str = "draft",
+    anonymous: bool = False,
+) -> None:
     _scan_pattern_group(findings, slide_no, text, source, LEAK_PATTERNS, "high", "internal_artifact_leak", "Internal script/skill leak")
     _scan_pattern_group(findings, slide_no, text, source, META_JUNK_PATTERNS, "high", "slide_meta_junk", "Slide meta-junk")
     if source == "slide":
@@ -507,6 +525,18 @@ def add_content_policy_findings(findings: list[Finding], slide_no: int, text: st
     _scan_pattern_group(findings, slide_no, text, source, META_CRAFT_BRAG_PATTERNS, "high", "meta_craft_brag", "Drawing/export meta-craft brag")
     _scan_pattern_group(findings, slide_no, text, source, BUZZWORD_PATTERNS, "high", "banned_buzzword", "Banned AI/architect buzzword")
     _scan_pattern_group(findings, slide_no, text, source, AI_PATTERNS, "medium", "ai_template_phrase", "AI/template phrase found")
+    if not anonymous:
+        placeholder_sev = "high" if profile == "release" else "low"
+        _scan_pattern_group(
+            findings,
+            slide_no,
+            text,
+            source,
+            UNFILLED_TEMPLATE_PATTERNS,
+            placeholder_sev,
+            "unfilled_template_field",
+            "Unfilled student/teacher template field",
+        )
 
 
 def _extract_metric_counts(text: str) -> dict[str, set[int]]:
@@ -546,11 +576,19 @@ def add_slide_note_consistency_findings(
             )
 
 
-def add_text_and_font_findings(findings: list[Finding], slide_no: int, shapes: list[ShapeInfo], slide_cy: int) -> None:
+def add_text_and_font_findings(
+    findings: list[Finding],
+    slide_no: int,
+    shapes: list[ShapeInfo],
+    slide_cy: int,
+    *,
+    profile: str = "draft",
+    anonymous: bool = False,
+) -> None:
     for shape in shapes:
         if not shape.text:
             continue
-        add_content_policy_findings(findings, slide_no, shape.text, "slide")
+        add_content_policy_findings(findings, slide_no, shape.text, "slide", profile=profile, anonymous=anonymous)
         density = chars_per_square_inch(shape.text, shape.width, shape.height)
         if not shape.is_code and len(shape.text) >= 65 and density > 85:
             findings.append(
@@ -679,7 +717,12 @@ def audit_pptx(
     path: Path,
     expected_minutes: float | None = None,
     course_config: str | Path | None = None,
+    *,
+    profile: str = "draft",
+    anonymous: bool = False,
 ) -> dict:
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"Unsupported audit profile {profile!r}; expected one of {VALID_PROFILES}.")
     if expected_minutes is None:
         expected_minutes = float(load_course_config(course_config).defense_minutes)
     recommended_units_min = int(round(expected_minutes * 0.65 * DEFAULT_SPEAKING_RATE_PER_MIN))
@@ -708,14 +751,14 @@ def audit_pptx(
             notes_by_no[note_no] = note_text
             if note_text:
                 total_notes_units += count_spoken_units(note_text)
-                add_content_policy_findings(findings, note_no, note_text, "speaker_note")
+                add_content_policy_findings(findings, note_no, note_text, "speaker_note", profile=profile, anonymous=anonymous)
 
         for slide_path in slide_paths:
             slide_no = slide_number_from_path(slide_path)
             root = parse_xml(zf.read(slide_path), slide_path)
             shapes = extract_shapes(root)
             add_bounds_findings(findings, slide_no, shapes, slide_cx, slide_cy)
-            add_text_and_font_findings(findings, slide_no, shapes, slide_cy)
+            add_text_and_font_findings(findings, slide_no, shapes, slide_cy, profile=profile, anonymous=anonymous)
             add_image_findings(findings, slide_no, shapes, slide_cx, slide_cy)
             add_alignment_findings(findings, slide_no, shapes)
             note_text = notes_by_no.get(slide_no, "")
@@ -758,6 +801,8 @@ def audit_pptx(
         counts[finding.severity] += 1
     return {
         "file": str(path),
+        "profile": profile,
+        "anonymous": anonymous,
         "slide_count": len(slide_summaries),
         "media_count": media_count,
         "notes_count": len(notes_paths),
@@ -845,6 +890,17 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Target talk length in minutes (default: from config/course.yaml requirements.defense_minutes).",
     )
+    parser.add_argument(
+        "--profile",
+        choices=list(VALID_PROFILES),
+        default="draft",
+        help="Audit profile: 'draft' reports unfilled template fields as low hints; 'release' blocks them as high.",
+    )
+    parser.add_argument(
+        "--anonymous",
+        action="store_true",
+        help="Allow anonymous submission (suppress unfilled student/teacher identity placeholder checks).",
+    )
     parser.add_argument("--fail-on", choices=["high", "medium", "low", "none"], default="high")
     return parser.parse_args()
 
@@ -858,6 +914,8 @@ def main() -> int:
         args.pptx,
         expected_minutes=args.expected_minutes,
         course_config=args.course_config,
+        profile=args.profile,
+        anonymous=args.anonymous,
     )
     report = markdown_report(result)
     json_text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
