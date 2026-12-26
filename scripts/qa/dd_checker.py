@@ -58,6 +58,13 @@ OPTIONAL_BLANK_COLS: dict[str, set[str]] = {
     "data_stores": set(),
 }
 
+# Accepted column-name aliases matching official XLSX headers
+COL_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
+    "data_items": {
+        "relation": ("relation", "constraints", "约束规则"),
+    },
+}
+
 
 @dataclass
 class DdSummary:
@@ -156,14 +163,17 @@ def check_dd(dd_path: Path, dfd: DfdSummary | None = None) -> DdSummary:
                 continue
             tbl[rid] = row
 
+            aliases_for_table = COL_ALIASES.get(key, {})
             for col in req_cols:
-                if col not in row:
+                candidates = aliases_for_table.get(col, (col,))
+                matched_col = next((c for c in candidates if c in row), None)
+                if matched_col is None:
                     summary.issues.append(
                         Issue("error", "DD-COL-MISSING", f"{key} entry '{rid}' missing required column '{col}'", rid)
                     )
-                elif col not in opt_blank and _is_empty_val(row[col]):
+                elif col not in opt_blank and _is_empty_val(row[matched_col]):
                     summary.issues.append(
-                        Issue("error", "DD-COL-EMPTY", f"{key} entry '{rid}' has empty value for required column '{col}'", rid)
+                        Issue("error", "DD-COL-EMPTY", f"{key} entry '{rid}' has empty value for required column '{matched_col}'", rid)
                     )
         tables[key] = tbl
         summary.counts[key] = len(tbl)

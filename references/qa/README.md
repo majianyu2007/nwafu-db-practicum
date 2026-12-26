@@ -30,9 +30,10 @@ python3 scripts/qa/test_qa.py
 - `DFD-R4-STORE-*`（warning）：仅写不读 / 仅读不写 / 孤立存储。
 - `DFD-GUIDE-PROC-COUNT` / `DFD-GUIDE-UNIFORM-DEPTH`（warning）：子处理 3–8 个、叶子深度均匀。
 - **边界**：子图 `externals` 必在边界外；与父处理相连或标 `"inside_boundary": false` 的共享 `stores` 也在边界外。
+- **bundle 共存**：`--dfd-dir` 检测到拆页 JSON 时自动跳过多页封装（`*_bundle.json` 或仅含顶层 `pages` 数组的文件）；显式 `--dfd` 仍严格校验。
 
 ### 2.2 五表数据字典（DD）与 DFD 交叉校验
-1. `data_items`（`DI-n`）：`id`, `name`, `meaning`, `relation`*, `type`, `length`*, `range`
+1. `data_items`（`DI-n`）：`id`, `name`, `meaning`, `relation`*（兼容 `constraints` / `约束规则`）, `type`, `length`*, `range`
 2. `data_structures`（`DS-n`）：`id`, `name`, `meaning`, `composition`
 3. `data_flows`（`Fn`）：`id`, `name`, `description`, `source`, `target`, `composition`, `volume`, `peak_volume`
 4. `processes`（`Pn.m`，**仅叶子**）：`id`, `name`, `description`, `inputs`, `logic`, `outputs`, `frequency`

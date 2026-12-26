@@ -16,7 +16,7 @@ BM25 检索引擎，按切片精准召回规范、课堂笔记与第 6 版教材
 **不要整篇读取 `references/course-notes/` 或 `references/textbook/chapters/`**，优先使用：
 
 ```bash
-# 跨 p0/p1/p2 检索（默认 top 5，单条摘录 <= 450 字符）
+# 跨 p0/p1/p2 检索（默认 top 5，支持 --top-k 别名，单条摘录 <= 700 字符）
 python3 scripts/kb/search_kb.py "DFD 父子平衡" --top 4 --max-chars 320
 
 # 限定层级：all | p0/official | p1/notes | p2/textbook | ops

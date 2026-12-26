@@ -23,7 +23,7 @@ from typing import Any, Iterable
 
 SCHEMA_VERSION = "1"
 DEFAULT_TOP = 5
-DEFAULT_MAX_CHARS = 450
+DEFAULT_MAX_CHARS = 700
 TARGET_MIN_CHARS = 300
 TARGET_MAX_CHARS = 900
 
@@ -142,6 +142,30 @@ TECH_SYNONYMS = {
     "pk": ("主码", "主键"),
     "fk": ("外码", "外键"),
     "mutating": ("ora-04091", "变异表"),
+    "转储": ("导出", "导入", "exp", "imp"),
+    "备份": ("导出", "exp", "dmp"),
+    "恢复": ("导入", "imp", "dmp"),
+    "导出": ("转储", "备份", "exp"),
+    "导入": ("恢复", "imp"),
+    "exp": ("导出", "转储", "备份"),
+    "imp": ("导入", "恢复"),
+    "主码": ("主键", "pk"),
+    "主键": ("主码", "pk"),
+    "外码": ("外键", "fk"),
+    "外键": ("外码", "fk"),
+    "视图": ("外模式",),
+}
+
+# Multi-character Chinese phrase synonyms (checked against normalized query text).
+PHRASE_SYNONYMS = {
+    "数据字典": ("dd",),
+    "业务流程图": ("tfd",),
+    "数据流程图": ("dfd",),
+    "外模式": ("视图",),
+    "实体联系": ("e-r", "er"),
+    "第三范式": ("3nf",),
+    "第二范式": ("2nf",),
+    "第一范式": ("1nf",),
 }
 
 
@@ -874,6 +898,14 @@ def expand_query_clauses(query: str) -> tuple[list[str], list[str], dict[str, fl
                 if st not in term_weights:
                     term_weights[st] = 0.55
 
+    low_q = norm_q.lower()
+    for phrase, syns in PHRASE_SYNONYMS.items():
+        if phrase in low_q:
+            for syn in syns:
+                for st in tokenize(syn, include_unigrams=False):
+                    if st not in term_weights:
+                        term_weights[st] = 0.55
+
     return exact_clauses, primary_terms, term_weights
 
 
@@ -1172,7 +1204,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=sorted(TIER_ALIASES.keys()),
         help="Knowledge tier filter (default: all = p0+p1+p2; add --include-ops for ops).",
     )
-    parser.add_argument("--top", type=int, default=DEFAULT_TOP, help=f"Max results (default: {DEFAULT_TOP}).")
+    parser.add_argument(
+        "--top",
+        "--top-k",
+        dest="top",
+        type=int,
+        default=DEFAULT_TOP,
+        help=f"Max results (default: {DEFAULT_TOP}).",
+    )
     parser.add_argument(
         "--max-chars",
         type=int,

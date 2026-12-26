@@ -14,8 +14,9 @@ typst compile --input platform=windows templates/typst/starter.typ /tmp/nwafu-ty
 typst compile --input platform=linux templates/typst/starter.typ /tmp/nwafu-typst-starter.pdf
 typst compile --input platform=source-han templates/typst/starter.typ /tmp/nwafu-typst-starter.pdf
 
-# 子目录报告导入上级模板须传 --root
+# 子目录报告导入上级模板或引用 ../diagrams/*.svg 须传 --root
 typst compile --root . reports/exp01/report.typ /tmp/report.pdf
+typst compile --root <project_dir> <project_dir>/report/main.typ /tmp/report.pdf
 typst watch --root . reports/exp01/report.typ /tmp/report-preview.pdf
 
 # 可选页数与字体检查（poppler）
@@ -163,7 +164,7 @@ $ pi_("stu_name", "course_name") (sigma_("total_score" >= 90)("t_student" join "
 
 1. **首行缩进污染组件**：封面、表格、代码块、图注与提示框内重置 `set par(first-line-indent: 0pt)`。
 2. **整页空白**：长代码块设 `breakable: true`；超半页 SQL 勿包进 `figure(...)`；长表用 `table.header(repeat: true)`。
-3. **相对路径越界**：子目录 `#import` 上级模板必传 `--root <仓库根目录>`。
+3. **相对路径越界与 SQL 折行**：`report/*.typ` 引用 `../diagrams/*.svg` 或 `#import` 上级模板时必传 `--root <project_dir>`；正文 SQL 代码行建议 **≤76 字符**，避免长字符串字面量被硬折行劈开。
 4. **题注方向与类型**：表题在上、图题在下（`show figure.where(kind: table): set figure.caption(position: top)`）；自定义 `box`/`grid` 矢量图包 `#figure` 时显式设 `kind: image`。
 5. **编程连字**：对 `raw` 设 `ligatures: false`，防 `>=`/`<=`/`!=` 变形。
 6. **伪粗体**：正文优先用自带 400/700 字重的 `Songti SC` / `Source Han Serif SC`，标题用 `PingFang SC` / `Source Han Sans SC` / `Microsoft YaHei`。

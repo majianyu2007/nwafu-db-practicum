@@ -165,6 +165,19 @@ def _is_dfd_spec_file(path: Path) -> bool:
     return _looks_like_dfd_obj(raw)
 
 
+def _is_dfd_bundle_file(path: Path) -> bool:
+    """Return True if a JSON file is a multi-page DFD bundle wrapper."""
+    if path.name.lower().endswith("_bundle.json"):
+        return True
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(raw, dict) or not isinstance(raw.get("pages"), list):
+        return False
+    return not any(k in raw for k in ("flows", "externals", "stores", "processes"))
+
+
 def collect_dfd_paths(
     dfd_files: list[str],
     dfd_dirs: list[str],
@@ -179,7 +192,8 @@ def collect_dfd_paths(
         if not dp.is_dir():
             issues.append(Issue("error", "DFD-DIR-NOT-FOUND", f"DFD directory not found: {dp}"))
             continue
-        found = []
+        single_pages: list[Path] = []
+        bundles: list[Path] = []
         for p in sorted(dp.glob("*.json")):
             if not p.is_file():
                 continue
@@ -187,7 +201,13 @@ def collect_dfd_paths(
                 continue
             if not _is_dfd_spec_file(p):
                 continue
-            found.append(p)
+            if _is_dfd_bundle_file(p):
+                bundles.append(p)
+            else:
+                single_pages.append(p)
+        # Skip multi-page bundle wrappers when split single-page DFD files coexist
+        # so both layouts can live in the same directory without DFD-DUP-DECOMPOSITION.
+        found = single_pages if single_pages else bundles
         if not found:
             issues.append(Issue("warning", "DFD-DIR-EMPTY", f"No DFD .json files found in DFD directory: {dp}"))
         paths.extend(found)

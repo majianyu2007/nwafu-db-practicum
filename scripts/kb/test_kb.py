@@ -73,6 +73,7 @@ class TestSearchKB(unittest.TestCase):
             ("3NF 传递依赖", ("p0", "p1", "p2"), ("3NF", "第三范式", "传递")),
             ("ORA-04091 触发器", ("p1", "p0", "p2"), ("ORA-04091", "04091", "触发器")),
             ("exp imp 导入导出", ("p0",), ("oracle-import-export", "导出", "exp")),
+            ("exp imp 转储 备份 恢复", ("p0",), ("oracle-import-export",)),
             ("P0 动词 业务流程图 TFD", ("p0",), ("practicum-videos", "动词", "TFD")),
             ("10-20 行 真实数据", ("p0",), ("practicum-requirements", "10", "20")),
         ]
@@ -148,6 +149,15 @@ class TestSearchKB(unittest.TestCase):
         self.assertIn("引用:", res.stdout)
         self.assertIn("摘录:", res.stdout)
         self.assertLess(len(res.stdout), 1800)
+
+    def test_06_top_k_alias_and_default_max_chars(self) -> None:
+        res = self._run("exp imp 转储 备份 恢复", "--top-k", "2", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(res.stdout)
+        self.assertEqual(payload["max_chars"], 700)
+        self.assertLessEqual(len(payload["hits"]), 2)
+        self.assertGreaterEqual(len(payload["hits"]), 1)
+        self.assertIn("oracle-import-export.md", payload["hits"][0]["source_path"])
 
 
 if __name__ == "__main__":

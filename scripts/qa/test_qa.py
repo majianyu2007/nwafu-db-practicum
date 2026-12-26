@@ -74,6 +74,57 @@ class TestValidProject(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertIn("DFD-R3-ISOLATED", _codes(report, "error"))
 
+    def test_dfd_dir_skips_bundle_wrapper_when_split_pages_coexist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dfd_dir = Path(tmp) / "dfd"
+            dfd_dir.mkdir()
+            pages = []
+            for p in sorted(VALID_DIR.glob("dfd_*.json")):
+                text = p.read_text(encoding="utf-8")
+                (dfd_dir / p.name).write_text(text, encoding="utf-8")
+                pages.append(json.loads(text))
+            bundle_path = dfd_dir / "all_dfd_bundle.json"
+            bundle_path.write_text(
+                json.dumps({"title": "DFD Bundle", "pages": pages}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            # Also verify a multi-page wrapper without the _bundle.json suffix is skipped.
+            alt_wrapper = dfd_dir / "combined_pages.json"
+            alt_wrapper.write_text(
+                json.dumps({"pages": pages}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            report = run_qa(
+                dfd_dirs=[str(dfd_dir)],
+                dd_file=str(VALID_DIR / "dd.json"),
+                er_file=str(VALID_DIR / "er_global.json"),
+                relations_file=str(VALID_DIR / "relations.json"),
+            )
+            self.assertTrue(report["ok"], msg=report["issues"])
+            self.assertEqual(report["counts"]["errors"], 0)
+            self.assertEqual(report["counts"]["warnings"], 0)
+            self.assertEqual(report["dfd"]["pages"], 5)
+
+            # Explicit --dfd stays strict and reports duplicate decomposition.
+            strict_report = run_qa(
+                dfd_files=[str(bundle_path), str(dfd_dir / "dfd_l1.json")],
+            )
+            self.assertFalse(strict_report["ok"])
+            self.assertIn("DFD-DUP-DECOMPOSITION", _codes(strict_report, "error"))
+
+    def test_dfd_dir_accepts_bundle_when_no_split_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dfd_dir = Path(tmp) / "bundle_only"
+            dfd_dir.mkdir()
+            pages = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(VALID_DIR.glob("dfd_*.json"))]
+            (dfd_dir / "all_dfd_bundle.json").write_text(
+                json.dumps({"title": "DFD Bundle", "pages": pages}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            report = run_qa(dfd_dirs=[str(dfd_dir)])
+            self.assertTrue(report["ok"], msg=report["issues"])
+            self.assertEqual(report["dfd"]["pages"], 5)
+
     def test_cli_multi_dfd_args_pass_strict(self) -> None:
         dfd_files = sorted(str(p) for p in VALID_DIR.glob("dfd_*.json"))
         proc = subprocess.run(
@@ -236,6 +287,29 @@ class TestDdAndCrossConsistency(unittest.TestCase):
             err_codes = _codes(report, "error")
             self.assertIn("DD-TABLE-MISSING", err_codes)
             self.assertIn("DD-TABLE-EMPTY", err_codes)
+
+    def test_dd_data_item_accepts_constraints_aliases(self) -> None:
+        base = json.loads((VALID_DIR / "dd.json").read_text(encoding="utf-8"))
+        for alias in ("constraints", "约束规则"):
+            with self.subTest(alias=alias):
+                dd_copy = json.loads(json.dumps(base, ensure_ascii=False))
+                for item in dd_copy["data_items"]:
+                    item[alias] = item.pop("relation", "—")
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = Path(tmp) / "dd_alias.json"
+                    p.write_text(json.dumps(dd_copy, ensure_ascii=False), encoding="utf-8")
+                    report = run_qa(dd_file=str(p))
+                    self.assertNotIn("DD-COL-MISSING", _codes(report, "error"), msg=report["issues"])
+                    self.assertTrue(report["ok"], msg=report["issues"])
+
+        # Omitting all three aliases still triggers DD-COL-MISSING.
+        dd_missing = json.loads(json.dumps(base, ensure_ascii=False))
+        dd_missing["data_items"][0].pop("relation", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "dd_missing_rel.json"
+            p.write_text(json.dumps(dd_missing, ensure_ascii=False), encoding="utf-8")
+            report = run_qa(dd_file=str(p))
+            self.assertIn("DD-COL-MISSING", _codes(report, "error"))
 
 
 class TestSchemaAnd3NF(unittest.TestCase):

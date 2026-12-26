@@ -36,7 +36,7 @@
 3. **图表资产**：复用 `scripts/edraw/` 导出的 `.svg`/`.png` 与 PL/SQL Developer 截图，裁剪时勿切掉主码下划线、基数、`ORA-*` 报错码或表头。
 4. **双端 `qu-ai-wei` 门禁（Embedded Mode）**：静默读取 [`db-practicum-adaptation.md`](../qu-ai-wei/db-practicum-adaptation.md) 与 [`upstream-rules.md`](../qu-ai-wei/upstream-rules.md)，不向备注或 `.typ` 注入 `【门检】`/`【打磨报告】`。
 5. **生成与审计**：
-   - PPTX：`python3 scripts/ppt/audit_pptx_quality.py output/defense_5min.pptx --expected-minutes 5 --report output/pptx_audit.md --fail-on high`，修完 `high` 与可修 `medium` 问题后再交付。
+   - PPTX：`python3 scripts/ppt/audit_pptx_quality.py output/defense_5min.pptx --expected-minutes 5 --report output/pptx_audit.md --fail-on high`（`--json` 可无参输出 stdout 或指定路径），修完 `high` 与可修 `medium` 问题后再交付；无 PowerPoint 时可用 macOS Keynote 或 LibreOffice（`soffice --headless --convert-to pdf`）做可选渲染预览。
    - Typst：`typst compile` 须 **0 errors, 0 warnings**，并附过门禁的讲稿 Markdown。
 
 ## 四、双端语体与红线

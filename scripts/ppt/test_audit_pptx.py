@@ -78,12 +78,24 @@ def build_pptx(target: Path, slides: list[str], notes: list[str]) -> None:
         zf.writestr("ppt/media/image1.png", b"PNG")
 
 
-def run_audit(pptx_path: Path, json_out: Path, expected_minutes: float | None = None, fail_on: str = "high") -> tuple[int, dict]:
-    cmd = [sys.executable, str(AUDIT_SCRIPT), str(pptx_path), "--json", str(json_out), "--fail-on", fail_on]
+def run_audit(
+    pptx_path: Path,
+    json_out: Path | None = None,
+    expected_minutes: float | None = None,
+    fail_on: str = "high",
+) -> tuple[int, dict]:
+    cmd = [sys.executable, str(AUDIT_SCRIPT), str(pptx_path), "--json"]
+    if json_out is not None:
+        cmd.append(str(json_out))
+    cmd.extend(["--fail-on", fail_on])
     if expected_minutes is not None:
         cmd.extend(["--expected-minutes", str(expected_minutes)])
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    data = json.loads(json_out.read_text(encoding="utf-8"))
+    if json_out is not None:
+        data = json.loads(json_out.read_text(encoding="utf-8"))
+    else:
+        assert not proc.stdout.startswith("# PPTX Quality Audit"), proc.stdout[:120]
+        data = json.loads(proc.stdout)
     return proc.returncode, data
 
 
@@ -100,6 +112,7 @@ def test_clean_deck(tmp: Path) -> None:
     json_out = tmp / "clean.json"
     build_pptx(pptx, [clean_slide], [clean_note])
 
+    # File-output mode: --json <path>
     rc, data = run_audit(pptx, json_out, expected_minutes=5.0, fail_on="high")
     assert rc == 0, f"expected rc=0, got {rc}: {data}"
     assert data["slide_count"] == 1
@@ -107,6 +120,11 @@ def test_clean_deck(tmp: Path) -> None:
     assert data["media_count"] == 1
     assert data["finding_counts"] == {"high": 0, "medium": 0, "low": 0}, data["findings"]
     assert 4.0 <= data["estimated_speaking_minutes"] <= 5.8, data["estimated_speaking_minutes"]
+
+    # Bare --json stdout mode
+    rc_std, data_std = run_audit(pptx, None, expected_minutes=5.0, fail_on="high")
+    assert rc_std == 0, f"expected rc=0, got {rc_std}: {data_std}"
+    assert data_std == data
 
 
 def test_defective_deck(tmp: Path) -> None:

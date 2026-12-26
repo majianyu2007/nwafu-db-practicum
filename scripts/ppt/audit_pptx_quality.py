@@ -506,7 +506,14 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Audit PPTX structure, speaker notes, and AI-template phrases.")
     parser.add_argument("pptx", type=Path)
     parser.add_argument("--report", type=Path, help="Write a Markdown report to this path.")
-    parser.add_argument("--json", type=Path, help="Write raw JSON audit data to this path.")
+    parser.add_argument(
+        "--json",
+        nargs="?",
+        const="-",
+        default=None,
+        metavar="PATH",
+        help="Emit raw JSON audit data: print to stdout when bare (or '-'), or write to PATH.",
+    )
     parser.add_argument("--expected-minutes", type=float, default=None, help="Target talk length in minutes (e.g. 5 for NWAFU DB practicum defense).")
     parser.add_argument("--fail-on", choices=["high", "medium", "low", "none"], default="high")
     return parser.parse_args()
@@ -518,14 +525,22 @@ def main() -> int:
         raise SystemExit(f"PPTX not found: {args.pptx}")
     result = audit_pptx(args.pptx, expected_minutes=args.expected_minutes)
     report = markdown_report(result)
-    if args.report:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(report, encoding="utf-8")
+    json_text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
+    if args.json == "-":
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(report, encoding="utf-8")
+        print(json_text, end="")
     else:
-        print(report)
-    if args.json:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(report, encoding="utf-8")
+        else:
+            print(report)
+        if args.json:
+            out_path = Path(args.json)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json_text, encoding="utf-8")
     return 1 if should_fail(result, args.fail_on) else 0
 
 

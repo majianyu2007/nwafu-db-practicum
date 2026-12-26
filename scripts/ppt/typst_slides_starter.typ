@@ -13,22 +13,22 @@
 #let font-presets = (
   macos: (
     serif: ((name: "Times New Roman", covers: "latin-in-cjk"), "Songti SC", "STSong"),
-    sans: ((name: "Times New Roman", covers: "latin-in-cjk"), "PingFang SC", "Heiti SC"),
+    sans: ((name: "Helvetica Neue", covers: "latin-in-cjk"), "Arial", "PingFang SC", "Heiti SC"),
     mono: ("Menlo", "DejaVu Sans Mono", "PingFang SC"),
   ),
   windows: (
     serif: ((name: "Times New Roman", covers: "latin-in-cjk"), "SimSun"),
-    sans: ((name: "Times New Roman", covers: "latin-in-cjk"), "Microsoft YaHei", "SimHei"),
+    sans: ((name: "Arial", covers: "latin-in-cjk"), "Microsoft YaHei", "SimHei"),
     mono: ("Consolas", "DejaVu Sans Mono", "Microsoft YaHei"),
   ),
   linux: (
     serif: ((name: "Liberation Serif", covers: "latin-in-cjk"), "Noto Serif CJK SC"),
-    sans: ((name: "Liberation Sans", covers: "latin-in-cjk"), "Noto Sans CJK SC"),
+    sans: ((name: "Liberation Sans", covers: "latin-in-cjk"), "DejaVu Sans", "Noto Sans CJK SC"),
     mono: ("DejaVu Sans Mono", "Noto Sans CJK SC"),
   ),
   source-han: (
     serif: ((name: "Times New Roman", covers: "latin-in-cjk"), "Source Han Serif SC"),
-    sans: ((name: "Times New Roman", covers: "latin-in-cjk"), "Source Han Sans SC"),
+    sans: ((name: "Helvetica Neue", covers: "latin-in-cjk"), "Arial", "DejaVu Sans", "Source Han Sans SC"),
     mono: ("DejaVu Sans Mono", "Source Han Sans SC"),
   ),
 )
