@@ -1131,6 +1131,110 @@ END sp_ok_id;
             r2 = validate_paths([str(base)], check_bundle=True)
             self.assertNotIn("ORC-Q03", _codes(r2))
 
+    def test_r2_mod_seq_cancel_unique_and_pay_amount_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _write(
+                base,
+                "01_schema.sql",
+                """SET DEFINE OFF;
+CREATE TABLE COURSE_BOOKING (
+    BookingNo VARCHAR2(20) PRIMARY KEY,
+    MemberNo VARCHAR2(12) NOT NULL,
+    ScheduleNo VARCHAR2(12) NOT NULL,
+    BookingStatus VARCHAR2(12) NOT NULL,
+    CONSTRAINT uq_booking_pair UNIQUE (MemberNo, ScheduleNo)
+);
+CREATE TABLE TRANS_LOG (
+    TransNo VARCHAR2(20) PRIMARY KEY,
+    TransType VARCHAR2(12) NOT NULL,
+    PayMethod VARCHAR2(16) NOT NULL,
+    Amount NUMBER(10, 2) NOT NULL,
+    CONSTRAINT ck_tl_amount CHECK (Amount <> 0)
+);
+COMMENT ON TABLE COURSE_BOOKING IS 'Course booking';
+COMMENT ON TABLE TRANS_LOG IS 'Transaction log';
+""",
+            )
+            _write(
+                base,
+                "03_objects.sql",
+                """SET DEFINE OFF;
+CREATE SEQUENCE SEQ_BOOK START WITH 1 INCREMENT BY 1;
+CREATE OR REPLACE PROCEDURE SP_BOOK_COURSE (
+    p_member IN VARCHAR2,
+    p_sched IN VARCHAR2
+) AS
+    v_cnt NUMBER;
+    v_no VARCHAR2(20);
+BEGIN
+    SELECT COUNT(*) INTO v_cnt
+    FROM COURSE_BOOKING
+    WHERE MemberNo = p_member
+      AND ScheduleNo = p_sched
+      AND BookingStatus <> '已取消';
+    IF v_cnt = 0 THEN
+        v_no := 'BK' || LPAD(MOD(SEQ_BOOK.NEXTVAL, 99999), 5, '0');
+    END IF;
+END;
+/
+""",
+            )
+            r = validate_paths([str(base)], check_bundle=False)
+            codes = _codes(r)
+            self.assertIn("ORC-D17", codes, r["issues"])
+            self.assertIn("ORC-Q04", codes, r["issues"])
+            q05 = [i for i in r["issues"] if i["code"] == "ORC-Q05"]
+            self.assertEqual(len(q05), 2, r["issues"])
+
+            # Verify clean counterparts do NOT trigger ORC-D17 / ORC-Q04 / ORC-Q05
+            base_ok = base / "ok"
+            base_ok.mkdir()
+            _write(
+                base_ok,
+                "01_schema.sql",
+                """SET DEFINE OFF;
+CREATE TABLE COURSE_BOOKING (
+    BookingNo VARCHAR2(20) PRIMARY KEY,
+    MemberNo VARCHAR2(12) NOT NULL,
+    ScheduleNo VARCHAR2(12) NOT NULL,
+    BookingStatus VARCHAR2(12) NOT NULL
+);
+CREATE UNIQUE INDEX ux_cb_active ON COURSE_BOOKING (
+    CASE WHEN BookingStatus <> '已取消' THEN MemberNo END,
+    CASE WHEN BookingStatus <> '已取消' THEN ScheduleNo END
+);
+CREATE TABLE TRANS_LOG (
+    TransNo VARCHAR2(20) PRIMARY KEY,
+    TransType VARCHAR2(12) NOT NULL,
+    PayMethod VARCHAR2(16) NOT NULL,
+    Amount NUMBER(10, 2) NOT NULL,
+    CONSTRAINT ck_tl_pay CHECK (PayMethod IN ('微信', '支付宝', '余额')),
+    CONSTRAINT ck_tl_amt CHECK (CASE WHEN TransType IN ('充值', '退款') THEN Amount > 0 ELSE Amount < 0 END = 1)
+);
+COMMENT ON TABLE COURSE_BOOKING IS 'Course booking';
+COMMENT ON TABLE TRANS_LOG IS 'Transaction log';
+""",
+            )
+            _write(
+                base_ok,
+                "03_objects.sql",
+                """SET DEFINE OFF;
+CREATE SEQUENCE SEQ_BOOK START WITH 1 INCREMENT BY 1;
+CREATE OR REPLACE PROCEDURE SP_BOOK_COURSE (p_member IN VARCHAR2) AS
+    v_no VARCHAR2(20);
+BEGIN
+    v_no := 'BK' || LPAD(SEQ_BOOK.NEXTVAL, 8, '0');
+END;
+/
+""",
+            )
+            r_ok = validate_paths([str(base_ok)], check_bundle=False)
+            ok_codes = _codes(r_ok)
+            self.assertNotIn("ORC-D17", ok_codes, r_ok["issues"])
+            self.assertNotIn("ORC-Q04", ok_codes, r_ok["issues"])
+            self.assertNotIn("ORC-Q05", ok_codes, r_ok["issues"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -9,6 +9,7 @@ transitive dependency detection.
 from __future__ import annotations
 
 import json
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from itertools import combinations
@@ -225,6 +226,72 @@ def _check_er_connectivity(er_spec: dict[str, Any], issues: list[Issue]) -> None
         )
 
 
+_NOT_NULL_RE = re.compile(r"\bNOT\s+NULL\b|非空", re.IGNORECASE)
+_NULLABLE_DESC_RE = re.compile(r"(?:可选|可为空|允许为空|为空)")
+_NON_NULL_NEG_RE = re.compile(r"(?:不|非|禁|不得|严禁|不可|不能)\s*(?:可|允许|得)?\s*为空|非空")
+
+
+def _check_nullable_contradictions(rel_by_name: dict[str, dict[str, Any]], issues: list[Issue]) -> None:
+    """REL-NULLABLE-CONTRADICTION: catch NOT NULL columns whose description claims optional/nullable."""
+    for name, rel in rel_by_name.items():
+        # Support multiple metadata shapes: `columns`, `column_meta`, `attributes_meta`, `column_defs`
+        candidates: list[dict[str, Any]] = []
+        for list_key in ("columns", "column_meta", "attributes_meta", "column_defs"):
+            raw_list = rel.get(list_key)
+            if isinstance(raw_list, list):
+                candidates.extend(item for item in raw_list if isinstance(item, dict))
+            elif isinstance(raw_list, dict):
+                for cname, meta in raw_list.items():
+                    if isinstance(meta, dict):
+                        entry = dict(meta)
+                        entry.setdefault("name", cname)
+                        candidates.append(entry)
+
+        # Also support dict entries inside `attributes`
+        for attr in rel.get("attributes") or []:
+            if isinstance(attr, dict):
+                candidates.append(attr)
+
+        # Also support optional `constraints` / `descriptions` maps on the relation object
+        col_constraints_map = rel.get("column_constraints") if isinstance(rel.get("column_constraints"), dict) else {}
+        col_desc_map = rel.get("column_descriptions") if isinstance(rel.get("column_descriptions"), dict) else {}
+        for cname in sorted(set(col_constraints_map) & set(col_desc_map)):
+            candidates.append(
+                {
+                    "name": cname,
+                    "constraints": col_constraints_map[cname],
+                    "description": col_desc_map[cname],
+                }
+            )
+
+        for meta in candidates:
+            col = str(meta.get("name") or meta.get("column") or "").strip()
+            if not col:
+                continue
+            cons_raw = meta.get("constraints") or meta.get("constraint") or ""
+            cons_str = " ".join(str(x) for x in cons_raw) if isinstance(cons_raw, list) else str(cons_raw)
+            is_not_null = (meta.get("nullable") is False) or (meta.get("not_null") is True) or bool(_NOT_NULL_RE.search(cons_str))
+            if not is_not_null:
+                continue
+            desc = " ".join(
+                str(meta.get(k) or "")
+                for k in ("description", "meaning", "note", "notes", "comment", "desc")
+            ).strip()
+            if not desc:
+                continue
+            cleaned_desc = _NON_NULL_NEG_RE.sub("", desc)
+            m = _NULLABLE_DESC_RE.search(cleaned_desc)
+            if m:
+                issues.append(
+                    Issue(
+                        "error",
+                        "REL-NULLABLE-CONTRADICTION",
+                        f"Relation '{name}' column '{col}' is marked NOT NULL but its description says '{m.group(0)}' ({desc})",
+                        f"{name}.{col}",
+                    )
+                )
+
+
 def check_er_and_relations(
     er_path: Path | None,
     relations_path: Path | None,
@@ -319,6 +386,7 @@ def check_er_and_relations(
             er_sources_by_rel[name] = []
 
     # Second pass: FD closure, candidate keys, 2NF & 3NF checks
+    _check_nullable_contradictions(rel_by_name, summary.issues)
     for name, rel in rel_by_name.items():
         attrs = [str(a).strip() for a in rel.get("attributes", []) if str(a).strip()]
         universe = frozenset(attrs)

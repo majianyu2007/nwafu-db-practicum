@@ -77,13 +77,31 @@
   [#strong[#it.supplement #context it.counter.display(it.numbering)] #h(0.4em) #it.body]
 }
 
+// 宽复杂图（如 dfd_l1、er_global）独立 A4 横版大图页辅助函数
+#let landscape-figure-page(img-path, caption, label-name: none) = {
+  page(flipped: true, margin: (x: 1.5cm, y: 1.4cm))[
+    #set par(first-line-indent: 0pt)
+    #align(center + horizon)[
+      #let fig = figure(
+        image(img-path, width: 98%, height: 84%, fit: "contain"),
+        caption: caption,
+      )
+      #if label-name != none [#fig #label(label-name)] else [#fig]
+    ]
+  ]
+}
+
+// 短 SQL 代码块防跨页断尾辅助函数（避免末尾 1–2 行孤悬下一页顶部）
+#let keep-code(body) = block(width: 100%, breakable: false, body)
+
 // SQL 等代码块关闭连字，确保 >= / <= / <> / != 原样显示
 #show raw: set text(font: font-mono, size: 9pt, ligatures: false)
 #show raw.where(block: true): it => {
   set par(first-line-indent: 0pt, justify: false, leading: 0.6em)
+  let lines = it.text.split("\n").len()
   block(
     width: 100%,
-    breakable: true,
+    breakable: lines > 28,
     fill: luma(246),
     stroke: (left: 2pt + luma(90), rest: 0.4pt + luma(215)),
     inset: 8pt,

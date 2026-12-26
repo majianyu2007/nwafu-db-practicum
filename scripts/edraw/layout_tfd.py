@@ -84,35 +84,55 @@ def _wrap_cjk_label(text: str, max_chars_per_line: int = 7) -> str:
     return text[:mid] + "\n" + text[mid:]
 
 
+_POS_BRANCH_TOKENS = ("是", "通过", "合格", "充足", "正常", "有效", "同意", "满足", "yes", "true", "pass", "ok")
+_NEG_BRANCH_TOKENS = (
+    "否", "不通过", "驳回", "不合格", "不足", "异常", "拒绝", "无效",
+    "不满足", "失败", "取消", "退课", "退回", "no", "false", "fail", "reject",
+)
+
+
+def _classify_decision_branch(label: str) -> str:
+    """Return 'pos', 'neg', or '' for a decision branch label."""
+    s = label.strip().lower()
+    if not s:
+        return ""
+    for tok in _NEG_BRANCH_TOKENS:
+        if tok in s:
+            return "neg"
+    for tok in _POS_BRANCH_TOKENS:
+        if tok in s:
+            return "pos"
+    return ""
+
+
 def _size_tfd_node(kind: ShapeKind, code: str, name: str, copies: int = 1) -> tuple[float, float]:
-    tw = estimate_text_width(name, 10.0)
+    tw = estimate_text_width(name, 11.5)
     lines = max(1, len(name.splitlines()))
     if kind == "tfd_action":
-        w = max(108.0, min(196.0, tw + 30.0))
-        h = max(46.0, 32.0 + lines * 15.0 + (14.0 if code else 0.0))
+        w = max(112.0, min(206.0, tw + 28.0))
+        h = max(46.0, 30.0 + lines * 16.0 + (14.0 if code else 0.0))
         return (w, h)
     if kind == "tfd_decision":
-        w = max(110.0, min(180.0, tw * 1.40 + 44.0))
-        h = max(62.0, 40.0 + lines * 20.0)
+        w = max(118.0, min(192.0, tw * 1.42 + 42.0))
+        h = max(66.0, 42.0 + lines * 21.0)
         return (w, h)
     if kind == "tfd_document":
-        w = max(104.0, min(186.0, tw + 30.0))
-        h = max(52.0, 38.0 + lines * 15.0)
-        # Slightly reserve space internally (copy stack drawn just outside top-right)
+        w = max(108.0, min(194.0, tw + 28.0))
+        h = max(52.0, 36.0 + lines * 16.0)
         return (w, h)
     if kind == "tfd_ledger":
-        id_w = 30.0 if code else 12.0
-        w = max(114.0, min(200.0, id_w + tw + 26.0))
-        h = max(42.0, 28.0 + lines * 15.0)
+        id_w = 34.0 if code else 12.0
+        w = max(118.0, min(210.0, id_w + tw + 24.0))
+        h = max(42.0, 26.0 + lines * 16.0)
         return (w, h)
     if kind == "tfd_card":
-        w = max(108.0, min(186.0, tw + 36.0))
-        h = max(46.0, 30.0 + lines * 15.0)
+        w = max(112.0, min(194.0, tw + 34.0))
+        h = max(46.0, 28.0 + lines * 16.0)
         return (w, h)
     if kind == "tfd_actor":
-        d = max(68.0, min(108.0, tw + 26.0))
+        d = max(72.0, min(114.0, tw + 26.0))
         return (d, d)
-    return (112.0, 46.0)
+    return (116.0, 46.0)
 
 
 def _rect_intersects(a: tuple[float, float, float, float], b: tuple[float, float, float, float], pad: float = 4.0) -> bool:
@@ -798,6 +818,7 @@ def _choose_tfd_ports_and_route(
     min_x: float,
     min_y: float,
     lane_dividers_y: list[float],
+    preferred_src_side: str | None = None,
 ) -> tuple[int, int, list[tuple[float, float]]]:
     """Route a TFD connector with strict box avoidance, track separation, and A* fallback."""
     src_box = _node_box(src, pad=0.0)
@@ -809,6 +830,15 @@ def _choose_tfd_ports_and_route(
         if n.uid not in (src.uid, dst.uid) and n.kind not in ("tfd_lane", "dfd_boundary", "label")
     ]
     side_pairs = _candidate_side_pairs(src, dst, same_lane)
+    if preferred_src_side:
+        pref_first = [p for p in side_pairs if p[0] == preferred_src_side]
+        # Ensure at least one sensible entry side exists for preferred_src_side
+        if not pref_first:
+            h_d = "left" if dst.x >= src.x else "right"
+            v_d = "top" if dst.y >= src.y else "bottom"
+            pref_first = [(preferred_src_side, h_d), (preferred_src_side, v_d)]
+        rest = [p for p in side_pairs if p[0] != preferred_src_side]
+        side_pairs = pref_first + rest
 
     # Tier 1: strict clearance (_OBSTACLE_PAD=14.0) + full track separation (_MIN_TRACK_PITCH=12.0)
     tiers = [
@@ -842,7 +872,8 @@ def _choose_tfd_ports_and_route(
                     32.0 for i in range(len(pts) - 1)
                     if abs(pts[i][1] - pts[i + 1][1]) < 1e-3 and any(abs(pts[i][1] - ly) < 5.5 for ly in lane_dividers_y)
                 )
-                score = length + bends * 48.0 + cross * 26.0 + lane_pen + pref_idx * 18.0
+                side_pen = 240.0 if (preferred_src_side and src_side != preferred_src_side) else 0.0
+                score = length + bends * 48.0 + cross * 26.0 + lane_pen + pref_idx * 18.0 + side_pen
                 if best_choice is None or score < best_choice[0]:
                     best_choice = (score, from_cp, to_cp, pts)
         if best_choice is not None:
@@ -877,7 +908,8 @@ def _choose_tfd_ports_and_route(
                     32.0 for i in range(len(pts) - 1)
                     if abs(pts[i][1] - pts[i + 1][1]) < 1e-3 and any(abs(pts[i][1] - ly) < 5.5 for ly in lane_dividers_y)
                 )
-                score = length + bends * 48.0 + cross * 26.0 + lane_pen + pref_idx * 16.0
+                side_pen = 240.0 if (preferred_src_side and src_side != preferred_src_side) else 0.0
+                score = length + bends * 48.0 + cross * 26.0 + lane_pen + pref_idx * 16.0 + side_pen
                 if best_choice is None or score < best_choice[0]:
                     best_choice = (score, from_cp, to_cp, pts)
         if best_choice is not None:
@@ -905,9 +937,10 @@ def _place_tfd_label(
     *,
     forbidden_rects: list[tuple[float, float, float, float]] | None = None,
     other_segs: list[tuple[tuple[float, float], tuple[float, float]]] | None = None,
+    prefer_first_seg: bool = False,
 ) -> tuple[float, float]:
-    lw = max(32.0, estimate_text_width(label, 9.0) + 10.0)
-    lh = 18.0
+    lw = max(34.0, estimate_text_width(label, 10.0) + 12.0)
+    lh = 20.0
     f_rects = forbidden_rects or []
     o_segs = other_segs or []
 
@@ -916,7 +949,8 @@ def _place_tfd_label(
         a, b = pts[i], pts[i + 1]
         length = abs(b[0] - a[0]) + abs(b[1] - a[1])
         is_horiz = abs(b[1] - a[1]) < 1.5
-        segs.append((length * (1.25 if is_horiz else 1.0), a, b))
+        boost = 2.5 if (prefer_first_seg and i == 0 and length >= 22.0) else (1.25 if is_horiz else 1.0)
+        segs.append((length * boost, a, b))
     segs.sort(key=lambda s: -s[0])
 
     sign_order = (-1.0, 1.0) if pair_idx % 2 == 0 else (1.0, -1.0)
@@ -926,15 +960,16 @@ def _place_tfd_label(
         if seg_len < 12.0:
             continue
         is_horiz = abs(b[1] - a[1]) < 1.5
-        for t in (0.5, 0.35, 0.65, 0.25, 0.75, 0.15, 0.85):
+        t_list = (0.35, 0.5, 0.25, 0.65, 0.75, 0.15, 0.85) if prefer_first_seg else (0.5, 0.35, 0.65, 0.25, 0.75, 0.15, 0.85)
+        for t in t_list:
             mx = a[0] + (b[0] - a[0]) * t
             my = a[1] + (b[1] - a[1]) * t
             if is_horiz:
                 for sgn in sign_order:
-                    candidates.append((mx, my + sgn * 12.0))
+                    candidates.append((mx, my + sgn * 14.0))
             else:
                 for sgn in sign_order:
-                    candidates.append((mx + sgn * (lw * 0.5 + 8.0), my))
+                    candidates.append((mx + sgn * (lw * 0.5 + 10.0), my))
                 candidates.append((mx, my))
 
     def _seg_hits_rect(box: tuple[float, float, float, float], seg_list: list[tuple[tuple[float, float], tuple[float, float]]]) -> int:
@@ -1106,31 +1141,30 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
             code=code,
             fill=_KIND_FILL.get(kind, "#FFFFFF"),
             stroke=_STROKE_DARK,
-            stroke_width=1.35,
-            bold=(kind == "tfd_actor"),
-            font_size=10.0,
+            stroke_width=1.8,
+            bold=(kind in ("tfd_actor", "tfd_action", "tfd_decision")),
+            font_size=12.0 if kind == "tfd_actor" else 11.5,
             header_ratio=0.26,
             copies=copies,
             cpoints=cpoints,
         )
         next_id += 1
 
-    # 5. Compute column grid & lay out nodes (swimlane or free-flow)
+    # 5. Compute column grid & lay out nodes (compact swimlane or free-flow)
     cols = _compute_columns(node_ids, kinds, valid_flows, explicit_cols)
     max_col = max(cols.values(), default=0)
 
     is_dense = len(valid_flows) >= 12 or len(node_ids) >= 14
-    col_gap = 104.0 if is_dense else 72.0
-    row_gap = 46.0 if is_dense else 32.0
-    lane_pad_y = 40.0 if is_dense else 30.0
-    lane_pad_x = 46.0 if is_dense else 36.0
+    col_gap = 74.0 if is_dense else 64.0
+    row_gap = 34.0 if is_dense else 28.0
+    lane_pad_y = 24.0 if is_dense else 20.0
+    lane_pad_x = 28.0 if is_dense else 24.0
     if use_lanes:
         max_role_tw = max(
-            (estimate_text_width(role_names[rid], 10.5) for rid in role_ids),
+            (estimate_text_width(role_names[rid], 12.0) for rid in role_ids),
             default=60.0,
         )
-        # Keep up to 6 CJK chars (e.g., "设备维修人员") cleanly on one line
-        header_w = max(120.0, min(160.0, max_role_tw + 30.0))
+        header_w = max(116.0, min(158.0, max_role_tw + 26.0))
     else:
         header_w = 0.0
 
@@ -1149,8 +1183,8 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
     content_right = cursor_x - col_gap + lane_pad_x
 
     lane_nodes: list[NodeShape] = []
-    top_start = 82.0 if title else 42.0
-    left_margin = 48.0
+    top_start = 62.0 if title else 24.0
+    left_margin = 28.0
 
     if use_lanes:
         role_index = {rid: idx for idx, rid in enumerate(role_ids)}
@@ -1213,9 +1247,9 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
                     label=lane_label,
                     fill=_LANE_FILLS[l_idx % 2],
                     stroke=_STROKE_LANE,
-                    stroke_width=1.1,
+                    stroke_width=1.3,
                     bold=True,
-                    font_size=10.5,
+                    font_size=12.0,
                     header_width=header_w,
                 )
             )
@@ -1291,6 +1325,51 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
         out_by_node[u].append(idx)
         in_by_node[v].append(idx)
 
+    # Check decision diamonds for missing negative/reject branch AND assign distinct exit vertices
+    preferred_src_side_by_idx: dict[int, str] = {}
+    decision_outgoing_indices: set[int] = set()
+    for u, idxs in out_by_node.items():
+        if kinds[u] != "tfd_decision":
+            continue
+        if len(idxs) < 2:
+            warnings.append(
+                f"TFD decision '{u}' ({nodes_by_uid[u].label}) has only {len(idxs)} outgoing branch(es); "
+                "add both 是/通过 and 否/驳回 branches for completeness."
+            )
+            continue
+        decision_outgoing_indices.update(idxs)
+        nu = nodes_by_uid[u]
+        pos_idxs = [k for k in idxs if _classify_decision_branch(str(valid_flows[k].get("label", ""))) == "pos"]
+        neg_idxs = [k for k in idxs if _classify_decision_branch(str(valid_flows[k].get("label", ""))) == "neg"]
+        other_idxs = [k for k in idxs if k not in pos_idxs and k not in neg_idxs]
+        used_sides: set[str] = set()
+
+        def _pick_free_side(preferred: list[str]) -> str:
+            for s in preferred:
+                if s not in used_sides:
+                    used_sides.add(s)
+                    return s
+            return preferred[0]
+
+        for k in pos_idxs:
+            dst = nodes_by_uid[str(valid_flows[k].get("to", "")).strip()]
+            prefs = ["right", "bottom", "top", "left"] if dst.x >= nu.x - 10.0 else ["left", "bottom", "top", "right"]
+            preferred_src_side_by_idx[k] = _pick_free_side(prefs)
+        for k in neg_idxs:
+            dst = nodes_by_uid[str(valid_flows[k].get("to", "")).strip()]
+            if dst.y < nu.y - 20.0:
+                prefs = ["top", "bottom", "left", "right"]
+            else:
+                prefs = ["bottom", "top", "left", "right"]
+            preferred_src_side_by_idx[k] = _pick_free_side(prefs)
+        for k in other_idxs:
+            dst = nodes_by_uid[str(valid_flows[k].get("to", "")).strip()]
+            if abs(dst.x - nu.x) >= abs(dst.y - nu.y):
+                prefs = ["right", "bottom", "top", "left"] if dst.x >= nu.x else ["left", "bottom", "top", "right"]
+            else:
+                prefs = ["bottom", "top", "right", "left"] if dst.y >= nu.y else ["top", "bottom", "right", "left"]
+            preferred_src_side_by_idx[k] = _pick_free_side(prefs)
+
     src_slot_by_idx: dict[int, int] = {}
     dst_slot_by_idx: dict[int, int] = {}
     for u, idxs in out_by_node.items():
@@ -1356,6 +1435,7 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
             min_x=min_route_x,
             min_y=min_route_y,
             lane_dividers_y=lane_dividers_y,
+            preferred_src_side=preferred_src_side_by_idx.get(idx),
         )
 
     # Place labels cleanly away from all nodes, swimlane header strip, other labels, and other wires
@@ -1390,6 +1470,7 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
                 pts, lbl, node_boxes, placed_labels, p_idx,
                 forbidden_rects=header_forbidden,
                 other_segs=other_segs,
+                prefer_first_seg=(idx in decision_outgoing_indices),
             )
             if lbl
             else None
@@ -1410,7 +1491,8 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
                 end_arrow=True,
                 begin_arrow=bool(f.get("bidirectional", False)),
                 dashed=bool(f.get("dashed", False)),
-                font_size=9.0,
+                stroke_width=1.7,
+                font_size=10.0,
             )
         )
         next_id += 1
@@ -1420,10 +1502,10 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
         [n.right for n in nodes_by_uid.values()]
         + [p[0] for e in edges for p in e.points]
         + [b[2] for b in placed_labels],
-        default=800.0,
+        default=720.0,
     )
     if lane_nodes:
-        target_lane_right = max(max(ln.right for ln in lane_nodes), max_route_x + 36.0)
+        target_lane_right = max(max(ln.right for ln in lane_nodes), max_route_x + 28.0)
         for ln in lane_nodes:
             if target_lane_right > ln.right:
                 new_w = target_lane_right - ln.left
@@ -1435,16 +1517,16 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
         [n.right for n in all_nodes]
         + [p[0] for e in edges for p in e.points]
         + [b[2] for b in placed_labels],
-        default=800.0,
+        default=720.0,
     )
     max_y = max(
         [n.bottom for n in all_nodes]
         + [p[1] for e in edges for p in e.points]
         + [b[3] for b in placed_labels],
-        default=520.0,
+        default=420.0,
     )
-    page_w = max(840.0, max_x + 48.0)
-    page_h = max(320.0, max_y + 48.0)
+    page_w = max(720.0, max_x + 28.0)
+    page_h = max(260.0, max_y + 28.0)
 
     if title:
         all_nodes.append(
@@ -1453,12 +1535,12 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
                 edraw_id=next_id,
                 kind="label",
                 x=page_w * 0.5,
-                y=38.0,
-                width=max(420.0, estimate_text_width(title, 14.0) + 40.0),
+                y=28.0,
+                width=max(420.0, estimate_text_width(title, 15.5) + 40.0),
                 height=34.0,
                 label=title,
                 bold=True,
-                font_size=14.0,
+                font_size=15.5,
             )
         )
 

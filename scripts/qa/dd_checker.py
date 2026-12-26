@@ -109,6 +109,141 @@ def _detect_ds_cycles(ds_map: dict[str, list[str]], ds_by_name: dict[str, str], 
             dfs(ds_id, [ds_id])
 
 
+def _split_endpoints(raw: Any) -> set[str]:
+    """Split a source/target string (or list) into clean node IDs."""
+    if isinstance(raw, list):
+        tokens: set[str] = set()
+        for item in raw:
+            tokens.update(_split_endpoints(item))
+        return tokens
+    text = str(raw or "").strip()
+    if not text:
+        return set()
+    return {tok.strip() for tok in re.split(r"[/,，、;；\s]+", text) if tok.strip()}
+
+
+def _check_flow_gaps(flow_ids: set[str], issues: list[Issue]) -> None:
+    """DD-FLOW-GAP: warn when data flow numbering F1..Fn has missing gaps."""
+    nums = sorted(int(fid[1:]) for fid in flow_ids if FLOW_ID_RE.match(fid))
+    if not nums:
+        return
+    present = set(nums)
+    missing = [f"F{n}" for n in range(1, max(nums) + 1) if n not in present]
+    if missing:
+        sample = ", ".join(missing[:12])
+        suffix = f" (+{len(missing) - 12} more)" if len(missing) > 12 else ""
+        issues.append(
+            Issue(
+                "warning",
+                "DD-FLOW-GAP",
+                f"Data flow numbering has gaps between F1 and F{max(nums)}: missing {sample}{suffix}",
+                sample,
+            )
+        )
+
+
+def _check_orphan_data_items(
+    data_items: dict[str, dict[str, Any]],
+    data_structures: dict[str, dict[str, Any]],
+    data_flows: dict[str, dict[str, Any]],
+    di_by_name: dict[str, str],
+    issues: list[Issue],
+) -> None:
+    """DD-ORPHAN-DI: warn when a data item is unreferenced by any DS or data flow."""
+    referenced_ids: set[str] = set()
+    for t_dict in (data_structures, data_flows):
+        for row in t_dict.values():
+            comp = row.get("composition")
+            if not isinstance(comp, list):
+                continue
+            for item in comp:
+                tok = str(item).strip()
+                if tok in data_items:
+                    referenced_ids.add(tok)
+                elif tok in di_by_name:
+                    referenced_ids.add(di_by_name[tok])
+
+    for did in sorted(data_items, key=lambda x: int(x[3:]) if x.startswith("DI-") and x[3:].isdigit() else 0):
+        if did not in referenced_ids:
+            dname = str(data_items[did].get("name", "")).strip()
+            label = f"{did} ({dname})" if dname else did
+            issues.append(
+                Issue(
+                    "warning",
+                    "DD-ORPHAN-DI",
+                    f"Data item {label} is not referenced by any data_structures or data_flows composition",
+                    did,
+                )
+            )
+
+
+def _check_process_flow_bidirectional(
+    data_flows: dict[str, dict[str, Any]],
+    processes: dict[str, dict[str, Any]],
+    issues: list[Issue],
+) -> None:
+    """DD-PROC-FLOW-MISMATCH: verify bidirectional consistency between data_flows and processes."""
+    reported: set[tuple[str, str, str]] = set()
+
+    def _emit(fid: str, pid: str, direction: str, msg: str) -> None:
+        key = (fid, pid, direction)
+        if key not in reported:
+            reported.add(key)
+            issues.append(Issue("error", "DD-PROC-FLOW-MISMATCH", msg, f"{pid}/{fid}"))
+
+    proc_inputs: dict[str, set[str]] = {}
+    proc_outputs: dict[str, set[str]] = {}
+    for pid, prow in processes.items():
+        proc_inputs[pid] = {str(x).strip() for x in prow.get("inputs", [])} if isinstance(prow.get("inputs"), list) else set()
+        proc_outputs[pid] = {str(x).strip() for x in prow.get("outputs", [])} if isinstance(prow.get("outputs"), list) else set()
+
+    # Flow source/target -> Process outputs/inputs
+    for fid, frow in sorted(data_flows.items()):
+        srcs = _split_endpoints(frow.get("source"))
+        dsts = _split_endpoints(frow.get("target"))
+        for src in sorted(srcs):
+            if src in processes and fid not in proc_outputs[src]:
+                _emit(
+                    fid,
+                    src,
+                    "out",
+                    f"Flow '{fid}' declares source='{frow.get('source')}', but process '{src}' outputs {sorted(proc_outputs[src])} does not include '{fid}'",
+                )
+        for dst in sorted(dsts):
+            if dst in processes and fid not in proc_inputs[dst]:
+                _emit(
+                    fid,
+                    dst,
+                    "in",
+                    f"Flow '{fid}' declares target='{frow.get('target')}', but process '{dst}' inputs {sorted(proc_inputs[dst])} does not include '{fid}'",
+                )
+
+    # Process inputs/outputs -> Flow target/source
+    for pid in sorted(processes):
+        for fid in sorted(proc_outputs[pid]):
+            if fid not in data_flows:
+                continue
+            srcs = _split_endpoints(data_flows[fid].get("source"))
+            if pid not in srcs:
+                _emit(
+                    fid,
+                    pid,
+                    "out",
+                    f"Process '{pid}' outputs includes '{fid}', but flow '{fid}' declares source='{data_flows[fid].get('source')}'",
+                )
+        for fid in sorted(proc_inputs[pid]):
+            if fid not in data_flows:
+                continue
+            dsts = _split_endpoints(data_flows[fid].get("target"))
+            if pid not in dsts:
+                _emit(
+                    fid,
+                    pid,
+                    "in",
+                    f"Process '{pid}' inputs includes '{fid}', but flow '{fid}' declares target='{data_flows[fid].get('target')}'",
+                )
+
+
 def check_dd(dd_path: Path, dfd: DfdSummary | None = None) -> DdSummary:
     summary = DdSummary()
     if not dd_path.is_file():
@@ -269,6 +404,21 @@ def check_dd(dd_path: Path, dfd: DfdSummary | None = None) -> DdSummary:
                         sid,
                     )
                 )
+
+    # 3b. DD internal quality & bidirectional consistency checks
+    _check_flow_gaps(dd_flow_ids, summary.issues)
+    _check_orphan_data_items(
+        tables["data_items"],
+        tables["data_structures"],
+        tables["data_flows"],
+        di_by_name,
+        summary.issues,
+    )
+    _check_process_flow_bidirectional(
+        tables["data_flows"],
+        tables["processes"],
+        summary.issues,
+    )
 
     # 4. Cross-check DFD <-> DD consistency (when DFD is provided)
     if dfd is not None and dfd.pages:

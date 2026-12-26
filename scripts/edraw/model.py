@@ -54,12 +54,12 @@ class NodeShape:
     code: str = ""           # Optional prefix ID (e.g., "P1.1", "S1", "E1")
     fill: str = "#FFFFFF"
     stroke: str = "#1E293B"
-    stroke_width: float = 1.4
+    stroke_width: float = 1.8
     dashed: bool = False
     double_border: bool = False
     underline: bool = False
     bold: bool = False
-    font_size: float = 10.5  # Font size in pt (Edraw FontHeight)
+    font_size: float = 11.5  # Font size in pt (Edraw FontHeight; ~14.7px SVG)
     header_ratio: float = 0.30  # For dfd_process top band or dfd_store left compartment
     header_width: float = 0.0   # For tfd_lane left role header strip
     copies: int = 1             # For tfd_document multi-copy stack (1..3)
@@ -106,12 +106,14 @@ class EdgeConnector:
     begin_label: str = ""              # Near-start label (e.g., cardinality "1")
     end_label: str = ""                # Near-end label (e.g., cardinality "n")
     label_pos: tuple[float, float] | None = None
+    begin_label_pos: tuple[float, float] | None = None
+    end_label_pos: tuple[float, float] | None = None
     end_arrow: bool = True
     begin_arrow: bool = False
     stroke: str = "#334155"
-    stroke_width: float = 1.25
+    stroke_width: float = 1.7
     dashed: bool = False
-    font_size: float = 9.5
+    font_size: float = 10.0
 
 
 @dataclass

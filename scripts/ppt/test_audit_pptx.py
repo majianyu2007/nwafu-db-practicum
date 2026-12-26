@@ -224,6 +224,43 @@ def test_meta_craft_brag_blocker(tmp: Path) -> None:
     assert any("in speaker_note:" in m for m in msgs), msgs
 
 
+def test_r2_qa_cheatsheet_template_prompt_and_number_mismatch(tmp: Path) -> None:
+    s1 = make_slide_xml(
+        make_text_shape(500000, 400000, 9000000, 600000, "系统含 11 个数据存储和 13 个联系", sz_pt=18.0)
+        + make_text_shape(500000, 1200000, 9000000, 600000, "连库实跑后可换 PL/SQL Developer 截图", sz_pt=16.0)
+        + make_text_shape(500000, 2000000, 9000000, 600000, "常见提问准备：Q/A 小抄", sz_pt=16.0)
+    )
+    # Speaker notes mentioning Q&A prep should NOT trigger slide_qa_cheatsheet,
+    # but mismatched counts (10 vs 11, 11 vs 13) MUST trigger slide_note_number_mismatch.
+    n1 = make_notes_xml("这里展示 10 个数据存储和 11 个联系。常见提问准备：若老师问为什么拆表，按 3NF 回答。", 1)
+    # Also verify contained card/text inset does NOT emit false alignment_near_miss
+    s2 = make_slide_xml(
+        make_text_shape(500000, 1000000, 5000000, 3000000, "", name="CardBg1", sz_pt=16.0)
+        + make_text_shape(550000, 1050000, 4900000, 2900000, "卡片正文对齐", name="CardText1", sz_pt=16.0)
+    )
+    n2 = make_notes_xml("这一页结构清晰，无数字矛盾。", 2)
+
+    pptx = tmp / "r2_checks.pptx"
+    build_pptx(pptx, [s1, s2], [n1, n2])
+    rc, data = run_audit(pptx, None, fail_on="high")
+    assert rc == 1, f"expected rc=1, got {rc}"
+
+    s1_findings = [f for f in data["findings"] if f["slide"] == 1]
+    s1_codes = {f["code"] for f in s1_findings}
+    assert "slide_meta_junk" in s1_codes, s1_findings
+    assert "slide_qa_cheatsheet" in s1_codes, s1_findings
+    # Ensure slide_qa_cheatsheet only flagged slide, never speaker_note
+    qa_msgs = [f["message"] for f in s1_findings if f["code"] == "slide_qa_cheatsheet"]
+    assert qa_msgs and all("in slide:" in m for m in qa_msgs), qa_msgs
+
+    num_msgs = [f["message"] for f in s1_findings if f["code"] == "slide_note_number_mismatch"]
+    assert any("数据存储" in m and "11" in m and "10" in m for m in num_msgs), num_msgs
+    assert any("联系" in m and "13" in m and "11" in m for m in num_msgs), num_msgs
+
+    s2_align = [f for f in data["findings"] if f["slide"] == 2 and f["code"] == "alignment_near_miss"]
+    assert not s2_align, f"false-positive alignment_near_miss on inset card text: {s2_align}"
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nwafu-ppt-audit-") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -231,7 +268,8 @@ def main() -> int:
         test_defective_deck(tmp)
         test_high_blockers_leaks_meta_buzzwords_fonts(tmp)
         test_meta_craft_brag_blocker(tmp)
-    print("OK: clean, defective, anti-leak, meta-junk, meta-craft-brag, buzzword, and font-size audit self-tests passed.")
+        test_r2_qa_cheatsheet_template_prompt_and_number_mismatch(tmp)
+    print("OK: clean, defective, anti-leak, meta-junk, meta-craft-brag, buzzword, font-size, Q/A, and consistency audit self-tests passed.")
     return 0
 
 

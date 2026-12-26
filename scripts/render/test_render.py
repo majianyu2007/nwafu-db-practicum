@@ -29,7 +29,15 @@ QA_EXAMPLES = RENDER_DIR.parent / "qa" / "examples"
 VALID_DIR = QA_EXAMPLES / "valid_project"
 
 OFFICIAL_XLSX_SHEET_NAMES = ["数据项", "数据结构", "数据流", "数据存储", "数据处理"]
-OFFICIAL_XLSX_DI_HEADERS = ["编号", "数据项名", "数据项含义", "数据类型", "长度", "取值范围", "约束规则"]
+OFFICIAL_XLSX_DI_HEADERS = [
+    "数据项编号",
+    "数据项名",
+    "数据项含义",
+    "与其它数据项关系",
+    "类型",
+    "长度",
+    "取值范围",
+]
 REQUIRED_OOXML_PARTS = {
     "[Content_Types].xml",
     "_rels/.rels",
@@ -432,8 +440,9 @@ class TestRenderTables(unittest.TestCase):
             self.assertEqual(len(sheets["数据处理"]) - 1, len(dd["processes"]))
 
             di_by_id = {r[0]: r for r in sheets["数据项"][1:]}
-            self.assertEqual(di_by_id["DI-1"][6], "非空、唯一")
-            self.assertEqual(di_by_id["DI-7"][6], "关系：Qty*UnitPrice")
+            self.assertEqual(di_by_id["DI-1"][3], "—")
+            self.assertEqual(di_by_id["DI-1"][6], "非空唯一")
+            self.assertEqual(di_by_id["DI-7"][3], "Qty*UnitPrice")
 
             # Verify --format xlsx without --dd fails cleanly
             p_err = _run_cli(["--relations", str(rel_path), "--format", "xlsx", "--out-dir", str(xlsx_dir)])
@@ -477,10 +486,10 @@ class TestRenderTables(unittest.TestCase):
             self.assertEqual(len(di_rows), 60)
             self.assertEqual(di_rows[0][0], "DI-1")
             self.assertEqual(di_rows[0][2], "供应商 & \"客户\" <tag> '单引号'\n第二行说明")
-            self.assertIn("主键; 唯一", di_rows[0][6])
-            self.assertIn("非空", di_rows[1][6])
-            self.assertIn("唯一", di_rows[1][6])
-            self.assertIn("FK -> Parent(ID)", di_rows[2][6])
+            self.assertIn("主键; 唯一", di_rows[0][3])
+            self.assertIn("非空", di_rows[1][3])
+            self.assertIn("唯一", di_rows[1][3])
+            self.assertIn("FK -> Parent(ID)", di_rows[2][3])
             for i in range(1, 61):
                 self.assertEqual(di_rows[i - 1][0], f"DI-{i}")
             # Verify --expand-refs propagated into data_flows composition column
@@ -609,10 +618,9 @@ class TestRenderTables(unittest.TestCase):
             self.assertIn("非空、唯一", dd_md)
             self.assertIn("非空、仅限枚举", dd_typ)
             di_by_id = {r[0]: r for r in sheets["数据项"][1:]}
-            self.assertIn("非空", di_by_id["DI-14"][6])
-            self.assertIn("关系：OpenDate+DurationDays", di_by_id["DI-14"][6])
-            self.assertEqual(di_by_id["DI-33"][6], "非空、仅限枚举")
-            self.assertEqual(di_by_id["DI-54"][6], "非空、唯一")
+            self.assertEqual(di_by_id["DI-14"][3], "OpenDate+DurationDays；非空")
+            self.assertEqual(di_by_id["DI-33"][3], "非空、仅限枚举")
+            self.assertEqual(di_by_id["DI-54"][3], "非空、唯一")
 
             # Live Typst compilation check with wrapper
             wrapper = out_dir / "regression_wrapper.typ"

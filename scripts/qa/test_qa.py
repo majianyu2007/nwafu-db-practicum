@@ -470,6 +470,90 @@ class TestSchemaAnd3NF(unittest.TestCase):
             self.assertEqual(len(trunc), 2, trunc)
             self.assertFalse(report["ok"])
 
+    def test_r2_dd_flow_gap_orphan_di_and_proc_flow_mismatch(self) -> None:
+        dd = json.loads((VALID_DIR / "dd.json").read_text(encoding="utf-8"))
+        # Create F19 gap by removing F19 and its refs
+        dd["data_flows"] = [f for f in dd["data_flows"] if f["id"] != "F19"]
+        for p in dd["processes"]:
+            p["inputs"] = [x for x in p["inputs"] if x != "F19"]
+            p["outputs"] = [x for x in p["outputs"] if x != "F19"]
+        # Add orphan DI-99
+        dd["data_items"].append(
+            {"id": "DI-99", "name": "UnusedMin", "meaning": "孤立字段", "relation": "—", "type": "NUMBER", "length": 4, "range": ">0"}
+        )
+        # Create P2.1 / P2.2 vs F18 mismatch (F18 says source=P2.1, move F18 from P2.1 outputs to P2.2 outputs)
+        for p in dd["processes"]:
+            if p["id"] == "P2.1":
+                p["outputs"] = [x for x in p["outputs"] if x != "F18"]
+            if p["id"] == "P2.2":
+                p["outputs"].append("F18")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "dd_r2.json"
+            p.write_text(json.dumps(dd, ensure_ascii=False), encoding="utf-8")
+            report = run_qa(dd_file=str(p))
+            warn_codes = _codes(report, "warning")
+            err_codes = _codes(report, "error")
+            self.assertIn("DD-FLOW-GAP", warn_codes)
+            self.assertIn("DD-ORPHAN-DI", warn_codes)
+            self.assertIn("DD-PROC-FLOW-MISMATCH", err_codes)
+            self.assertFalse(report["ok"])
+
+    def test_r2_rel_nullable_contradiction(self) -> None:
+        spec = {
+            "relations": [
+                {
+                    "name": "VISITOR_TRIAL",
+                    "attributes": ["TrialNo", "CourseNo", "Note"],
+                    "primary_key": ["TrialNo"],
+                    "foreign_keys": [],
+                    "columns": [
+                        {"name": "TrialNo", "constraints": "PK, NOT NULL", "description": "体验单号，不能为空"},
+                        {"name": "CourseNo", "constraints": "FK -> COURSE(CourseNo), NOT NULL", "description": "可选，自由器械区体验为空"},
+                        {"name": "Note", "constraints": "NULL", "description": "可选备注"},
+                    ],
+                    "functional_dependencies": [
+                        {"lhs": ["TrialNo"], "rhs": ["CourseNo", "Note"]}
+                    ],
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rel_contradict.json"
+            p.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+            report = run_qa(relations_file=str(p))
+            hits = [i for i in report["issues"] if i["code"] == "REL-NULLABLE-CONTRADICTION"]
+            self.assertEqual(len(hits), 1, hits)
+            self.assertEqual(hits[0]["context"], "VISITOR_TRIAL.CourseNo")
+            self.assertFalse(report["ok"])
+
+    def test_r2_tfd_single_exit(self) -> None:
+        tfd_bad = {
+            "title": "课程预约业务流程图",
+            "page_name": "TFD-2",
+            "roles": [{"id": "member", "name": "会员"}, {"id": "ops", "name": "前台与运营人员"}],
+            "nodes": [
+                {"id": "A1", "type": "action", "role": "member", "name": "申请预约"},
+                {"id": "Q1", "type": "decision", "role": "ops", "name": "余位且课时足"},
+                {"id": "A2", "type": "action", "role": "ops", "name": "确认预约"},
+            ],
+            "flows": [
+                {"from": "A1", "to": "Q1"},
+                {"from": "Q1", "to": "A2", "label": "通过"},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p_bad = Path(tmp) / "tfd_bad.json"
+            p_bad.write_text(json.dumps(tfd_bad, ensure_ascii=False), encoding="utf-8")
+            report = run_qa(tfd_files=[str(p_bad)])
+            self.assertFalse(report["ok"])
+            self.assertIn("TFD-SINGLE-EXIT", _codes(report, "error"))
+
+            sample_tfd = QA_DIR.parent / "edraw" / "examples" / "sample_tfd.json"
+            if sample_tfd.is_file():
+                ok_report = run_qa(tfd_files=[str(sample_tfd)])
+                self.assertTrue(ok_report["ok"], ok_report["issues"])
+                self.assertNotIn("TFD-SINGLE-EXIT", _codes(ok_report))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

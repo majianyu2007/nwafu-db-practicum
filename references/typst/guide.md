@@ -155,6 +155,26 @@ pdfinfo /tmp/nwafu-typst-starter.pdf && pdffonts /tmp/nwafu-typst-starter.pdf
 // 图表（优先 SVG，其次 >=300 DPI PNG）
 #figure(image("assets/global-er.svg", width: 92%), caption: [系统全局 E-R 图]) <fig-er>
 
+// 宽复杂图（如 dfd_l1、er_global）独立 A4 横版大图页，结束后自动恢复竖版
+#page(flipped: true, margin: (x: 1.5cm, y: 1.4cm))[
+  #set par(first-line-indent: 0pt)
+  #align(center + horizon)[
+    #figure(
+      image("assets/dfd_l1.svg", width: 98%, height: 84%, fit: "contain"),
+      caption: [系统 1 层数据流图（DFD-L1）],
+    ) <fig-dfd-l1>
+  ]
+]
+
+// 短代码块防跨页断尾（避免 END; / 孤悬下一页顶部）
+#block(breakable: false)[
+  ```sql
+  CREATE OR REPLACE TRIGGER trg_demo ...
+  END;
+  /
+  ```
+]
+
 // 函数依赖与关系代数
 $ ("stu_id", "course_id") -> {"usual_score", "final_score", "total_score"} $
 $ pi_("stu_name", "course_name") (sigma_("total_score" >= 90)("t_student" join "t_enrollment" join "t_course")) $
@@ -163,12 +183,13 @@ $ pi_("stu_name", "course_name") (sigma_("total_score" >= 90)("t_student" join "
 ## 5. 常见坑点
 
 1. **首行缩进污染组件**：封面、表格、代码块、图注与提示框内重置 `set par(first-line-indent: 0pt)`。
-2. **整页空白**：长代码块设 `breakable: true`；超半页 SQL 勿包进 `figure(...)`；长表用 `table.header(repeat: true)`。
-3. **相对路径越界与 SQL 折行**：`report/*.typ` 引用 `../diagrams/*.svg` 或 `#import` 上级模板时必传 `--root <project_dir>`；正文 SQL 代码行建议 **≤76 字符**，避免长字符串字面量被硬折行劈开。
-4. **题注方向与类型**：表题在上、图题在下（`show figure.where(kind: table): set figure.caption(position: top)`）；自定义 `box`/`grid` 矢量图包 `#figure` 时显式设 `kind: image`。
-5. **编程连字**：对 `raw` 设 `ligatures: false`，防 `>=`/`<=`/`!=` 变形。
-6. **伪粗体**：正文优先用自带 400/700 字重的 `Songti SC` / `Source Han Serif SC`，标题用 `PingFang SC` / `Source Han Sans SC` / `Microsoft YaHei`。
-7. **摘要与参考文献层级**：目录前须设独立 `摘 要` + `关键词` 页；文末 `参考文献` 用 `#heading(numbering: none)[参考文献]`（与章同级、无编号），严禁挂成 `6.1 参考文献`。
+2. **整页空白与短代码断尾**：超长代码块设 `breakable: true` 且超半页 SQL 勿包进 `figure(...)`；**短代码块（约 ≤ 25 行）或核心触发器/过程片段用 `#block(breakable: false)[...]` 包裹**，避免末尾 1–2 行孤悬下一页顶部；长表用 `table.header(repeat: true)`。
+3. **宽复杂图横版放大展示（`#page(flipped: true)`）**：`dfd_l1`、`er_global` 等横向宽图或节点密集图，若在竖版 A4 中缩放后字号过小、肉眼难以辨认，**必须单独起 A4 横版页**（`#page(flipped: true, margin: (x: 1.5cm, y: 1.5cm))[#figure(image(..., width: 96%), caption: [...])]`），切回竖版只需关闭该 `#page[...]` 块，严禁把密图硬压进竖版半页。
+4. **相对路径越界与 SQL 折行**：`report/*.typ` 引用 `../diagrams/*.svg` 或 `#import` 上级模板时必传 `--root <project_dir>`；正文 SQL 代码行建议 **≤76 字符**，避免长字符串字面量被硬折行劈开。
+5. **题注方向与类型**：表题在上、图题在下（`show figure.where(kind: table): set figure.caption(position: top)`）；自定义 `box`/`grid` 矢量图包 `#figure` 时显式设 `kind: image`。
+6. **编程连字**：对 `raw` 设 `ligatures: false`，防 `>=`/`<=`/`!=` 变形。
+7. **伪粗体**：正文优先用自带 400/700 字重的 `Songti SC` / `Source Han Serif SC`，标题用 `PingFang SC` / `Source Han Sans SC` / `Microsoft YaHei`。
+8. **摘要与参考文献层级**：目录前须设独立 `摘 要` + `关键词` 页；文末 `参考文献` 用 `#heading(numbering: none)[参考文献]`（与章同级、无编号），严禁挂成 `6.1 参考文献`。
 
 ## 6. 论文交付口径与双模式实机截图规范
 

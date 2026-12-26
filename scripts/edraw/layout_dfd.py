@@ -34,8 +34,8 @@ _STROKE_DARK = "#1E293B"
 _STROKE_FLOW = "#334155"
 _STROKE_BOUNDARY = "#475569"
 
-_MIN_TRACK_PITCH = 16.0
-_FLOW_STROKE_WIDTH = 1.5
+_MIN_TRACK_PITCH = 14.0
+_FLOW_STROKE_WIDTH = 1.7
 
 
 def _natural_key(s: str) -> tuple[Any, ...]:
@@ -43,26 +43,26 @@ def _natural_key(s: str) -> tuple[Any, ...]:
 
 
 def _size_external(code: str, name: str) -> tuple[float, float]:
-    w = max(112.0, estimate_text_width(name, 10.5) + 34.0, estimate_text_width(code, 10.0) + 34.0)
-    return (min(210.0, w), 58.0)
+    w = max(108.0, estimate_text_width(name, 12.0) + 28.0, estimate_text_width(code, 11.0) + 28.0)
+    return (min(210.0, w), 54.0)
 
 
 def _size_process(code: str, name: str, circle: bool) -> tuple[float, float]:
-    tw = estimate_text_width(name, 10.5)
+    tw = estimate_text_width(name, 11.5)
     if circle:
-        d = max(92.0, min(140.0, tw + 34.0))
+        d = max(94.0, min(146.0, tw + 34.0))
         return (d, d)
-    w = max(136.0, min(220.0, tw + 38.0))
+    w = max(136.0, min(226.0, tw + 32.0))
     lines = max(1, len(name.splitlines()))
-    h = 70.0 + (lines - 1) * 16.0
+    h = 64.0 + (lines - 1) * 17.0
     return (w, h)
 
 
 def _size_store(code: str, name: str, *, is_duplicate: bool = False) -> tuple[float, float]:
-    dup_w = 8.0 if is_duplicate else 0.0
-    id_w = 34.0 if code else 0.0
-    w = max(138.0, min(240.0, dup_w + id_w + estimate_text_width(name, 10.5) + 28.0))
-    return (w, 42.0)
+    dup_w = 12.0 if is_duplicate else 0.0
+    id_w = 38.0 if code else 0.0
+    w = max(144.0, min(256.0, dup_w + id_w + estimate_text_width(name, 11.5) + 22.0))
+    return (w, 38.0)
 
 
 def _flow_full_label(f: dict[str, Any]) -> str:
@@ -298,8 +298,8 @@ def _place_flow_label(
     boundary_strips: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[float, float]:
     """Find a collision-free label position with spacing from nodes, borders, and sibling labels."""
-    lw = max(44.0, estimate_text_width(label, 9.0) + 8.0)
-    lh = 17.0
+    lw = max(48.0, estimate_text_width(label, 10.0) + 10.0)
+    lh = 19.0
     b_strips = boundary_strips or []
 
     segs: list[tuple[float, tuple[float, float], tuple[float, float]]] = []
@@ -460,6 +460,14 @@ def _expand_duplicate_stores(
                 orig_id_by_uid[dup_uid] = sid
                 dup_uid_map[(sid, pid)] = dup_uid
 
+    # Mark ALL occurrences (including the primary) of any store appearing > 1 time on this page
+    store_counts: dict[str, int] = defaultdict(int)
+    for sc in expanded_stores:
+        store_counts[str(sc["_code"])] += 1
+    for sc in expanded_stores:
+        if store_counts[str(sc["_code"])] > 1:
+            sc["_dup"] = True
+
     rewritten_flows: list[dict[str, Any]] = []
     for f in flows:
         fc = dict(f)
@@ -519,18 +527,18 @@ def _layout_context_l0(
     p0_node.cpoints = build_standard_cpoints(p0_node.width, p0_node.height, p0_node.kind)
 
     left_max_lbl = max(
-        (estimate_text_width(_flow_full_label(f), 9.0) for _, fls in left_groups for f in fls),
+        (estimate_text_width(_flow_full_label(f), 10.0) for _, fls in left_groups for f in fls),
         default=120.0,
     )
     right_max_lbl = max(
-        (estimate_text_width(_flow_full_label(f), 9.0) for _, fls in right_groups for f in fls),
+        (estimate_text_width(_flow_full_label(f), 10.0) for _, fls in right_groups for f in fls),
         default=120.0,
     )
-    left_gap_x = max(210.0, left_max_lbl + 56.0)
-    right_gap_x = max(210.0, right_max_lbl + 56.0)
+    left_gap_x = max(180.0, left_max_lbl + 42.0)
+    right_gap_x = max(180.0, right_max_lbl + 42.0)
 
-    top_margin = 92.0 if title else 56.0
-    left_margin = 64.0
+    top_margin = 68.0 if title else 32.0
+    left_margin = 32.0
 
     # Place P0 horizontally accounting for left externals
     left_ext_max_w = max((nodes_by_uid[e].width for e in left_exts), default=0.0)
@@ -596,7 +604,7 @@ def _layout_context_l0(
                         dashed=bool(f.get("dashed", False)),
                         stroke=_STROKE_FLOW,
                         stroke_width=_FLOW_STROKE_WIDTH,
-                        font_size=9.5,
+                        font_size=10.0,
                     )
                 )
                 next_id += 1
@@ -609,11 +617,11 @@ def _layout_context_l0(
     max_x = max(
         [n.right for n in all_nodes]
         + ([p0_node.right + right_gap_x + right_ext_max_w] if right_exts else [p0_node.right]),
-        default=800.0,
+        default=720.0,
     )
-    max_y = max((n.bottom for n in all_nodes), default=500.0)
-    page_w = max(840.0, max_x + 64.0)
-    page_h = max(290.0, max_y + 56.0)
+    max_y = max((n.bottom for n in all_nodes), default=420.0)
+    page_w = max(720.0, max_x + 32.0)
+    page_h = max(260.0, max_y + 32.0)
 
     if title:
         all_nodes.append(
@@ -622,12 +630,12 @@ def _layout_context_l0(
                 edraw_id=next_id,
                 kind="label",
                 x=page_w * 0.5,
-                y=38.0,
-                width=max(420.0, estimate_text_width(title, 14.0) + 40.0),
+                y=30.0,
+                width=max(420.0, estimate_text_width(title, 15.5) + 40.0),
                 height=34.0,
                 label=title,
                 bold=True,
-                font_size=14.0,
+                font_size=15.5,
             )
         )
 
@@ -725,39 +733,38 @@ def _layout_row_oriented_dfd(
     for su in store_uids:
         nodes_by_uid[su].width = store_w
 
-    # Compute horizontal gap widths from actual label widths
-    col1_lbl_max = 110.0
-    col2_lbl_max = 110.0
+    # Compute horizontal gap widths from actual label widths (compact, no wasted blank space)
+    col1_lbl_max = 104.0
+    col2_lbl_max = 104.0
     for pid in proc_ids:
         rst = stores_by_proc[pid]
         split_idx = (len(rst) + 1) // 2 if len(rst) >= 5 else len(rst)
         for su in rst[:split_idx]:
             for f in ps_flows_by_store[su]:
-                col1_lbl_max = max(col1_lbl_max, estimate_text_width(_flow_full_label(f), 9.0))
+                col1_lbl_max = max(col1_lbl_max, estimate_text_width(_flow_full_label(f), 10.0))
         for su in rst[split_idx:]:
             for f in ps_flows_by_store[su]:
-                col2_lbl_max = max(col2_lbl_max, estimate_text_width(_flow_full_label(f), 9.0))
+                col2_lbl_max = max(col2_lbl_max, estimate_text_width(_flow_full_label(f), 10.0))
 
-    col1_gap_x = max(142.0, col1_lbl_max + 34.0)
-    col2_gap_x = max(142.0, col2_lbl_max + 34.0)
-    has_col2 = any(len(stores_by_proc[p]) >= 5 for p in proc_ids)
+    col1_gap_x = max(130.0, col1_lbl_max + 24.0)
+    col2_gap_x = max(130.0, col2_lbl_max + 24.0)
 
     left_lbl_max = max(
-        (estimate_text_width(_flow_full_label(f), 9.0) for fls in left_flows_by_proc.values() for f in fls),
-        default=105.0,
+        (estimate_text_width(_flow_full_label(f), 10.0) for fls in left_flows_by_proc.values() for f in fls),
+        default=100.0,
     )
     right_lbl_max = max(
-        (estimate_text_width(_flow_full_label(f), 9.0) for fls in right_flows_by_proc.values() for f in fls),
-        default=105.0,
+        (estimate_text_width(_flow_full_label(f), 10.0) for fls in right_flows_by_proc.values() for f in fls),
+        default=100.0,
     )
     # Clean label lane strictly between boundary.left and proc.left (NO vertical wires here!)
-    left_label_lane_w = max(148.0, left_lbl_max + 36.0)
+    left_label_lane_w = max(134.0, left_lbl_max + 26.0)
 
     # First pass: compute local vertical geometry (relative y=0) for each process row band
     # storing exact anchor Ys for every P<->S flow and every right-exit external flow
     row_specs: list[dict[str, Any]] = []
     cur_y = 0.0
-    row_band_gap = 52.0
+    row_band_gap = 26.0
 
     for pid in proc_ids:
         pn = nodes_by_uid[pid]
@@ -778,17 +785,17 @@ def _layout_row_oriented_dfd(
             def _sh(su: str) -> float:
                 k = len(ps_flows_by_store[su])
                 if k <= 1:
-                    return 38.0
+                    return 34.0
                 if k == 2:
-                    return 52.0
-                return 22.0 + k * 18.0
+                    return 48.0
+                return 20.0 + k * 18.0
 
             def _port_offsets(k: int, sh: float) -> list[float]:
                 if k <= 1:
                     return [0.0]
                 if k == 2:
-                    return [-10.0, 10.0]
-                span = sh - 20.0
+                    return [-9.0, 9.0]
+                span = sh - 18.0
                 return [-span * 0.5 + span * i / (k - 1) for i in range(k)]
 
             y_cursor = 0.0
@@ -807,13 +814,13 @@ def _layout_row_oriented_dfd(
                     su2 = col2[i]
                     h2 = _sh(su2)
                     k2 = len(ps_flows_by_store[su2])
-                    # Guarantee generous open gap between col1[i] and col1[i+1] for col2[i]'s arrow(s)!
+                    # Guarantee clean open gap between col1[i] and col1[i+1] for col2[i]'s arrow(s)
                     extra_lbl_pad = 0.0
                     if len(fls1) >= 2:
-                        extra_lbl_pad += 8.0
+                        extra_lbl_pad += 6.0
                     if i + 1 < len(col1) and len(ps_flows_by_store[col1[i + 1]]) >= 2:
-                        extra_lbl_pad += 8.0
-                    gap_h = max(44.0, (k2 - 1) * 24.0 + 38.0) + extra_lbl_pad
+                        extra_lbl_pad += 6.0
+                    gap_h = max(36.0, (k2 - 1) * 20.0 + 30.0) + extra_lbl_pad
                     cy2 = y_cursor + gap_h * 0.5
                     nodes_by_uid[su2].height = h2
                     store_local_y[su2] = cy2
@@ -823,7 +830,7 @@ def _layout_row_oriented_dfd(
                         store_flow_y.append((su2, f, cy2 + off))
                     y_cursor += gap_h
                 elif i + 1 < len(col1):
-                    y_cursor += 28.0
+                    y_cursor += 18.0
             cluster_bottom = max(
                 (store_local_y[su] + nodes_by_uid[su].height * 0.5 for su in rst),
                 default=y_cursor,
@@ -838,7 +845,7 @@ def _layout_row_oriented_dfd(
             for i, su in enumerate(rst):
                 fls = ps_flows_by_store[su]
                 k = len(fls)
-                sh = 38.0 if k <= 1 else (52.0 if k == 2 else 22.0 + k * 18.0)
+                sh = 34.0 if k <= 1 else (48.0 if k == 2 else 20.0 + k * 18.0)
                 cy = y_cursor + sh * 0.5
                 nodes_by_uid[su].height = sh
                 store_local_y[su] = cy
@@ -846,16 +853,16 @@ def _layout_row_oriented_dfd(
                 if k == 1:
                     offs = [0.0]
                 elif k == 2:
-                    offs = [-10.0, 10.0]
+                    offs = [-9.0, 9.0]
                 else:
-                    span = sh - 20.0
+                    span = sh - 18.0
                     offs = [-span * 0.5 + span * j / (k - 1) for j in range(k)]
                 for f, off in zip(fls, offs):
                     store_flow_y.append((su, f, cy + off))
                 y_cursor += sh
                 if i + 1 < len(rst):
                     next_k = len(ps_flows_by_store[rst[i + 1]])
-                    y_cursor += 32.0 if (k >= 2 or next_k >= 2) else 24.0
+                    y_cursor += 22.0 if (k >= 2 or next_k >= 2) else 14.0
             cluster_top = 0.0
             cluster_bottom = y_cursor
 
@@ -863,29 +870,27 @@ def _layout_row_oriented_dfd(
         right_exit_ys: list[tuple[dict[str, Any], float]] = []
         right_bottom = cluster_bottom
         if r_ext_fls:
-            last_st_pad = 36.0 if (rst and len(ps_flows_by_store[rst[-1]]) >= 2) else 28.0
-            exit_start = (cluster_bottom + last_st_pad) if rst else 22.0
+            last_st_pad = 32.0 if (rst and len(ps_flows_by_store[rst[-1]]) >= 2) else 22.0
+            exit_start = (cluster_bottom + last_st_pad) if rst else 20.0
             for k, f in enumerate(r_ext_fls):
-                right_exit_ys.append((f, exit_start + k * 28.0))
-            right_bottom = exit_start + (len(r_ext_fls) - 1) * 28.0 + 18.0
+                right_exit_ys.append((f, exit_start + k * 24.0))
+            right_bottom = exit_start + (len(r_ext_fls) - 1) * 24.0 + 14.0
 
         # Ensure process box is tall enough for header + left ports + right ports
         right_arrow_ys = [y for _, _, y in store_flow_y] + [y for _, y in right_exit_ys]
-        left_min_h = max(70.0, len(l_ext_fls) * 28.0 + 36.0)
+        left_min_h = max(62.0, len(l_ext_fls) * 24.0 + 28.0)
         if right_arrow_ys:
             ry_min = min(right_arrow_ys)
             ry_max = max(right_arrow_ys)
-            right_span_h = (ry_max - ry_min) + 52.0  # 26px top band + 26px bottom breathing room
-            proc_h = max(left_min_h, right_span_h, 76.0)
-            # Align process center so header sits cleanly above ry_min
-            band_h = max(20.0, min(28.0, proc_h * 0.25))
-            proc_top = min(ry_min - band_h - 14.0, (ry_min + ry_max) * 0.5 - proc_h * 0.5)
-            # Ensure bottom encloses ry_max + 14
-            if proc_top + proc_h < ry_max + 14.0:
-                proc_h = (ry_max + 14.0) - proc_top
+            right_span_h = (ry_max - ry_min) + 46.0
+            proc_h = max(left_min_h, right_span_h, 66.0)
+            band_h = max(23.0, min(28.0, proc_h * 0.28))
+            proc_top = min(ry_min - band_h - 10.0, (ry_min + ry_max) * 0.5 - proc_h * 0.5)
+            if proc_top + proc_h < ry_max + 12.0:
+                proc_h = (ry_max + 12.0) - proc_top
         else:
-            proc_h = max(left_min_h, 72.0)
-            proc_top = -proc_h * 0.5 + 24.0
+            proc_h = max(left_min_h, 64.0)
+            proc_top = -proc_h * 0.5 + 22.0
 
         band_top = min(cluster_top, proc_top)
         band_bottom = max(right_bottom, proc_top + proc_h)
@@ -1004,10 +1009,10 @@ def _layout_row_oriented_dfd(
                 if right_ext_straight.get(right_exts[i]):
                     right_ext_straight[right_exts[i]] = False
 
-    # Count left bending flows so the vertical track bundle outside boundary.left has strict >=18px pitch
+    # Count left bending flows so the vertical track bundle outside boundary.left stays cleanly separated
     n_left_flows = sum(len(v) for v in left_flows_by_ext.values())
-    track_pitch_x = 18.0
-    left_track_bundle_w = max(84.0, n_left_flows * track_pitch_x + 64.0) if left_exts else 0.0
+    track_pitch_x = 12.0
+    left_track_bundle_w = max(62.0, n_left_flows * track_pitch_x + 34.0) if left_exts else 0.0
 
     # Horizontal X layout
     left_ext_w = max((nodes_by_uid[e].width for e in left_exts), default=0.0)
@@ -1017,7 +1022,7 @@ def _layout_row_oriented_dfd(
     if left_exts:
         proc_left_x = left_ext_w + left_track_bundle_w + left_label_lane_w
     else:
-        proc_left_x = 64.0
+        proc_left_x = 32.0
 
     for pid in proc_ids:
         nodes_by_uid[pid].x = proc_left_x + proc_w * 0.5
@@ -1033,7 +1038,7 @@ def _layout_row_oriented_dfd(
     inner_right_x = max(
         [proc_right_x] + [nodes_by_uid[su].right for su in store_uids],
     )
-    b_right_pad = 60.0
+    b_right_pad = 32.0
     b_left = proc_left_x - left_label_lane_w
     b_right = inner_right_x + b_right_pad
 
@@ -1043,9 +1048,9 @@ def _layout_row_oriented_dfd(
             nodes_by_uid[eid].x = lx
 
     right_track_bundle_w = (
-        max(120.0, right_lbl_max + 44.0)
+        max(96.0, right_lbl_max + 28.0)
         if all(right_ext_straight.get(e, False) for e in right_exts)
-        else max(130.0, sum(len(v) for v in right_flows_by_ext.values()) * 18.0 + 70.0)
+        else max(100.0, sum(len(v) for v in right_flows_by_ext.values()) * 14.0 + 42.0)
     )
     if right_exts:
         rx = b_right + right_track_bundle_w + right_ext_w * 0.5
@@ -1056,8 +1061,8 @@ def _layout_row_oriented_dfd(
     boundary_node: NodeShape | None = None
     inner_nodes = [nodes_by_uid[p] for p in proc_ids] + [nodes_by_uid[s] for s in store_uids]
     if boundary_spec and inner_nodes:
-        bt = min(n.top for n in inner_nodes) - 54.0
-        bb = max(n.bottom for n in inner_nodes) + 46.0
+        bt = min(n.top for n in inner_nodes) - 38.0
+        bb = max(n.bottom for n in inner_nodes) + 28.0
         bl = b_left
         br = b_right
         b_label = (
@@ -1076,9 +1081,9 @@ def _layout_row_oriented_dfd(
             label=b_label,
             fill="#FFFFFF",
             stroke=_STROKE_BOUNDARY,
-            stroke_width=1.4,
+            stroke_width=1.6,
             dashed=True,
-            font_size=10.5,
+            font_size=11.5,
         )
         next_id += 1
 
@@ -1088,8 +1093,8 @@ def _layout_row_oriented_dfd(
         all_nodes.append(boundary_node)
     min_x = min((n.left for n in all_nodes), default=0.0)
     min_y = min((n.top for n in all_nodes), default=0.0)
-    top_margin = 92.0 if title else 56.0
-    left_margin = 64.0
+    top_margin = 68.0 if title else 32.0
+    left_margin = 32.0
     shift_x = left_margin - min_x
     shift_y = top_margin - min_y
     for n in all_nodes:
@@ -1161,7 +1166,7 @@ def _layout_row_oriented_dfd(
                     dashed=bool(f.get("dashed", False)),
                     stroke=_STROKE_FLOW,
                     stroke_width=_FLOW_STROKE_WIDTH,
-                    font_size=9.5,
+                    font_size=10.0,
                 )
             )
             next_id += 1
@@ -1223,7 +1228,7 @@ def _layout_row_oriented_dfd(
                     dashed=bool(f.get("dashed", False)),
                     stroke=_STROKE_FLOW,
                     stroke_width=_FLOW_STROKE_WIDTH,
-                    font_size=9.5,
+                    font_size=10.0,
                 )
             )
             next_id += 1
@@ -1348,7 +1353,7 @@ def _layout_row_oriented_dfd(
                 dashed=bool(f.get("dashed", False)),
                 stroke=_STROKE_FLOW,
                 stroke_width=_FLOW_STROKE_WIDTH,
-                font_size=9.5,
+                font_size=10.0,
             )
         )
         next_id += 1
@@ -1383,21 +1388,21 @@ def _layout_row_oriented_dfd(
                 dashed=bool(f.get("dashed", False)),
                 stroke=_STROKE_FLOW,
                 stroke_width=_FLOW_STROKE_WIDTH,
-                font_size=9.5,
+                font_size=10.0,
             )
         )
         next_id += 1
 
     max_x = max(
         [n.right for n in all_nodes] + [p[0] for e in edges for p in e.points],
-        default=840.0,
+        default=720.0,
     )
     max_y = max(
         [n.bottom for n in all_nodes] + [p[1] for e in edges for p in e.points],
-        default=560.0,
+        default=420.0,
     )
-    page_w = max(840.0, max_x + 64.0)
-    page_h = max(320.0, max_y + 56.0)
+    page_w = max(720.0, max_x + 32.0)
+    page_h = max(280.0, max_y + 32.0)
 
     if title:
         all_nodes.append(
@@ -1406,12 +1411,12 @@ def _layout_row_oriented_dfd(
                 edraw_id=next_id,
                 kind="label",
                 x=page_w * 0.5,
-                y=38.0,
-                width=max(420.0, estimate_text_width(title, 14.0) + 40.0),
+                y=30.0,
+                width=max(420.0, estimate_text_width(title, 15.5) + 40.0),
                 height=34.0,
                 label=title,
                 bold=True,
-                font_size=14.0,
+                font_size=15.5,
             )
         )
 
@@ -1772,9 +1777,9 @@ def _layout_multi_rank_dfd(
             label=b_label,
             fill="#FFFFFF",
             stroke=_STROKE_BOUNDARY,
-            stroke_width=1.4,
+            stroke_width=1.6,
             dashed=True,
-            font_size=10.5,
+            font_size=11.5,
         )
         next_id += 1
 
@@ -1784,8 +1789,8 @@ def _layout_multi_rank_dfd(
 
     min_x = min((n.left for n in all_nodes), default=0.0)
     min_y = min((n.top for n in all_nodes), default=0.0)
-    top_margin = 92.0 if title else 56.0
-    left_margin = 64.0
+    top_margin = 68.0 if title else 32.0
+    left_margin = 32.0
     shift_x = left_margin - min_x
     shift_y = top_margin - min_y
     for n in all_nodes:
@@ -1921,7 +1926,7 @@ def _layout_multi_rank_dfd(
                 dashed=bool(f.get("dashed", False)),
                 stroke=_STROKE_FLOW,
                 stroke_width=_FLOW_STROKE_WIDTH,
-                font_size=9.5,
+                font_size=10.0,
             )
         )
         next_id += 1
@@ -1929,7 +1934,7 @@ def _layout_multi_rank_dfd(
     # Shift everything down/right if any routed detour edge or label crept above top title band
     all_edge_xs = [p[0] for e in edges for p in e.points] + [b[0] for b in placed_labels]
     all_edge_ys = [p[1] for e in edges for p in e.points] + [b[1] for b in placed_labels]
-    extra_dx = max(0.0, 40.0 - min(all_edge_xs)) if all_edge_xs else 0.0
+    extra_dx = max(0.0, 28.0 - min(all_edge_xs)) if all_edge_xs else 0.0
     extra_dy = max(0.0, (top_margin - 12.0) - min(all_edge_ys)) if (title and all_edge_ys) else 0.0
     if extra_dx > 0.0 or extra_dy > 0.0:
         for n in all_nodes:
@@ -1945,16 +1950,16 @@ def _layout_multi_rank_dfd(
         [n.right for n in all_nodes]
         + [p[0] for e in edges for p in e.points]
         + [b[2] for b in placed_labels],
-        default=840.0,
+        default=720.0,
     )
     max_y = max(
         [n.bottom for n in all_nodes]
         + [p[1] for e in edges for p in e.points]
         + [b[3] for b in placed_labels],
-        default=560.0,
+        default=420.0,
     )
-    page_w = max(840.0, max_x + 64.0)
-    page_h = max(320.0, max_y + 56.0)
+    page_w = max(720.0, max_x + 32.0)
+    page_h = max(280.0, max_y + 32.0)
 
     if title:
         all_nodes.append(
@@ -1963,12 +1968,12 @@ def _layout_multi_rank_dfd(
                 edraw_id=next_id,
                 kind="label",
                 x=page_w * 0.5,
-                y=38.0,
-                width=max(420.0, estimate_text_width(title, 14.0) + 40.0),
+                y=30.0,
+                width=max(420.0, estimate_text_width(title, 15.5) + 40.0),
                 height=34.0,
                 label=title,
                 bold=True,
-                font_size=14.0,
+                font_size=15.5,
             )
         )
 
@@ -2105,7 +2110,8 @@ def build_dfd_page(
         nodes_by_uid[uid] = NodeShape(
             uid=uid, edraw_id=next_id, kind="dfd_external",
             x=0.0, y=0.0, width=w, height=h, label=name, code=uid,
-            fill=_FILL_EXTERNAL, stroke=_STROKE_DARK, stroke_width=1.5, bold=True,
+            fill=_FILL_EXTERNAL, stroke=_STROKE_DARK, stroke_width=1.8, bold=True,
+            font_size=12.0,
             cpoints=build_standard_cpoints(w, h, "dfd_external"),
         )
         kind_by_uid[uid] = "external"
@@ -2119,7 +2125,8 @@ def build_dfd_page(
         nodes_by_uid[uid] = NodeShape(
             uid=uid, edraw_id=next_id, kind=kind,
             x=0.0, y=0.0, width=w, height=h, label=name, code=uid,
-            fill=_FILL_PROCESS, stroke=_STROKE_DARK, stroke_width=1.5, bold=False,
+            fill=_FILL_PROCESS, stroke=_STROKE_DARK, stroke_width=1.8, bold=True,
+            font_size=11.5,
             cpoints=build_standard_cpoints(w, h, kind),
         )
         kind_by_uid[uid] = "process"
@@ -2135,8 +2142,8 @@ def build_dfd_page(
         nodes_by_uid[uid] = NodeShape(
             uid=uid, edraw_id=next_id, kind="dfd_store",
             x=0.0, y=0.0, width=w, height=h, label=name, code=code,
-            fill=_FILL_STORE, stroke=_STROKE_DARK, stroke_width=1.5, bold=False,
-            header_ratio=0.26, is_duplicate=is_dup,
+            fill=_FILL_STORE, stroke=_STROKE_DARK, stroke_width=1.8, bold=True,
+            font_size=11.5, header_ratio=0.26, is_duplicate=is_dup,
             cpoints=build_standard_cpoints(w, h, "dfd_store"),
         )
         kind_by_uid[uid] = "store"

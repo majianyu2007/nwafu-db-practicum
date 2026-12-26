@@ -12,7 +12,7 @@ Supported slide layouts (`type`):
   - two_col  : Left takeaways/stats + right PNG/JPEG, vector diagram, or callout
   - table    : Native editable `<a:tbl>` shaded-header / three-line table
   - code     : Full-height monospace SQL/PL-SQL panel + highlight cards
-  - summary  : Balanced troubleshooting / limitations + Q&A defense prep cards
+  - summary  : Balanced foreground wrap-up (core achievements/debugging + limitations & next steps)
   - closing  : Mirror banner slide ("请各位老师批评指正！") + presenter info
 
 Notes & compatibility:
@@ -116,7 +116,12 @@ SQL_KEYWORDS = frozenset({
     "SYS_REFCURSOR", "COUNT", "SUM", "AVG", "MIN", "MAX", "NVL", "SYSDATE",
     "SYSTIMESTAMP", "ROWTYPE", "TYPE", "DESC", "ASC", "DISTINCT", "EXISTS",
     "UNION", "ALL", "CASE", "WITH", "OPTION", "GRANT", "REVOKE", "ALTER",
-    "DROP", "TRUNCATE",
+    "DROP", "TRUNCATE", "LPAD", "RPAD", "MOD", "TRUNC", "TO_DATE", "TO_TIMESTAMP",
+    "TO_CHAR", "COALESCE", "NEXTVAL", "CURRVAL", "ROWNUM", "FETCH", "FIRST",
+    "ROWS", "ONLY", "SAVEPOINT", "UPDATING", "INSERTING", "DELETING", "PRAGMA",
+    "AUTONOMOUS_TRANSACTION", "OUTER", "CROSS", "USING", "MATCHED", "MERGE",
+    "WHILE", "BODY", "NVL2", "DECODE", "ROUND", "FLOOR", "CEIL", "UPPER",
+    "LOWER", "LENGTH", "SUBSTR", "INSTR", "ELSIF",
 })
 
 SQL_TOKEN_RE = re.compile(
@@ -678,9 +683,11 @@ class DeckBuilder:
         )
         shapes.append(textbox(ids.next_id(), "SlideTitle", MARGIN_L, HEADER_TITLE_Y, CONTENT_W, HEADER_TITLE_H, [tp], anchor="ctr"))
 
-        # Crisp divider rule + solid forest-green lead accent
+        # Crisp divider rule + chapter progress indicator proportional to slide_no / total
         shapes.append(rect_shape(ids.next_id(), "HeaderRule", MARGIN_L, HEADER_RULE_Y, CONTENT_W, 19050, fill_hex=t["border"]))
-        shapes.append(rect_shape(ids.next_id(), "HeaderRuleAccent", MARGIN_L, HEADER_RULE_Y - 12700, 1800000, HEADER_RULE_H, fill_hex=t["primary"]))
+        progress_ratio = max(0.08, min(1.0, slide_no / max(1, total)))
+        progress_w = int(round(CONTENT_W * progress_ratio))
+        shapes.append(rect_shape(ids.next_id(), "HeaderRuleAccent", MARGIN_L, HEADER_RULE_Y - 12700, progress_w, HEADER_RULE_H, fill_hex=t["primary"]))
 
         # Corner page number ONLY (12 pt)
         fp_r = para_xml(
@@ -912,11 +919,21 @@ class DeckBuilder:
                             end_size_pt=14.5, end_color=bar_color,
                         )
                     )
+                # Dynamic title sizing for Chinese cards to prevent single-character orphan wraps
+                title_len = estimate_text_units(c_title)
+                if n >= 3 and title_len >= 18:
+                    c_title_pt = 16.5
+                elif n >= 3 and title_len >= 14:
+                    c_title_pt = 18.0
+                elif title_len >= 22:
+                    c_title_pt = 18.5
+                else:
+                    c_title_pt = 20.5
                 paras.append(
                     para_xml(
-                        [run_xml(c_title, fs, fs, 21.0, t["ink"], bold=True)],
-                        line_spc_pct=120000, space_after_pt=14,
-                        end_size_pt=21.0, end_color=t["ink"],
+                        [run_xml(c_title, fs, fs, c_title_pt, t["ink"], bold=True)],
+                        line_spc_pct=118000, space_after_pt=12,
+                        end_size_pt=c_title_pt, end_color=t["ink"],
                     )
                 )
                 if c_body:
@@ -945,7 +962,7 @@ class DeckBuilder:
                         ids.next_id(), f"CardText{i + 1}",
                         cx, cur_y, card_w, card_h,
                         paras, anchor="ctr",
-                        pad_l_pt=20, pad_r_pt=20, pad_t_pt=16, pad_b_pt=16,
+                        pad_l_pt=15, pad_r_pt=15, pad_t_pt=16, pad_b_pt=16,
                     )
                 )
             cur_y += card_h + 300000
@@ -1108,19 +1125,19 @@ class DeckBuilder:
         caption_y = BODY_Y + box_h + 80000
         if image_path:
             zip_name, iw, ih = self._register_image(str(image_path))
-            pad = 114300  # 9 pt crisp margin around actual fitted image bounds
-            ix, iy, fw, fh = fit_aspect_box(right_x + pad, BODY_Y + pad, right_w - 2 * pad, box_h - 2 * pad, iw, ih)
+            pad = 114300  # 9 pt crisp margin inside aligned white container frame
             shapes.append(
                 rect_shape(
                     ids.next_id(), "ImgFrame",
-                    ix - pad, iy - pad, fw + 2 * pad, fh + 2 * pad,
+                    right_x, BODY_Y, right_w, box_h,
                     fill_hex=t["white"], line_hex=t["border"], line_pt=0.75,
                 )
             )
+            ix, iy, fw, fh = fit_aspect_box(right_x + pad, BODY_Y + pad, right_w - 2 * pad, box_h - 2 * pad, iw, ih)
             rel_id = f"rId{len(slide_img_rels) + 3}"
             slide_img_rels.append((rel_id, f"../media/{zip_name}"))
             shapes.append(pic_shape(ids.next_id(), f"Figure_{zip_name}", rel_id, ix, iy, fw, fh, descr=caption or Path(str(image_path)).name))
-            caption_y = iy + fh + pad + 90000
+            caption_y = BODY_Y + box_h + 90000
         elif isinstance(diagram, dict):
             self._render_diagram(shapes, ids, right_x, BODY_Y, right_w, box_h, diagram)
         elif isinstance(callout, dict):
@@ -1390,27 +1407,27 @@ class DeckBuilder:
         max_len = max((len(line) for line in code_lines), default=0)
         panel_h = BODY_H - bar_h
         panel_h_pt = panel_h / EMU_PER_PT - 24.0
-        # Account for LibreOffice/PowerPoint monospace line metrics (~1.25-1.35x nominal height)
-        fit_pt = panel_h_pt / (n_lines * 1.32)
+        # Account for LibreOffice/PowerPoint monospace line metrics (~1.38x nominal height with 118% spacing)
+        fit_pt = panel_h_pt / (n_lines * 1.42)
         if max_len > 62:
             len_pt = 11.0
         elif max_len > 54:
-            len_pt = 11.8
+            len_pt = 12.0
         elif max_len > 46:
-            len_pt = 12.5
+            len_pt = 13.0
         else:
-            len_pt = 13.5
-        code_pt = round(max(11.0, min(13.5, fit_pt, len_pt)), 1)
+            len_pt = 14.5
+        code_pt = round(max(11.0, min(14.5, fit_pt, len_pt)), 1)
 
         code_paras = [
-            para_xml(self._highlight_sql_line(line, code_pt), line_spc_pct=105000, end_size_pt=code_pt, end_color=t["code_fg"])
+            para_xml(self._highlight_sql_line(line, code_pt), line_spc_pct=118000, end_size_pt=code_pt, end_color=t["code_fg"])
             for line in code_lines
         ]
         shapes.append(
             textbox(
                 ids.next_id(), "CodeBody",
                 MARGIN_L, BODY_Y + bar_h, code_w, panel_h,
-                code_paras, anchor="ctr", pad_l_pt=16, pad_r_pt=14, pad_t_pt=10, pad_b_pt=10,
+                code_paras, anchor="ctr", pad_l_pt=16, pad_r_pt=14, pad_t_pt=8, pad_b_pt=8,
             )
         )
 
@@ -1437,80 +1454,60 @@ class DeckBuilder:
                     ps.append(para_xml([run_xml(body, fs, fs, 15.0, t["body"])], line_spc_pct=128000, end_size_pt=15.0, end_color=t["body"]))
                 shapes.append(textbox(ids.next_id(), f"HiTxt{i + 1}", hi_x, cy, hi_w, card_h, ps, anchor="ctr", pad_l_pt=16, pad_r_pt=14, pad_t_pt=8, pad_b_pt=8))
 
-    # ---- Layout 6: Summary & Defense Q&A Prep ----
+    # ---- Layout 6: Foreground Summary (Achievements/Debugging + Limitations & Improvements) ----
+    # Note: Q&A prep belongs exclusively in speaker notes (backend), NEVER on foreground slides.
     def _build_summary(self, shapes: list[str], ids: ShapeIdGen, slide: dict[str, Any]) -> None:
         t = self.theme
         fs = t["font_sans"]
 
         gap = 320000
-        left_w = int(round((CONTENT_W - gap) * 0.48))
+        left_w = (CONTENT_W - gap) // 2
         right_x = MARGIN_L + left_w + gap
         right_w = CONTENT_W - left_w - gap
 
         achievements = slide.get("achievements") or []
         limitations = slide.get("limitations") or []
-        qa_items = slide.get("qa") or []
 
-        card_gap = 240000
-        ach_h = (BODY_H - card_gap) // 2
-        lim_y = BODY_Y + ach_h + card_gap
-        lim_h = BODY_H - ach_h - card_gap
-
-        def mini_card(name: str, cx: int, cy: int, cw: int, ch: int, title: str, items: list[Any], accent_hex: str) -> None:
+        def full_card(name: str, cx: int, cy: int, cw: int, ch: int, title: str, items: list[Any], accent_hex: str) -> None:
             shapes.append(rect_shape(ids.next_id(), name, cx, cy, cw, ch, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
-            shapes.append(rect_shape(ids.next_id(), name + "Bar", cx, cy, cw, 57150, fill_hex=accent_hex))
+            shapes.append(rect_shape(ids.next_id(), name + "Bar", cx, cy, cw, 63500, fill_hex=accent_hex))
             ps = [
                 para_xml(
-                    [run_xml(title, fs, fs, 18.0, accent_hex, bold=True)],
-                    line_spc_pct=115000, space_after_pt=10,
-                    end_size_pt=18.0, end_color=accent_hex,
+                    [run_xml(title, fs, fs, 20.5, accent_hex, bold=True)],
+                    line_spc_pct=118000, space_after_pt=18,
+                    end_size_pt=20.5, end_color=accent_hex,
                 )
             ]
             for idx, it in enumerate(items):
                 lead, body = parse_item(it)
-                runs = [run_xml("▪  ", fs, fs, 14.5, accent_hex, bold=True)]
+                runs = [run_xml("▪  ", fs, fs, 16.0, accent_hex, bold=True)]
                 if lead:
-                    runs.append(run_xml(lead + "：", fs, fs, 15.0, t["ink"], bold=True))
-                runs.append(run_xml(body, fs, fs, 15.0, t["body"]))
+                    runs.append(run_xml(lead + "：", fs, fs, 16.5, t["ink"], bold=True))
+                runs.append(run_xml(body, fs, fs, 16.5, t["body"]))
                 ps.append(
                     para_xml(
-                        runs, line_spc_pct=126000,
-                        space_after_pt=8 if idx < len(items) - 1 else 0,
-                        end_size_pt=15.0, end_color=t["body"],
+                        runs, line_spc_pct=134000,
+                        space_after_pt=16 if idx < len(items) - 1 else 0,
+                        end_size_pt=16.5, end_color=t["body"],
                     )
                 )
             shapes.append(
                 textbox(
                     ids.next_id(), name + "Txt", cx, cy, cw, ch, ps,
-                    anchor="ctr", pad_l_pt=18, pad_r_pt=18, pad_t_pt=12, pad_b_pt=10,
+                    anchor="ctr", pad_l_pt=22, pad_r_pt=22, pad_t_pt=16, pad_b_pt=16,
                 )
             )
 
-        mini_card("AchCard", MARGIN_L, BODY_Y, left_w, ach_h, str(slide.get("achievements_title") or "调试中遇到的问题"), achievements, t["primary"])
-        mini_card("LimCard", MARGIN_L, lim_y, left_w, lim_h, str(slide.get("limitations_title") or "不足与后续改进"), limitations, t["accent"])
-
-        qt = str(slide.get("qa_title") or "常见提问准备")
-        qp = para_xml(
-            [run_xml(qt, fs, fs, 18.5, t["primary"], bold=True)],
-            line_spc_pct=115000, end_size_pt=18.5, end_color=t["primary"],
+        full_card(
+            "AchCard", MARGIN_L, BODY_Y, left_w, BODY_H,
+            str(slide.get("achievements_title") or "调试复盘与核心成果"),
+            achievements, t["primary"],
         )
-        shapes.append(textbox(ids.next_id(), "QATitle", right_x, BODY_Y, right_w, 390000, [qp], anchor="t"))
-        qy = BODY_Y + 460000
-        if qa_items:
-            q_gap = 150000
-            n_q = len(qa_items)
-            qh = (BODY_BOTTOM - qy - q_gap * (n_q - 1)) // n_q
-            for i, qa in enumerate(qa_items):
-                ry = qy + i * (qh + q_gap)
-                q_txt = str(qa.get("q") or qa.get("question") or "")
-                a_txt = str(qa.get("a") or qa.get("answer") or "")
-                shapes.append(rect_shape(ids.next_id(), f"QACard{i + 1}", right_x, ry, right_w, qh, fill_hex=t["white"], line_hex=t["border"], line_pt=0.75))
-                shapes.append(rect_shape(ids.next_id(), f"QABar{i + 1}", right_x, ry, 57150, qh, fill_hex=t["primary"]))
-                ps = [
-                    para_xml([run_xml("Q  ", fs, fs, 15.0, t["primary"], bold=True), run_xml(q_txt, fs, fs, 15.5, t["ink"], bold=True)], line_spc_pct=115000, space_after_pt=4, end_size_pt=15.5, end_color=t["ink"]),
-                    para_xml([run_xml("A  ", fs, fs, 14.5, t["accent"], bold=True), run_xml(a_txt, fs, fs, 14.5, t["body"])], line_spc_pct=120000, end_size_pt=14.5, end_color=t["body"]),
-                ]
-                shapes.append(textbox(ids.next_id(), f"QATxt{i + 1}", right_x, ry, right_w, qh, ps, anchor="ctr", pad_l_pt=16, pad_r_pt=14, pad_t_pt=6, pad_b_pt=6))
+        full_card(
+            "LimCard", right_x, BODY_Y, right_w, BODY_H,
+            str(slide.get("limitations_title") or "已知局限与后续改进"),
+            limitations, t["accent"],
+        )
 
     # -----------------------------------------------------------------------
     # OOXML package XML documents

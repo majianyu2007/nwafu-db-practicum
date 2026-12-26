@@ -72,7 +72,7 @@ LEAK_PATTERNS = [
     ("Agent", re.compile(r"\bAgent\b", re.IGNORECASE)),
 ]
 
-# Hard HIGH-severity blockers: presentation meta-junk
+# Hard HIGH-severity blockers: presentation meta-junk & template replacement prompts
 META_JUNK_PATTERNS = [
     ("建议用时", re.compile(r"建议用时")),
     ("本页要点", re.compile(r"本页要点")),
@@ -80,6 +80,30 @@ META_JUNK_PATTERNS = [
     ("占位", re.compile(r"占位")),
     ("微调间距", re.compile(r"微调间距")),
     ("TODO", re.compile(r"\bTODO\b", re.IGNORECASE)),
+    ("连库实跑后可换", re.compile(r"连库实跑")),
+    ("可换/替换截图提示", re.compile(r"(?:可换|替换为|换成).{0,12}(?:真实)?截图")),
+    ("实跑后替换提示", re.compile(r"实跑后.{0,8}(?:可换|替换|补图|换图)")),
+]
+
+# Hard HIGH-severity blockers (FOREGROUND SLIDE ONLY): Q&A cheat-sheets belong in speaker notes, not slides
+SLIDE_ONLY_QA_PATTERNS = [
+    ("常见提问小抄", re.compile(r"常见提问")),
+    ("提问准备小抄", re.compile(r"提问准备")),
+    ("追问准备小抄", re.compile(r"(?:答辩)?追问准备")),
+    ("Q/A 小抄", re.compile(r"\bQ\s*[/&]\s*A\b", re.IGNORECASE)),
+]
+
+# Numeric consistency checks between slide body text and speaker notes
+CONSISTENCY_METRIC_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("数据存储", re.compile(r"(\d+)\s*(?:个|类)?\s*数据存储")),
+    ("实体", re.compile(r"(\d+)\s*(?:个)?\s*实体")),
+    ("联系", re.compile(r"(\d+)\s*(?:个)?\s*联系")),
+    ("数据流", re.compile(r"(\d+)\s*(?:条|个)?\s*数据流")),
+    ("数据表", re.compile(r"(\d+)\s*(?:张|个)?\s*(?:数据表|关系表|核心表|物理表)")),
+    ("视图", re.compile(r"(\d+)\s*(?:个)?\s*视图")),
+    ("索引", re.compile(r"(\d+)\s*(?:个)?\s*索引")),
+    ("触发器", re.compile(r"(\d+)\s*(?:个)?\s*触发器")),
+    ("存储过程", re.compile(r"(\d+)\s*(?:个)?\s*存储过程")),
 ]
 
 # Hard HIGH-severity blockers: bragging about drawing/export/formatting craft instead of DB domain
@@ -437,9 +461,48 @@ def _scan_pattern_group(
 def add_content_policy_findings(findings: list[Finding], slide_no: int, text: str, source: str) -> None:
     _scan_pattern_group(findings, slide_no, text, source, LEAK_PATTERNS, "high", "internal_artifact_leak", "Internal script/skill leak")
     _scan_pattern_group(findings, slide_no, text, source, META_JUNK_PATTERNS, "high", "slide_meta_junk", "Slide meta-junk")
+    if source == "slide":
+        _scan_pattern_group(findings, slide_no, text, source, SLIDE_ONLY_QA_PATTERNS, "high", "slide_qa_cheatsheet", "Q&A cheat-sheet leaked onto foreground slide")
     _scan_pattern_group(findings, slide_no, text, source, META_CRAFT_BRAG_PATTERNS, "high", "meta_craft_brag", "Drawing/export meta-craft brag")
     _scan_pattern_group(findings, slide_no, text, source, BUZZWORD_PATTERNS, "high", "banned_buzzword", "Banned AI/architect buzzword")
     _scan_pattern_group(findings, slide_no, text, source, AI_PATTERNS, "medium", "ai_template_phrase", "AI/template phrase found")
+
+
+def _extract_metric_counts(text: str) -> dict[str, set[int]]:
+    counts: dict[str, set[int]] = {}
+    if not text:
+        return counts
+    for label, pat in CONSISTENCY_METRIC_PATTERNS:
+        vals = {int(m.group(1)) for m in pat.finditer(text)}
+        if vals:
+            counts[label] = vals
+    return counts
+
+
+def add_slide_note_consistency_findings(
+    findings: list[Finding],
+    slide_no: int,
+    slide_text: str,
+    note_text: str,
+) -> None:
+    if not slide_text or not note_text:
+        return
+    s_metrics = _extract_metric_counts(slide_text)
+    n_metrics = _extract_metric_counts(note_text)
+    for label in sorted(set(s_metrics) & set(n_metrics)):
+        s_vals = s_metrics[label]
+        n_vals = n_metrics[label]
+        if s_vals and n_vals and not (s_vals & n_vals):
+            s_desc = "/".join(str(v) for v in sorted(s_vals))
+            n_desc = "/".join(str(v) for v in sorted(n_vals))
+            findings.append(
+                Finding(
+                    "high",
+                    slide_no,
+                    "slide_note_number_mismatch",
+                    f"Count mismatch for '{label}': slide states {s_desc}, speaker note states {n_desc}",
+                )
+            )
 
 
 def add_text_and_font_findings(findings: list[Finding], slide_no: int, shapes: list[ShapeInfo], slide_cy: int) -> None:
@@ -525,8 +588,28 @@ def near_miss_pairs(values: list[tuple[int, ShapeInfo]], threshold_min: int, thr
                 yield shape_a, shape_b, delta
 
 
+def _is_contained_in(inner: ShapeInfo, outer: ShapeInfo) -> bool:
+    tol = EMU_PER_POINT * 1
+    return (
+        inner.left >= outer.left - tol
+        and inner.top >= outer.top - tol
+        and inner.right <= outer.right + tol
+        and inner.bottom <= outer.bottom + tol
+    )
+
+
+def _is_decorative_name(name: str) -> bool:
+    return name.endswith(("Bar", "Rule", "Accent", "Bg", "Frame"))
+
+
 def add_alignment_findings(findings: list[Finding], slide_no: int, shapes: list[ShapeInfo]) -> None:
-    meaningful = [s for s in shapes if s.width > EMU_PER_POINT * 20 and s.height > EMU_PER_POINT * 12]
+    meaningful = [
+        s
+        for s in shapes
+        if s.width > EMU_PER_POINT * 20
+        and s.height > EMU_PER_POINT * 12
+        and not _is_decorative_name(s.name)
+    ]
     min_delta = 2 * EMU_PER_POINT
     max_delta = 8 * EMU_PER_POINT
     emitted = 0
@@ -534,13 +617,16 @@ def add_alignment_findings(findings: list[Finding], slide_no: int, shapes: list[
         ("left", [(s.left, s) for s in meaningful]),
         ("top", [(s.top, s) for s in meaningful]),
     ):
-        for _, _, delta in near_miss_pairs(values, min_delta, max_delta):
+        for shape_a, shape_b, delta in near_miss_pairs(values, min_delta, max_delta):
+            # Ignore deliberate container/child inset relationships (e.g. text inside card or caption inside panel)
+            if _is_contained_in(shape_a, shape_b) or _is_contained_in(shape_b, shape_a):
+                continue
             findings.append(
                 Finding(
                     "low",
                     slide_no,
                     "alignment_near_miss",
-                    f"Two objects have {axis}-edge near-miss alignment ({delta / EMU_PER_POINT:.1f} pt apart)",
+                    f"Two objects ({shape_a.name or shape_a.kind} vs {shape_b.name or shape_b.kind}) have {axis}-edge near-miss alignment ({delta / EMU_PER_POINT:.1f} pt apart)",
                 )
             )
             emitted += 1
@@ -584,6 +670,8 @@ def audit_pptx(path: Path, expected_minutes: float | None = None) -> dict:
             add_image_findings(findings, slide_no, shapes, slide_cx, slide_cy)
             add_alignment_findings(findings, slide_no, shapes)
             note_text = notes_by_no.get(slide_no, "")
+            combined_slide_text = "\n".join(s.text for s in shapes if s.text)
+            add_slide_note_consistency_findings(findings, slide_no, combined_slide_text, note_text)
             slide_summaries.append(
                 {
                     "slide": slide_no,

@@ -75,10 +75,11 @@ def _encode_rtf_text(text: str) -> str:
 def _build_rtf(
     text: str,
     *,
-    font_pt: float = 10.5,
+    font_pt: float = 11.5,
     bold: bool = False,
     underline: bool = False,
     color: str = "#000000",
+    back_color: str | None = None,
     align: str = "Center",
 ) -> str:
     """Build Windows RichEdit RTF string matching Edraw 7.0 CN conventions."""
@@ -102,9 +103,17 @@ def _build_rtf(
         r"{\f0\fswiss\fprq2\fcharset0 Arial;}"
         r"{\f1\fnil\fcharset134 \'cb\'ce\'cc\'e5;}}"
     )
-    color_tbl = rf"{{\colortbl ;\red{r}\green{g}\blue{b};}}"
+    if back_color:
+        br, bg, bb = _hex_to_rgb(back_color)
+        color_tbl = rf"{{\colortbl ;\red{r}\green{g}\blue{b};\red{br}\green{bg}\blue{bb};}}"
+        bg_prefix = r"\highlight2\chshdng0\chcbpat2"
+        bg_suffix = r"\chcbpat0\highlight0"
+    else:
+        color_tbl = rf"{{\colortbl ;\red{r}\green{g}\blue{b};}}"
+        bg_prefix = ""
+        bg_suffix = ""
     if body:
-        run = rf"{style_prefix}\f1\fs{fs_half} {body}{style_suffix}"
+        run = rf"{bg_prefix}{style_prefix}\f1\fs{fs_half} {body}{style_suffix}{bg_suffix}"
     else:
         run = rf"\f1\fs{fs_half}"
     return (
@@ -216,11 +225,13 @@ def _text_block_xml(
         bold=bold,
         underline=underline,
         color=color,
+        back_color="#FFFFFF" if back_halo else None,
         align=align_h,
     )
     tmask = 32768 if back_halo else 0
     fweight = 700 if bold else 400
     ful = "TRUE" if underline else "FALSE"
+    fback = "#FFFFFFFF" if back_halo else "#FFFFFF"
     w_attr = f' F="{_xml_attr(w_formula)}"' if w_formula else ""
     h_attr = f' F="{_xml_attr(h_formula)}"' if h_formula else ""
     gx_attr = f' F="{_xml_attr(gpin_x_formula)}"' if gpin_x_formula else ""
@@ -241,7 +252,7 @@ def _text_block_xml(
         f"<AlignVertical>{align_v}</AlignVertical>"
         f'<Color Value="{_hex_to_argb(color)}"/>'
         "<FontOffset>0</FontOffset>"
-        "<FontBackColor>#FFFFFF</FontBackColor>"
+        f"<FontBackColor>{fback}</FontBackColor>"
         "<FontBullet>0</FontBullet>"
         "<LeftOffset>0</LeftOffset>"
         "<StartIndent>20</StartIndent>"
@@ -467,7 +478,7 @@ def _serialize_node(node: NodeShape) -> str:
         # Gane-Sarson rounded box with top ID divider bar
         geoms.append(_rounded_rect_geometry(w, h, 10.0))
         if node.code:
-            band_h = max(20.0, h * node.header_ratio)
+            band_h = max(23.0, h * node.header_ratio)
             geoms.append(
                 "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
                 "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
@@ -479,7 +490,7 @@ def _serialize_node(node: NodeShape) -> str:
                 _text_block_xml(
                     1, node.code, width=w - 8, height=band_h - 2,
                     gpin_x=w * 0.5, gpin_y=band_h * 0.5,
-                    font_pt=max(9.0, node.font_size - 0.5), bold=True, color="#0F172A",
+                    font_pt=max(9.5, node.font_size - 0.5), bold=True, color="#0F172A",
                 )
             )
             texts.append(
@@ -508,8 +519,9 @@ def _serialize_node(node: NodeShape) -> str:
             )
         )
     elif node.kind == "dfd_store":
-        # Fill background (no border) + open-right U-frame + optional duplicate bar (||) + left ID divider
+        # Fill background (no border) + optional double-bar accent (||) + open-right U-frame + left ID divider
         geoms.append(_rect_geometry(w, h, no_fill=False, no_line=True))
+        dup_bar = 10.0 if node.is_duplicate else 0.0
         geoms.append(
             "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
             "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
@@ -519,7 +531,6 @@ def _serialize_node(node: NodeShape) -> str:
             f'<LineTo JointType="0"><X>{_fmt(w)}</X><Y>{_fmt(h)}</Y></LineTo>'
             "</Geometry>"
         )
-        dup_bar = 6.0 if node.is_duplicate else 0.0
         if node.is_duplicate:
             geoms.append(
                 "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
@@ -529,7 +540,7 @@ def _serialize_node(node: NodeShape) -> str:
                 "</Geometry>"
             )
         if node.code:
-            id_w = max(28.0, min(42.0, (w - dup_bar) * node.header_ratio))
+            id_w = max(34.0, min(48.0, (w - dup_bar) * node.header_ratio))
             div_x = dup_bar + id_w
             geoms.append(
                 "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
@@ -542,7 +553,7 @@ def _serialize_node(node: NodeShape) -> str:
                 _text_block_xml(
                     1, node.code, width=id_w - 4, height=h - 4,
                     gpin_x=dup_bar + id_w * 0.5, gpin_y=h * 0.5,
-                    font_pt=max(9.0, node.font_size - 0.5), bold=True, color="#0F172A",
+                    font_pt=max(9.5, node.font_size - 0.5), bold=True, color="#0F172A",
                 )
             )
             texts.append(
@@ -838,8 +849,8 @@ def _serialize_edge(edge: EdgeConnector) -> str:
         if edge.begin_label:
             texts.append(
                 _text_block_xml(
-                    1, edge.begin_label, width=28.0, height=18.0,
-                    gpin_x=min(length * 0.25, 22.0), gpin_y=-11.0,
+                    1, edge.begin_label, width=30.0, height=20.0,
+                    gpin_x=min(length * 0.30, 30.0), gpin_y=-15.0,
                     font_pt=edge.font_size, bold=True, color="#0F172A",
                     angle_formula="-Angle", angle_val=-angle,
                     extend_mode=2, back_halo=True,
@@ -848,8 +859,8 @@ def _serialize_edge(edge: EdgeConnector) -> str:
         if edge.label:
             texts.append(
                 _text_block_xml(
-                    2, edge.label, width=max(40.0, len(edge.label) * 14.0), height=20.0,
-                    gpin_x=length * 0.5, gpin_y=-12.0,
+                    2, edge.label, width=max(44.0, len(edge.label) * 14.5), height=22.0,
+                    gpin_x=length * 0.5, gpin_y=-15.0,
                     font_pt=edge.font_size, color="#0F172A",
                     angle_formula="-Angle", angle_val=-angle,
                     extend_mode=2, back_halo=True,
@@ -858,8 +869,8 @@ def _serialize_edge(edge: EdgeConnector) -> str:
         if edge.end_label:
             texts.append(
                 _text_block_xml(
-                    3, edge.end_label, width=28.0, height=18.0,
-                    gpin_x=max(length * 0.75, length - 22.0), gpin_y=-11.0,
+                    3, edge.end_label, width=30.0, height=20.0,
+                    gpin_x=max(length * 0.70, length - 30.0), gpin_y=-15.0,
                     font_pt=edge.font_size, bold=True, color="#0F172A",
                     angle_formula="-Angle", angle_val=-angle,
                     extend_mode=2, back_halo=True,
@@ -907,8 +918,8 @@ def _serialize_edge(edge: EdgeConnector) -> str:
             p0 = edge.points[mid_idx - 1]
             p1 = edge.points[mid_idx]
             lx = (p0[0] + p1[0]) * 0.5 - bx
-            ly = (p0[1] + p1[1]) * 0.5 - by - 10.0
-        est_w = max(36.0, sum(13.0 if ord(c) >= 0x2E80 else 7.5 for c in edge.label) + 12.0)
+            ly = (p0[1] + p1[1]) * 0.5 - by - 12.0
+        est_w = max(40.0, sum(13.8 if ord(c) >= 0x2E80 else 8.0 for c in edge.label) + 14.0)
         controls_xml = (
             "<Controls>"
             '<Control Name="TextPos1" ID="1">'
@@ -924,7 +935,7 @@ def _serialize_edge(edge: EdgeConnector) -> str:
         )
         texts.append(
             _text_block_xml(
-                1, edge.label, width=est_w, height=18.0,
+                1, edge.label, width=est_w, height=20.0,
                 gpin_x=lx, gpin_y=ly,
                 font_pt=edge.font_size, color="#0F172A",
                 extend_mode=2, back_halo=True,
@@ -932,6 +943,44 @@ def _serialize_edge(edge: EdgeConnector) -> str:
                 h_formula="GUARD(TEXTHEIGHT(Text.T1))",
                 gpin_x_formula="GUARD(Controls.TextPos1.X)",
                 gpin_y_formula="GUARD(Controls.TextPos1.Y)",
+            )
+        )
+    if edge.begin_label:
+        if edge.begin_label_pos is not None:
+            blx, bly = edge.begin_label_pos[0] - bx, edge.begin_label_pos[1] - by
+        else:
+            p0, p1 = edge.points[0], edge.points[1] if len(edge.points) > 1 else edge.points[-1]
+            sdx, sdy = p1[0] - p0[0], p1[1] - p0[1]
+            slen = math.hypot(sdx, sdy) or 1.0
+            nx, ny = -sdy / slen, sdx / slen
+            step = min(28.0, slen * 0.4)
+            blx = p0[0] + sdx / slen * step + nx * 15.0 - bx
+            bly = p0[1] + sdy / slen * step + ny * 15.0 - by
+        texts.append(
+            _text_block_xml(
+                2, edge.begin_label, width=28.0, height=20.0,
+                gpin_x=blx, gpin_y=bly,
+                font_pt=edge.font_size, bold=True, color="#0F172A",
+                extend_mode=2, back_halo=True,
+            )
+        )
+    if edge.end_label:
+        if edge.end_label_pos is not None:
+            elx, ely = edge.end_label_pos[0] - bx, edge.end_label_pos[1] - by
+        else:
+            p1, p0 = edge.points[-1], edge.points[-2] if len(edge.points) > 1 else edge.points[0]
+            sdx, sdy = p0[0] - p1[0], p0[1] - p1[1]
+            slen = math.hypot(sdx, sdy) or 1.0
+            nx, ny = -sdy / slen, sdx / slen
+            step = min(28.0, slen * 0.4)
+            elx = p1[0] + sdx / slen * step + nx * 15.0 - bx
+            ely = p1[1] + sdy / slen * step + ny * 15.0 - by
+        texts.append(
+            _text_block_xml(
+                3, edge.end_label, width=28.0, height=20.0,
+                gpin_x=elx, gpin_y=ely,
+                font_pt=edge.font_size, bold=True, color="#0F172A",
+                extend_mode=2, back_halo=True,
             )
         )
 
@@ -981,7 +1030,7 @@ def _doc_props_xml() -> str:
         '<ThemeEffect Name="General" PreDefine="TRUE">'
         '<ShapeFormat QuickMask="-1">'
         '<FillFormat Type="Solid"><Color Value="#FFFFFFFF"/></FillFormat>'
-        "<LineFormat><LineWeight>1.2</LineWeight><LineCap>0</LineCap><LinePattern>1</LinePattern>"
+        "<LineFormat><LineWeight>1.7</LineWeight><LineCap>0</LineCap><LinePattern>1</LinePattern>"
         "<Rounding>0</Rounding><BeginArrowID>0</BeginArrowID><BeginArrowSize>3</BeginArrowSize>"
         "<EndArrowID>0</EndArrowID><EndArrowSize>3</EndArrowSize>"
         '<LineFill Type="Solid"><Color Value="#FF1E293B"/></LineFill></LineFormat>'
@@ -990,7 +1039,7 @@ def _doc_props_xml() -> str:
         "</ThemeEffect>"
         '<ThemeText Name="宋体" PreDefine="TRUE">'
         "<TextFormat><TextFormatMask>0</TextFormatMask><FontFamily>宋体</FontFamily>"
-        "<FontWeight>400</FontWeight><FontHeight>10</FontHeight>"
+        "<FontWeight>400</FontWeight><FontHeight>11.5</FontHeight>"
         "<FontItalic>FALSE</FontItalic><FontUnderline>FALSE</FontUnderline>"
         "<FontStrikeout>FALSE</FontStrikeout><AlignHorizontal>Center</AlignHorizontal>"
         "<AlignVertical>Middle</AlignVertical><Color Value=\"#FF000000\"/>"

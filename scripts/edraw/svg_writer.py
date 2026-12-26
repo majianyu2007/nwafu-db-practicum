@@ -44,6 +44,7 @@ def _svg_text_lines(
     *,
     font_px: float,
     bold: bool = False,
+    weight: str | None = None,
     underline: bool = False,
     color: str = "#0F172A",
     anchor: str = "middle",
@@ -52,18 +53,18 @@ def _svg_text_lines(
     lines = text.splitlines() or [""]
     line_h = font_px * 1.32
     start_y = y - (len(lines) - 1) * line_h * 0.5
-    weight = "700" if bold else "400"
+    fw = weight if weight is not None else ("700" if bold else "400")
     deco = ' text-decoration="underline"' if underline else ""
 
     out: list[str] = []
     for i, line in enumerate(lines):
         ly = start_y + i * line_h
         if halo and line:
-            pad_x = 3.0
-            pad_y = 1.5
+            pad_x = 3.5
+            pad_y = 2.0
             tw = _svg_text_width_px(line, font_px)
             rw = tw + pad_x * 2.0
-            rh = font_px * 1.18 + pad_y * 2.0
+            rh = font_px * 1.20 + pad_y * 2.0
             if anchor == "start":
                 rx = x - pad_x
             elif anchor == "end":
@@ -73,12 +74,12 @@ def _svg_text_lines(
             ry = ly - rh * 0.5
             out.append(
                 f'<rect x="{_fmt(rx)}" y="{_fmt(ry)}" width="{_fmt(rw)}" height="{_fmt(rh)}" '
-                f'rx="2" ry="2" fill="#FFFFFF" fill-opacity="0.95"/>'
+                f'rx="2.5" ry="2.5" fill="#FFFFFF" fill-opacity="0.98"/>'
             )
         out.append(
             f'<text x="{_fmt(x)}" y="{_fmt(ly)}" text-anchor="{anchor}" '
             f'dominant-baseline="central" font-family="{_CJK_FONT_STACK}" '
-            f'font-size="{_fmt(font_px)}" font-weight="{weight}" '
+            f'font-size="{_fmt(font_px)}" font-weight="{fw}" '
             f'fill="{color}"{deco}>{xml_escape(line)}</text>'
         )
         if underline and line:
@@ -128,15 +129,15 @@ def _render_node(node: NodeShape) -> str:
             f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         if node.code:
-            band_h = max(20.0, h * node.header_ratio)
+            band_h = max(23.0, h * node.header_ratio)
             parts.append(
                 f'  <line x1="{_fmt(l)}" y1="{_fmt(t + band_h)}" x2="{_fmt(l + w)}" y2="{_fmt(t + band_h)}" '
-                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.85)}"/>'
+                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.9)}"/>'
             )
             parts.append(
                 "  " + _svg_text_lines(
                     node.x, t + band_h * 0.5, node.code,
-                    font_px=max(11.0, font_px - 1.0), bold=True,
+                    font_px=max(12.0, font_px - 0.8), bold=True,
                 )
             )
             parts.append(
@@ -157,32 +158,37 @@ def _render_node(node: NodeShape) -> str:
         parts.append("  " + _svg_text_lines(node.x, node.y, full_txt, font_px=font_px, bold=node.bold))
 
     elif node.kind == "dfd_store":
-        # Open right-ended rectangle with optional textbook double-left-bar (||) + left ID compartment
+        # Open right-ended rectangle with unmistakable textbook double-left-bar (||) + left ID compartment
         parts.append(
             f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
             f'fill="{node.fill}" stroke="none"/>'
         )
+        dup_bar = 10.0 if node.is_duplicate else 0.0
+        if node.is_duplicate:
+            parts.append(
+                f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(dup_bar)}" height="{_fmt(h)}" '
+                f'fill="#FDE68A" stroke="none"/>'
+            )
         d = f"M {_fmt(l + w)} {_fmt(t)} L {_fmt(l)} {_fmt(t)} L {_fmt(l)} {_fmt(t + h)} L {_fmt(l + w)} {_fmt(t + h)}"
         parts.append(
             f'  <path d="{d}" fill="none" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
         )
-        dup_bar = 6.0 if node.is_duplicate else 0.0
         if node.is_duplicate:
             parts.append(
                 f'  <line x1="{_fmt(l + dup_bar)}" y1="{_fmt(t)}" x2="{_fmt(l + dup_bar)}" y2="{_fmt(t + h)}" '
-                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+                f'stroke="{node.stroke}" stroke-width="{_fmt(max(node.stroke_width, 1.9))}"/>'
             )
         if node.code:
-            id_w = max(28.0, min(42.0, (w - dup_bar) * node.header_ratio))
+            id_w = max(34.0, min(48.0, (w - dup_bar) * node.header_ratio))
             div_x = l + dup_bar + id_w
             parts.append(
                 f'  <line x1="{_fmt(div_x)}" y1="{_fmt(t)}" x2="{_fmt(div_x)}" y2="{_fmt(t + h)}" '
-                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.9)}"/>'
+                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.92)}"/>'
             )
             parts.append(
                 "  " + _svg_text_lines(
                     l + dup_bar + id_w * 0.5, node.y, node.code,
-                    font_px=max(11.0, font_px - 1.0), bold=True,
+                    font_px=max(12.0, font_px - 0.8), bold=True,
                 )
             )
             parts.append(
@@ -476,15 +482,21 @@ def _render_edge_labels(edge: EdgeConnector) -> str:
     nx, ny = -dy / dist, dx / dist
 
     if edge.begin_label:
-        t_pos = min(0.28, 24.0 / dist)
-        lx = p0[0] + dx * t_pos + nx * 13.0
-        ly = p0[1] + dy * t_pos + ny * 13.0
+        if edge.begin_label_pos is not None:
+            lx, ly = edge.begin_label_pos
+        else:
+            t_pos = min(0.30, 28.0 / dist)
+            lx = p0[0] + dx * t_pos + nx * 15.0
+            ly = p0[1] + dy * t_pos + ny * 15.0
         parts.append("  " + _svg_text_lines(lx, ly, edge.begin_label, font_px=font_px, bold=True, halo=True))
 
     if edge.end_label:
-        t_pos = max(0.72, 1.0 - 24.0 / dist)
-        lx = p0[0] + dx * t_pos + nx * 13.0
-        ly = p0[1] + dy * t_pos + ny * 13.0
+        if edge.end_label_pos is not None:
+            lx, ly = edge.end_label_pos
+        else:
+            t_pos = max(0.70, 1.0 - 28.0 / dist)
+            lx = p0[0] + dx * t_pos + nx * 15.0
+            ly = p0[1] + dy * t_pos + ny * 15.0
         parts.append("  " + _svg_text_lines(lx, ly, edge.end_label, font_px=font_px, bold=True, halo=True))
 
     if edge.label:
@@ -493,8 +505,8 @@ def _render_edge_labels(edge: EdgeConnector) -> str:
         else:
             mid_idx = len(edge.points) // 2
             a, b = edge.points[mid_idx - 1], edge.points[mid_idx]
-            lx, ly = (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5 - 10.0
-        parts.append("  " + _svg_text_lines(lx, ly, edge.label, font_px=font_px, halo=True))
+            lx, ly = (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5 - 11.0
+        parts.append("  " + _svg_text_lines(lx, ly, edge.label, font_px=font_px, weight="600", halo=True))
 
     parts.append("</g>")
     return "\n".join(parts)
@@ -522,11 +534,11 @@ def build_svg(page: DiagramPage) -> str:
         f'viewBox="0 0 {_fmt(w)} {_fmt(h)}">\n'
         "<defs>\n"
         '  <marker id="edraw-arrow" viewBox="0 0 10 10" refX="9" refY="5" '
-        'markerWidth="7" markerHeight="7" orient="auto">\n'
+        'markerWidth="7.5" markerHeight="7.5" orient="auto">\n'
         '    <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>\n'
         "  </marker>\n"
         '  <marker id="edraw-arrow-start" viewBox="0 0 10 10" refX="1" refY="5" '
-        'markerWidth="7" markerHeight="7" orient="auto">\n'
+        'markerWidth="7.5" markerHeight="7.5" orient="auto">\n'
         '    <path d="M 10 1 L 0 5 L 10 9 z" fill="#334155"/>\n'
         "  </marker>\n"
         "</defs>\n"

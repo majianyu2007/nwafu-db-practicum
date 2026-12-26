@@ -12,7 +12,7 @@ Assign each slide a distinct visual role so the deck never feels like a copy-pas
 - `process-wide`: full-width workflow / layered diagram or wide stacked flow with bold stage titles.
 - `comparison` / `table`: full-width clean native table (`14–16pt` cells!) with generous row heights filling the canvas cleanly.
 - `code-focus`: dark slate monospace SQL/PL-SQL panel (~62% width) + 2–3 tall crisp explanation cards on the right.
-- `summary`: balanced two-column wrap-up (real troubleshooting + limitations vs. Q&A prep cards).
+- `summary`: balanced foreground two-column wrap-up (real debugging lessons & core achievements vs. known limitations & future improvements). **Q&A prep belongs strictly in speaker notes, never on the slide.**
 - `closing`: full-width solid primary banner reading **「请各位老师批评指正！」** + clean group/course line below.
 
 Do NOT build the entire deck from one repeated layout family, and NEVER repeat identical `three cards + takeaway footer` on every slide.
@@ -42,7 +42,7 @@ Unlike small PDF readers on a laptop screen, lecture-hall slides must be effortl
 - Remove ALL meta-junk banners:
   - NO `建议用时 30 s` badges on slides (timing lives only in speaker notes).
   - NO `本页要点：` takeaway footer strips (put the conclusion directly in the slide title or highlight key words inline!).
-  - NO dashed `待补截图` placeholder rectangles.
+  - NO dashed `待补截图` placeholder rectangles, NO `连库实跑后可换...截图` prompts, and NO `常见提问` / `Q&A` cheat-sheet cards on foreground slides.
 
 ## On-Slide Text Budget
 

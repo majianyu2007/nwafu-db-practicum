@@ -657,9 +657,9 @@ _XLSX_SHEET_SPECS: list[dict[str, Any]] = [
     {
         "key": "data_items",
         "sheet_name": "数据项",
-        "headers": ["编号", "数据项名", "数据项含义", "数据类型", "长度", "取值范围", "约束规则"],
-        "aligns": ("center", "left", "left", "center", "center", "left", "left"),
-        "min_widths": (10, 14, 18, 12, 8, 14, 16),
+        "headers": list(_DD_DEF_BY_KEY["data_items"]["headers"]),
+        "aligns": tuple(_DD_DEF_BY_KEY["data_items"]["md_align"]),
+        "min_widths": (12, 14, 18, 20, 12, 8, 16),
     },
     {
         "key": "data_structures",
@@ -757,10 +757,10 @@ def _extract_xlsx_sheet_rows(
                     _clean_text(row.get("id")),
                     _clean_text(row.get("name")),
                     _clean_text(row.get("meaning")),
+                    _resolve_di_relation_display(row),
                     _clean_text(row.get("type")),
                     _clean_text(row.get("length")),
                     _clean_text(row.get("range")),
-                    _resolve_di_constraints(row),
                 ]
             )
     else:

@@ -222,6 +222,7 @@ class TableSchema:
     primary_key: list[str] = field(default_factory=list)
     unique_keys: list[list[str]] = field(default_factory=list)
     foreign_keys: list[ForeignKeyDef] = field(default_factory=list)
+    check_constraints: list[tuple[str, int, str]] = field(default_factory=list)
     pk_name: str = ""
     uk_names: dict[tuple[str, ...], str] = field(default_factory=dict)
 
@@ -278,6 +279,7 @@ class BundleSummary:
     next_insert_seq: int = 0
     comment_count: int = 0
     sequences: list[str] = field(default_factory=list)
+    plsql_units: list[tuple[str, int, str, str, str]] = field(default_factory=list)
 
 
 def _norm_ident(raw: str) -> str:
@@ -1449,6 +1451,135 @@ def _check_plsql_id_synthesis(filename: str, unit: SqlUnit) -> list[Issue]:
     return issues
 
 
+_MOD_SEQ_NEXTVAL_RE = re.compile(
+    r"\bMOD\s*\(\s*(?:[A-Za-z0-9_$#\"]+\.)?(SEQ[A-Za-z0-9_$#]*|[A-Za-z0-9_$#]*SEQ)\.NEXTVAL\b|\bMOD\s*\(\s*[A-Za-z0-9_$#.\"]+\.NEXTVAL\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _check_sequence_mod_wrap(filename: str, unit: SqlUnit) -> list[Issue]:
+    """ORC-D17: warn on MOD(SEQ_*.NEXTVAL, ...) wrap-around risking ORA-00001."""
+    issues: list[Issue] = []
+    for m in _MOD_SEQ_NEXTVAL_RE.finditer(unit.masked_text):
+        line_no = unit.start_line + unit.masked_text.count("\n", 0, m.start())
+        issues.append(
+            Issue(
+                severity="WARNING",
+                code="ORC-D17",
+                file=filename,
+                line=line_no,
+                message=f"{unit.object_type or 'SQL'} `{unit.name}` wraps sequence `.NEXTVAL` in `MOD(...)` (will recycle numbers and trigger ORA-00001).",
+                hint="Remove `MOD(...)` and format directly with `LPAD(seq_name.NEXTVAL, N, '0')` using sufficient column/sequence width.",
+            )
+        )
+    return issues
+
+
+_CANCEL_FILTER_RE = re.compile(
+    r"(?:<>|!=)\s*'已取消'|NOT\s+IN\s*\([^)]*'已取消'[^)]*\)",
+    flags=re.IGNORECASE,
+)
+_PAYMETHOD_COL_RE = re.compile(r"^(?:PAY_?METHOD|PAYMENT_?METHOD)$", flags=re.IGNORECASE)
+_AMOUNT_COL_RE = re.compile(r"(?:^|_)(?:AMOUNT|TRANSAMOUNT|AMT)$", flags=re.IGNORECASE)
+_TRANS_TYPE_COL_RE = re.compile(r"\b(?:TRANS_?TYPE|TXN_?TYPE|TRX_?TYPE)\b", flags=re.IGNORECASE)
+_NONZERO_ONLY_RE = re.compile(r"(?:<>|!=)\s*0(?:\.0+)?\b")
+
+
+def _extract_check_expr(text: str, start_pos: int = 0) -> str:
+    m = re.search(r"\bCHECK\s*\(", text[start_pos:], flags=re.IGNORECASE)
+    if not m:
+        return ""
+    open_idx = start_pos + m.end() - 1
+    close_idx = _extract_matching_paren(text, open_idx)
+    if close_idx == -1:
+        return text[open_idx + 1 :]
+    return text[open_idx + 1 : close_idx]
+
+
+def _check_semantic_quality_rules(summary: BundleSummary) -> list[Issue]:
+    """Cross-statement semantic warnings: ORC-Q04 (UNIQUE vs cancel-rebook) and ORC-Q05 (PayMethod/amount CHECK)."""
+    issues: list[Issue] = []
+
+    # ORC-Q04: full-table UNIQUE(c1, c2, ...) paired with PL/SQL filtering <> '已取消' on same table
+    for tname, schema in sorted(summary.schemas.items()):
+        if not schema.declared or not schema.unique_keys:
+            continue
+        t_pat = re.compile(rf"\b{re.escape(tname)}\b", flags=re.IGNORECASE)
+        matched_unit: tuple[str, int, str, str] | None = None
+        for fname, u_line, u_type, u_name, u_raw in summary.plsql_units:
+            if not t_pat.search(u_raw):
+                continue
+            if _CANCEL_FILTER_RE.search(u_raw):
+                matched_unit = (fname, u_line, u_type, u_name)
+                break
+        if matched_unit is not None:
+            fname, u_line, u_type, u_name = matched_unit
+            for uk in schema.unique_keys:
+                uk_cols = ", ".join(uk)
+                uk_name = schema.uk_names.get(tuple(uk), "")
+                uk_label = f" `{uk_name}`" if uk_name else ""
+                issues.append(
+                    Issue(
+                        severity="WARNING",
+                        code="ORC-Q04",
+                        file=fname,
+                        line=u_line,
+                        message=(
+                            f"Table `{tname}` has full-table UNIQUE{uk_label} ({uk_cols}) while {u_type} `{u_name}` "
+                            f"filters `<> '已取消'` to allow rebooking — re-inserting after cancellation will raise ORA-00001."
+                        ),
+                        hint=(
+                            f"Replace full-table UNIQUE({uk_cols}) with an Oracle function-based unique index: "
+                            f"`CREATE UNIQUE INDEX ux_{tname.lower()}_active ON {tname}("
+                            + ", ".join(f"CASE WHEN status <> '已取消' THEN {c} END" for c in uk)
+                            + ")`."
+                        ),
+                    )
+                )
+
+    # ORC-Q05: PayMethod missing CHECK constraint; amount CHECK only checking <> 0 without TransType sign rule
+    for tname, schema in sorted(summary.schemas.items()):
+        if not schema.declared:
+            continue
+        all_checks_upper = [(cf, cl, expr.upper()) for cf, cl, expr in schema.check_constraints]
+        has_transtype_col = any(_TRANS_TYPE_COL_RE.search(c) for c in schema.column_order)
+        for col in schema.column_order:
+            if _PAYMETHOD_COL_RE.match(col):
+                col_re = re.compile(rf"\b{re.escape(col)}\b")
+                if not any(col_re.search(expr_u) for _, _, expr_u in all_checks_upper):
+                    issues.append(
+                        Issue(
+                            severity="WARNING",
+                            code="ORC-Q05",
+                            file=schema.file,
+                            line=schema.line,
+                            message=f"Enum-like column `{tname}.{col}` has no `CHECK` constraint restricting allowed payment methods.",
+                            hint=f"Add `CONSTRAINT ck_{tname.lower()}_pay CHECK ({col} IN (...))` matching the Data Dictionary enum.",
+                        )
+                    )
+            if has_transtype_col and _AMOUNT_COL_RE.search(col):
+                col_re = re.compile(rf"\b{re.escape(col)}\b")
+                for cf, cl, expr_u in all_checks_upper:
+                    if col_re.search(expr_u) and _NONZERO_ONLY_RE.search(expr_u):
+                        if not _TRANS_TYPE_COL_RE.search(expr_u) and "CASE" not in expr_u:
+                            issues.append(
+                                Issue(
+                                    severity="WARNING",
+                                    code="ORC-Q05",
+                                    file=cf,
+                                    line=cl,
+                                    message=(
+                                        f"CHECK constraint on `{tname}.{col}` only validates `<> 0` without tying "
+                                        f"positive/negative sign to the transaction type column."
+                                    ),
+                                    hint="Validate sign direction alongside TransType (e.g. `CASE WHEN TransType IN (...) THEN Amount > 0 ELSE Amount < 0 END`).",
+                                )
+                            )
+                            break
+
+    return issues
+
+
 def _parse_table_constraints(
     stmt_masked: str,
     summary: BundleSummary,
@@ -1562,6 +1693,9 @@ def _parse_table_constraints(
 
         # Table-level CHECK / supplemental clauses (not a column definition)
         if re.match(rf"^(?:CONSTRAINT\s+{IDENT_PART}\s+)?CHECK\s*\(", item, flags=re.IGNORECASE):
+            expr = _extract_check_expr(item)
+            if expr:
+                schema.check_constraints.append((filename, start_line, expr))
             continue
         if re.match(r"^(?:SUPPLEMENTAL|PERIOD)\b", item, flags=re.IGNORECASE):
             continue
@@ -1648,6 +1782,12 @@ def _parse_table_constraints(
             if m_iuk.group(1):
                 schema.uk_names[(col_name,)] = _norm_ident(m_iuk.group(1))
 
+        # Inline CHECK
+        for m_ick in re.finditer(rf"(?:CONSTRAINT\s+{IDENT_PART}\s+)?CHECK\s*\(", rest, flags=re.IGNORECASE):
+            expr = _extract_check_expr(rest, m_ick.start())
+            if expr:
+                schema.check_constraints.append((filename, start_line, expr))
+
         # Inline REFERENCES
         m_ifk = re.search(
             rf"(?:CONSTRAINT\s+({IDENT_PART})\s+)?REFERENCES\s+{QUAL_IDENT}(?:\s*\(([^)]+)\))?",
@@ -1704,6 +1844,15 @@ def _parse_alter_table_schema(
             schema.unique_keys.append(cols)
             if m_uk.group(1):
                 schema.uk_names[tuple(cols)] = _norm_ident(m_uk.group(1))
+
+    for m_ck in re.finditer(
+        rf"(?:CONSTRAINT\s+{IDENT_PART}\s+)?CHECK\s*\(",
+        stmt_masked,
+        flags=re.IGNORECASE,
+    ):
+        expr = _extract_check_expr(stmt_masked, m_ck.start())
+        if expr:
+            schema.check_constraints.append((filename, start_line, expr))
 
     for m_fk in re.finditer(
         rf"(?:CONSTRAINT\s+({IDENT_PART})\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+{QUAL_IDENT}(?:\s*\(([^)]+)\))?",
@@ -1951,10 +2100,12 @@ def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
                         )
                     )
 
-            # Record PL/SQL objects & check ORC-D16 / ORC-Q02
+            # Record PL/SQL objects & check ORC-D16 / ORC-Q02 / ORC-D17
             if unit.kind == "PLSQL_DDL":
                 _check_ident_len(issues, unit.object_type, unit.name, fname, unit.start_line)
                 issues.extend(_check_plsql_id_synthesis(fname, unit))
+                issues.extend(_check_sequence_mod_wrap(fname, unit))
+                summary.plsql_units.append((fname, unit.start_line, unit.object_type, unit.name, unit.raw_no_comments))
                 if unit.object_type == "PROCEDURE":
                     summary.procedures.append(unit.name)
                 elif unit.object_type == "FUNCTION":
@@ -1973,6 +2124,8 @@ def validate_file(path: Path, summary: BundleSummary) -> list[Issue]:
 
         # Ordinary SQL statements
         sm = unit.masked_text
+        if re.search(r"\bMOD\s*\(", sm, flags=re.IGNORECASE):
+            issues.extend(_check_sequence_mod_wrap(fname, unit))
         if re.match(r"^\s*COMMIT\b", sm, flags=re.IGNORECASE):
             has_commit = True
 
@@ -2688,6 +2841,7 @@ def validate_paths(
 
     # Cross-statement / cross-file Oracle 19c semantic checks (always run)
     issues.extend(_check_ddl_dml_semantics(summary))
+    issues.extend(_check_semantic_quality_rules(summary))
 
     # Optional relations.json cross-check
     relations_checked = False

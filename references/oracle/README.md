@@ -46,6 +46,7 @@ python3 scripts/oracle/test_oracle_tools.py
 | `ORC-D14` | ERROR | 向 `DATE`/`TIMESTAMP` 列插入裸日期字符串 `'YYYY-MM-DD'` | 使用 `TO_DATE(...)`/`TO_TIMESTAMP(...)`/`DATE '...'`（防 `ORA-01861`） |
 | `ORC-D15` | ERROR | 字符串 UTF-8 字节/字符长度超出 `VARCHAR2`/`CHAR` 列宽 | 缩短内容或扩大列宽 / 改用 `n CHAR`（防 `ORA-12899`） |
 | `ORC-D16` | WARNING | 表/列/约束/索引/视图/过程/函数/触发器/包/序列标识符超过 30 字符 | 缩短至 ≤ 30 字符（兼容经典 Oracle 规范） |
+| `ORC-D17` | WARNING | `MOD(SEQ_*.NEXTVAL, ...)` 取模回绕 | 去掉 `MOD(...)`，直接 `LPAD(SEQ.NEXTVAL, N, '0')`（防 `ORA-00001`） |
 | `ORC-V01` | ERROR | `CREATE VIEW` 中 `GROUP BY <函数表达式>` 但 `SELECT`/`ORDER BY` 直接引用未分组裸列 | 改用完全一致的分组表达式或聚合函数（防 `ORA-00979`） |
 | `ORC-V02` | WARNING | `CREATE VIEW` 内含 `ORDER BY` 且未搭配 `FETCH FIRST` / `OFFSET` | 移出视图并在外部查询排序（或补 `FETCH FIRST`） |
 | `ORC-I01` | ERROR | 外键引用不存在的父表/列或列数不匹配 | 核对父表 `CREATE TABLE` 定义（防 `ORA-00942`/`ORA-02270`） |
@@ -68,6 +69,8 @@ python3 scripts/oracle/test_oracle_tools.py
 | `ORC-Q01` | WARNING | `INSERT` 含 `张三`/`李四`/`user1`/`test` | 替换为真实业务数据 |
 | `ORC-Q02` | WARNING | PL/SQL 内用 `COUNT(*)+1`/`MAX(...)+1` 拼主键 | 改用 `SEQUENCE.NEXTVAL` 或 `IDENTITY`（防并发/删行撞 `ORA-00001`） |
 | `ORC-Q03` | WARNING | 含 `CREATE TABLE` 但 0 条 `COMMENT ON TABLE/COLUMN` | 补充中文表注释与列注释 |
+| `ORC-Q04` | WARNING | 表建了全表 `UNIQUE(c1, c2)` 但过程过滤 `<> '已取消'` 允许重约 | 改用 Oracle 函数唯一索引 `CASE WHEN status <> '已取消' THEN c1 END` |
+| `ORC-Q05` | WARNING | `PayMethod` 类枚举列无 `CHECK` 或金额列仅 `<> 0` 未关联 `TransType` 符号方向 | 补齐枚举 `CHECK` 及结合 `TransType` 的正负号 `CHECK` |
 | `ORC-E01` | ERROR | 非法字节序列（跳过回退 `U+FFFD` 风暴）或持久化的 `\ufffd`（单文件最多采样 3 行） | 恢复干净源并按匹配 `NLS_LANG` 重打包 |
 | `ORC-E02` | WARNING | 非 UTF-8 编码（GBK） | Windows 运行前设 `chcp 936` 与 `ZHS16GBK` |
 | `ORC-E03` | WARNING | 同目录混用多种编码 | 统一主目录编码（推荐 `both`） |
@@ -105,3 +108,19 @@ python3 scripts/oracle/test_oracle_tools.py
 5. 排错：`SHOW ERRORS PROCEDURE <过程名>` 或 `SELECT name, type, line, text FROM user_errors;`。
 
 `exp`/`imp` 完整交互步骤见 [`../official-docs/oracle-import-export.md`](../official-docs/oracle-import-export.md)。
+
+## 5. Oracle 19c 关键设计与验证准则（防运行期硬伤）
+
+1. **取消后重约（条件唯一性）**：若业务允许记录在 `'已取消'` 后重新预约/下单，**严禁**建全表绝对 `UNIQUE(c1, c2)`（否则必炸 `ORA-00001`）；应改用 Oracle 函数唯一索引：
+   ```sql
+   CREATE UNIQUE INDEX ux_booking_active
+     ON course_booking (
+       CASE WHEN booking_status <> '已取消' THEN member_no END,
+       CASE WHEN booking_status <> '已取消' THEN schedule_no END
+     );
+   ```
+2. **序列号格式化禁取模**：严禁 `MOD(SEQ_*.NEXTVAL, ...)`（会导致编号回绕撞主键 `ORA-00001`），直接 `LPAD(SEQ.NEXTVAL, N, '0')` 并保证列宽与序列位数充足。
+3. **多工单/多关联状态联动触发器**：状态回写（如维修工单完工后把设备置 `'正常'`）必须先检查**是否仍存在其他未完工工单**（`SELECT COUNT(*) INTO v_open FROM repair_order WHERE equip_no = :NEW.equip_no AND order_status <> '已完成' AND order_no <> :NEW.order_no`），仅当 `v_open = 0` 时才置 `'正常'`；同时拦截对 `'报废'` 设备新建工单。
+4. **财务账实对账规则**：订单/购课/充值表实付总额必须与资金流水表对应 `TransType` 汇总额**逐笔平账**，严禁漏插流水；`PayMethod` 等枚举列须加 `CHECK` 约束并与数据字典一致；金额 `CHECK` 须结合 `TransType` 校验正负号方向（而非仅 `<> 0`）。
+5. **样本数据一致性**：`02_data.sql` 中的每一行样本必须满足**全部触发器与跨表业务规则**（如待维修工单对应的设备状态须为 `'维修中'`，而非靠“先导数后建触发器”掩盖；每节排课对应教练当日须有 `COACH_SHIFT` 排班记录）。
+6. **验证脚本（`04_verify.sql`）精确断言**：异常拦截测试须捕获并核验具体错误码（如 `IF SQLCODE = -20003`），状态联动测试须核验前后行数与计数变化（如取消预约后 `BookedCount` 减 1），且匿名测试块最外层必须写 `EXCEPTION WHEN OTHERS THEN ROLLBACK TO sp_verify; RAISE;` 避免污染样本库。
