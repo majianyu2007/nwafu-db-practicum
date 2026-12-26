@@ -69,6 +69,7 @@ DEFAULT_PATHS = {
     "ppt_dir": "ppt",
     "ppt_deck_file": "ppt/deck.json",
     "ppt_out_file": "ppt/defense.pptx",
+    "deliverables_dir": "交付成品",
 }
 
 EMPTY_DD = {
@@ -666,18 +667,18 @@ def cmd_init(args: argparse.Namespace) -> int:
         p.write_text(content, encoding="utf-8")
         created_notes.append(rel)
 
-    # Starter Typst report & slides (copied when present)
+    # Starter Typst report & slides are only seeded with --with-sample to avoid
+    # compiling confusing blank duplicate PDFs in clean student workspaces.
     copied_files: list[str] = []
-    if TYPST_REPORT_STARTER.is_file():
-        dst = out_dir / "report" / "report.typ"
-        shutil.copy2(TYPST_REPORT_STARTER, dst)
-        copied_files.append("report/report.typ")
-    if TYPST_SLIDES_STARTER.is_file():
-        dst = out_dir / "ppt" / "slides.typ"
-        shutil.copy2(TYPST_SLIDES_STARTER, dst)
-        copied_files.append("ppt/slides.typ")
-
     if args.with_sample:
+        if TYPST_REPORT_STARTER.is_file():
+            dst = out_dir / "report" / "report.typ"
+            shutil.copy2(TYPST_REPORT_STARTER, dst)
+            copied_files.append("report/report.typ")
+        if TYPST_SLIDES_STARTER.is_file():
+            dst = out_dir / "ppt" / "slides.typ"
+            shutil.copy2(TYPST_SLIDES_STARTER, dst)
+            copied_files.append("ppt/slides.typ")
         # 1. Sample TFD
         if SAMPLE_TFD_PATH.is_file():
             shutil.copy2(SAMPLE_TFD_PATH, out_dir / "specs" / "tfd" / SAMPLE_TFD_PATH.name)
@@ -805,6 +806,9 @@ def _build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[s
                         bundled_notes.append(f"{mode.upper()}={len(ordered)}p->1edx")
                         emitted.append(str(out_edx.relative_to(ws_dir)))
                         for idx, (spec_file, _) in enumerate(ordered, start=1):
+                            stale_edx = mode_out / f"{spec_file.stem}.edx"
+                            if stale_edx.is_file():
+                                stale_edx.unlink()
                             gen_svg = tmp_dir / f"{mode}_all_tabs_p{idx}.svg"
                             if gen_svg.is_file():
                                 dst_svg = mode_out / f"{spec_file.stem}.svg"
@@ -1081,6 +1085,155 @@ def _build_typst(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
     )
 
 
+def _pick_first_edx(directory: Path, preferred_names: tuple[str, ...] = ()) -> Path | None:
+    if not directory.is_dir():
+        return None
+    for name in preferred_names:
+        cand = directory / name
+        if cand.is_file():
+            return cand
+    found = sorted(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() == ".edx")
+    return found[0] if found else None
+
+
+def _pick_paper_pdf(report_dir: Path) -> Path | None:
+    if not report_dir.is_dir():
+        return None
+    pdfs = [p for p in report_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"]
+    if not pdfs:
+        return None
+    custom = [p for p in pdfs if p.name.lower() != "report.pdf"]
+    pool = custom if custom else pdfs
+    # Prefer *_report.pdf when multiple custom PDFs exist, then largest size.
+    preferred = [p for p in pool if p.stem.lower().endswith("_report")]
+    ranked = preferred if preferred else pool
+    return max(ranked, key=lambda p: (p.stat().st_size, p.stat().st_mtime_ns))
+
+
+def _pick_slides_pdf(ppt_dir: Path) -> Path | None:
+    if not ppt_dir.is_dir():
+        return None
+    pdfs = [
+        p
+        for p in ppt_dir.iterdir()
+        if p.is_file() and p.suffix.lower() == ".pdf" and "slide" in p.stem.lower()
+    ]
+    if not pdfs:
+        return None
+    custom = [p for p in pdfs if p.name.lower() != "slides.pdf"]
+    pool = custom if custom else pdfs
+    return max(pool, key=lambda p: (p.stat().st_size, p.stat().st_mtime_ns))
+
+
+def _build_deliverables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
+    """Refresh student-facing 交付成品/ with clean submission-ready files only."""
+    deliv_root = ws_dir / paths["deliverables_dir"]
+    diagrams_dir = ws_dir / paths["diagrams_dir"]
+    tables_dir = ws_dir / paths["tables_dir"]
+    sql_dist_dir = ws_dir / paths["sql_dist_dir"]
+    report_dir = ws_dir / paths["report_dir"]
+    ppt_dir = ws_dir / paths["ppt_dir"]
+
+    # Plan clean copy lists for each managed subfolder: list[(src, dest_rel_within_subfolder)]
+    plan: dict[str, list[tuple[Path, str]]] = {
+        "01-需求分析": [],
+        "02-概念设计": [],
+        "03-Oracle实施": [],
+        "04-论文与汇报": [],
+    }
+
+    # 01-需求分析
+    dfd_edx = _pick_first_edx(diagrams_dir / "dfd", ("dfd_all_tabs.edx", "dfd_bundle.edx"))
+    if dfd_edx:
+        plan["01-需求分析"].append((dfd_edx, "三层数据流程图.edx"))
+    dd_xlsx = tables_dir / "dd_tables.xlsx"
+    if dd_xlsx.is_file():
+        plan["01-需求分析"].append((dd_xlsx, "数据字典.xlsx"))
+    tfd_edx = _pick_first_edx(diagrams_dir / "tfd", ("tfd_all_tabs.edx", "tfd_bundle.edx"))
+    if tfd_edx:
+        plan["01-需求分析"].append((tfd_edx, "业务流程图.edx"))
+
+    # 02-概念设计
+    er_dir = diagrams_dir / "er"
+    if er_dir.is_dir():
+        er_global = er_dir / "er_global.edx"
+        if not er_global.is_file():
+            global_cands = sorted(
+                p for p in er_dir.iterdir()
+                if p.is_file() and p.suffix.lower() == ".edx" and "global" in p.stem.lower()
+            )
+            er_global = global_cands[0] if global_cands else er_global
+        if er_global.is_file():
+            plan["02-概念设计"].append((er_global, "全局E-R图.edx"))
+        for local_edx in sorted(er_dir.glob("er_local_*.edx")):
+            suffix = local_edx.stem[len("er_local_"):] or local_edx.stem
+            plan["02-概念设计"].append((local_edx, f"分E-R图_{suffix}.edx"))
+
+    # 03-Oracle实施
+    if sql_dist_dir.is_dir():
+        utf8_items = sorted(
+            p for p in sql_dist_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in (".sql", ".bat")
+        )
+        for p in utf8_items:
+            plan["03-Oracle实施"].append((p, f"UTF8/{p.name}"))
+        gbk_dir = sql_dist_dir / "gbk"
+        if gbk_dir.is_dir():
+            gbk_items = sorted(
+                p for p in gbk_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in (".sql", ".bat")
+            )
+            for p in gbk_items:
+                plan["03-Oracle实施"].append((p, f"GBK/{p.name}"))
+
+    # 04-论文与汇报
+    paper_pdf = _pick_paper_pdf(report_dir)
+    if paper_pdf:
+        plan["04-论文与汇报"].append((paper_pdf, "课程论文.pdf"))
+    pptx_file = _pick_pptx_file(ppt_dir, ws_dir / paths["ppt_out_file"])
+    if pptx_file:
+        plan["04-论文与汇报"].append((pptx_file, "答辩PPT.pptx"))
+    slides_pdf = _pick_slides_pdf(ppt_dir)
+    if slides_pdf:
+        plan["04-论文与汇报"].append((slides_pdf, "答辩PPT.pdf"))
+
+    total_files = sum(len(items) for items in plan.values())
+    if total_files == 0:
+        # Clean up any stale managed subfolders if nothing is ready
+        if deliv_root.is_dir():
+            for sub_name in plan:
+                sub_dir = deliv_root / sub_name
+                if sub_dir.is_dir():
+                    shutil.rmtree(sub_dir)
+        return _stage_result("deliverables", "SKIPPED", "No built submission artifacts ready yet")
+
+    deliv_root.mkdir(parents=True, exist_ok=True)
+    emitted: list[str] = []
+    counts: dict[str, int] = {}
+
+    for sub_name, items in plan.items():
+        sub_dir = deliv_root / sub_name
+        if sub_dir.exists():
+            shutil.rmtree(sub_dir)
+        if not items:
+            continue
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        for src, rel_dst in items:
+            dst = sub_dir / rel_dst
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            emitted.append(str(dst.relative_to(ws_dir)))
+        counts[sub_name] = len(items)
+
+    summary_parts = [f"{k}={v}" for k, v in counts.items()]
+    return _stage_result(
+        "deliverables",
+        "PASS",
+        f"Refreshed {paths['deliverables_dir']}/ ({', '.join(summary_parts)}) -> {len(emitted)} clean file(s)",
+        details={"counts": counts, "emitted": emitted},
+    )
+
+
 def _print_dashboard(title: str, ws_dir: Path, stages: list[dict[str, Any]]) -> None:
     print(f"{title}: {ws_dir}")
     print("-" * 64)
@@ -1110,7 +1263,11 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     manifest = _load_manifest(ws_dir)
     paths = manifest["paths"]
-    selected = ("diagrams", "tables", "sql", "ppt", "typst") if args.only == "all" else (args.only,)
+    selected = (
+        ("diagrams", "tables", "sql", "ppt", "typst", "deliverables")
+        if args.only == "all"
+        else (args.only,)
+    )
 
     stages: list[dict[str, Any]] = []
     for name in selected:
@@ -1133,6 +1290,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             stages.append(_build_ppt(ws_dir, paths))
         elif name == "typst":
             stages.append(_build_typst(ws_dir, paths))
+        elif name == "deliverables":
+            stages.append(_build_deliverables(ws_dir, paths))
 
     ok = all(s["status"] != "FAIL" for s in stages)
     if args.json:
@@ -1413,7 +1572,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_build.add_argument(
         "--only",
-        choices=("diagrams", "tables", "sql", "ppt", "typst", "all"),
+        choices=("diagrams", "tables", "sql", "ppt", "typst", "deliverables", "all"),
         default="all",
         help="Build only a single stage or all ready stages (default: all).",
     )

@@ -62,18 +62,11 @@ class TestPracticumWorkspace(unittest.TestCase):
             self.assertEqual(build_res.returncode, 0, build_res.stderr or build_res.stdout)
             build_data = json.loads(build_res.stdout)
             self.assertTrue(build_data["ok"])
+            self.assertFalse((ws / "report" / "report.typ").exists())
+            self.assertFalse((ws / "ppt" / "slides.typ").exists())
+            self.assertFalse((ws / "交付成品").exists())
             for s in build_data["stages"]:
-                if s["stage"] == "typst" and shutil.which("typst"):
-                    self.assertEqual(s["status"], "PASS", f"Expected starter typst docs to compile: {s}")
-                else:
-                    self.assertEqual(s["status"], "SKIPPED", f"Expected {s['stage']} SKIPPED: {s}")
-
-            # Removing starter .typ docs makes typst stage gracefully SKIPPED too
-            for typ_f in list((ws / "report").glob("*.typ")) + list((ws / "ppt").glob("*.typ")):
-                typ_f.unlink()
-            typ_skip = _run("build", "--dir", str(ws), "--only", "typst", "--json")
-            self.assertEqual(typ_skip.returncode, 0, typ_skip.stderr or typ_skip.stdout)
-            self.assertEqual(json.loads(typ_skip.stdout)["stages"][0]["status"], "SKIPPED")
+                self.assertEqual(s["status"], "SKIPPED", f"Expected {s['stage']} SKIPPED: {s}")
 
             check_res = _run("check", "--dir", str(ws), "--strict", "--json")
             self.assertEqual(check_res.returncode, 0, check_res.stderr or check_res.stdout)
@@ -112,7 +105,7 @@ class TestPracticumWorkspace(unittest.TestCase):
             build_data = json.loads(build_res.stdout)
             self.assertTrue(build_data["ok"], json.dumps(build_data, ensure_ascii=False, indent=2))
             status_map = {s["stage"]: s["status"] for s in build_data["stages"]}
-            for stage in ("diagrams", "tables", "sql", "ppt"):
+            for stage in ("diagrams", "tables", "sql", "ppt", "deliverables"):
                 self.assertEqual(status_map.get(stage), "PASS", f"Stage {stage} not PASS: {build_data}")
 
             # Verify TFD, DFD (single multi-tab .edx + individual .svg), ER outputs
@@ -141,6 +134,23 @@ class TestPracticumWorkspace(unittest.TestCase):
 
             # Verify built PPTX
             self.assertTrue((ws / "ppt" / "defense.pptx").is_file(), "Missing ppt/defense.pptx")
+
+            # Verify spotless 交付成品/ submission folder
+            deliv = ws / "交付成品"
+            self.assertTrue((deliv / "01-需求分析" / "三层数据流程图.edx").is_file())
+            self.assertTrue((deliv / "01-需求分析" / "数据字典.xlsx").is_file())
+            self.assertTrue((deliv / "01-需求分析" / "业务流程图.edx").is_file())
+            self.assertTrue((deliv / "02-概念设计" / "全局E-R图.edx").is_file())
+            for name in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql", "run_all.sql"):
+                self.assertTrue((deliv / "03-Oracle实施" / "UTF8" / name).is_file())
+                self.assertTrue((deliv / "03-Oracle实施" / "GBK" / name).is_file())
+            self.assertTrue((deliv / "04-论文与汇报" / "答辩PPT.pptx").is_file())
+            if shutil.which("typst"):
+                self.assertTrue((deliv / "04-论文与汇报" / "课程论文.pdf").is_file())
+                self.assertTrue((deliv / "04-论文与汇报" / "答辩PPT.pdf").is_file())
+            for f in deliv.rglob("*"):
+                if f.is_file():
+                    self.assertNotIn(f.suffix.lower(), {".json", ".typ", ".svg", ".tmp"}, f"Clutter in 交付成品/: {f}")
 
             # 3. Unified check --strict (both JSON and human dashboard)
             check_json = _run("check", "--dir", str(ws), "--strict", "--json")
@@ -275,6 +285,58 @@ class TestPracticumWorkspace(unittest.TestCase):
             self.assertTrue((ws / "report" / "custom_report.pdf").is_file())
             self.assertIn("report/custom_report.pdf", stage["details"]["emitted"])
             self.assertFalse((ws / "report" / "tables" / "fragment_only.pdf").exists())
+
+    def test_deliverables_cleans_stale_files_and_prefers_custom_pdfs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="practicum_deliv_") as tmp:
+            ws = Path(tmp) / "deliv_ws"
+            init_res = _run("init", "--title", "交付目录洁净度测试", "--out", str(ws), "--with-sample")
+            self.assertEqual(init_res.returncode, 0, init_res.stderr or init_res.stdout)
+
+            # Build base artifacts
+            base_res = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+            self.assertEqual(base_res.returncode, 0, base_res.stderr or base_res.stdout)
+
+            # Plant stale per-page DFD .edx, local ER .edx, duplicate starter/custom PDFs, and stale deliverable files
+            stale_dfd = ws / "diagrams" / "dfd" / "dfd_l0.edx"
+            stale_dfd.write_text("stale", encoding="utf-8")
+            local_er = ws / "diagrams" / "er" / "er_local_member.edx"
+            local_er.write_text("<Edraw/>", encoding="utf-8")
+            (ws / "report" / "report.pdf").write_bytes(b"blank-starter-report")
+            (ws / "report" / "gym_report.pdf").write_bytes(b"real-course-report-content")
+            (ws / "ppt" / "slides.pdf").write_bytes(b"blank-starter-slides")
+            (ws / "ppt" / "gym_slides.pdf").write_bytes(b"real-defense-slides-content")
+
+            deliv = ws / "交付成品"
+            (deliv / "01-需求分析" / "stale.tmp").write_text("old", encoding="utf-8")
+            (deliv / "04-论文与汇报" / "report.pdf").write_bytes(b"old-dup")
+            (deliv / "04-论文与汇报" / "slides.pdf").write_bytes(b"old-dup")
+
+            # Rebuilding diagrams removes redundant per-page dfd_l0.edx while keeping SVG
+            diag_res = _run("build", "--dir", str(ws), "--only", "diagrams", "--json")
+            self.assertEqual(diag_res.returncode, 0, diag_res.stderr or diag_res.stdout)
+            self.assertFalse(stale_dfd.exists())
+            self.assertTrue((ws / "diagrams" / "dfd" / "dfd_all_tabs.edx").is_file())
+            self.assertTrue((ws / "diagrams" / "dfd" / "dfd_l0.svg").is_file())
+
+            # Rebuilding deliverables removes stale files & picks custom PDFs over blank starters
+            deliv_res = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
+            self.assertEqual(deliv_res.returncode, 0, deliv_res.stderr or deliv_res.stdout)
+            self.assertFalse((deliv / "01-需求分析" / "stale.tmp").exists())
+            self.assertFalse((deliv / "04-论文与汇报" / "report.pdf").exists())
+            self.assertFalse((deliv / "04-论文与汇报" / "slides.pdf").exists())
+            self.assertTrue((deliv / "02-概念设计" / "分E-R图_member.edx").is_file())
+            self.assertEqual((deliv / "04-论文与汇报" / "课程论文.pdf").read_bytes(), b"real-course-report-content")
+            self.assertEqual((deliv / "04-论文与汇报" / "答辩PPT.pdf").read_bytes(), b"real-defense-slides-content")
+
+            # Removing sql/dist/gbk removes stale 交付成品/03-Oracle实施/GBK on refresh
+            shutil.rmtree(ws / "sql" / "dist" / "gbk")
+            deliv_res2 = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
+            self.assertEqual(deliv_res2.returncode, 0, deliv_res2.stderr or deliv_res2.stdout)
+            self.assertFalse((deliv / "03-Oracle实施" / "GBK").exists())
+            self.assertTrue((deliv / "03-Oracle实施" / "UTF8" / "01_schema.sql").is_file())
+            for f in deliv.rglob("*"):
+                if f.is_file():
+                    self.assertNotIn(f.suffix.lower(), {".json", ".typ", ".svg", ".tmp"})
 
 
 if __name__ == "__main__":

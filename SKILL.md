@@ -52,7 +52,7 @@ description: 西北农林科技大学《数据库综合实践》（Oracle 19c + 
 - **事实核对**：超星 AI 回复偶有概念混淆（如 `DI`/`DS`/`S`），一律以本地官方文档、`search_kb.py` 与 `check_artifacts.py` 为准。
 
 ### 2. 工作区、绘图、渲染、QA 与打包
-- 项目产物一律写在技能仓库**之外**，用 `scripts/practicum.py init/build/check` 编排。
+- 项目产物一律写在技能仓库**之外**，用 `scripts/practicum.py init/build/check` 编排；向学生指引超星上传或虚拟机拷贝时一律指向自动刷新的 **`交付成品/`**，严禁将调试/SSE/预览临时文件放进项目根目录（一律放入 `/tmp/` 或 `.tmp/`）。
 - `generate_edraw.py --mode tfd|dfd|er` 输出兼容 Edraw 7.0 与 8–14 的原生 `.edx` 与 `.svg`（多业务支持多页签 `.edx`）。
 - `render_tables.py` 由 `dd.json`/`relations.json` 直出 `.typ`、`.md` 与官方 **5-Sheet Excel（`dd_tables.xlsx`）**；定稿前跑 `check_artifacts.py --strict` 与 `validate_oracle_sql.py --strict`，再用 `package_sql.py --encoding both` 生成 UTF-8 主包、无损 GBK/CRLF 镜像及带 `NLS_LANG` 的 `.bat`。
 
