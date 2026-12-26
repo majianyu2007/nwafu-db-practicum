@@ -10,8 +10,8 @@
 ## 直接这样对 AI 说
 
 - **一键建项目工作区**：「在技能仓库外帮我初始化一个新选题工作区，后面帮我一键构建所有图表/SQL/PPT 并出总检报告」（底层调用 `scripts/practicum.py init|build|check`）
-- **查超星资料、作业与 AI 陪练（没装 Chrome 也可用）**：「帮我看看超星《数据库综合实践》有哪些资料、作业、任务点和 AI 实践」/「帮我在超星 AI 陪练里预填一个需求分析问题」（无 Chromium/Edge 时自动支持 Cookie 导入、文本接力或全离线推进）
-- **选题、需求分析与自动 QA**：「评估一下这个选题，按官方标准生成 TFD 业务流程图、三层 DFD（直出 Edraw `.edx` + `.svg`）和五表数据字典，并自动做平衡与一致性检查」
+- **查超星任务引擎、资料、作业与 AI 实践（没装 Chrome 也可用）**：「帮我看看超星《数据库综合实践》的动态任务进度、AI 实践要求和待交作业」（支持 Edge/Chrome CDP 副驾 `work-*`/`dialogue-*`、无浏览器 Cookie 纯 HTTP CLI、文本接力或全离线推进）
+- **选题、需求分析与阶段一提交**：「评估一下这个选题，按官方标准生成 TFD、多页签三层 DFD（直出 Edraw `.edx` + `.svg`）和 5-Sheet Excel（`dd_tables.xlsx`）五表数据字典，并自动做平衡与一致性检查」
 - **概念、逻辑设计与 3NF 核验**：「画出分 E-R 和全局 E-R（`.edx` + `.svg`），转关系模式并用 Armstrong 闭包自动验证每表达到 3NF，再直接渲染成论文用的 Typst 三线表和 Markdown 表」
 - **Oracle 19c 实装与跨系统打包**：「生成能在 PL/SQL Developer 直接跑的 Oracle 19c 建表、每表 15 行真实数据、视图、索引、存储过程与触发器，跑完静态校验再打包成 UTF-8 主包 + Windows GBK/CRLF 镜像脚本包」
 - **数据库备份迁移**：「给我 Oracle 19c 的 `exp`/`imp` 导出与跨用户导入步骤」
