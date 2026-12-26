@@ -598,6 +598,10 @@ def _write_build_manifest(
     """Write build_manifest.json conforming strictly to schemas/build-manifest.schema.json."""
     ws_root = ws_dir.resolve()
     src_hashes = _collect_src_hashes(ws_dir, paths)
+    ppt_asset_src_map = {
+        dst.resolve().relative_to(ws_root).as_posix(): src
+        for src, dst in _discover_ppt_asset_png_mappings(ws_root, paths)
+    }
     dist_files: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
 
@@ -615,14 +619,17 @@ def _write_build_manifest(
             enc = "utf-8"
             if stage_name == "sql" or norm.lower().endswith((".sql", ".bat")):
                 enc = _detect_sql_encoding_for_file(Path(norm), encoding_mode)
-            dist_files.append(
-                {
-                    "path": norm,
-                    "encoding": enc,
-                    "sha256": _sha256_file(fp),
-                    "stage": stage_name,
-                }
-            )
+            entry: dict[str, Any] = {
+                "path": norm,
+                "encoding": enc,
+                "sha256": _sha256_file(fp),
+                "stage": stage_name,
+            }
+            if stage_name == "ppt" and norm.lower().endswith(".png"):
+                src_svg = ppt_asset_src_map.get(norm)
+                if src_svg is not None and src_svg.is_file():
+                    entry["source_svg_sha256"] = _sha256_file(src_svg)
+            dist_files.append(entry)
 
     manifest = {
         "schema_version": MANIFEST_VERSION,
@@ -1393,6 +1400,9 @@ def _build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
         cmd.extend(["--dd", str(dd_path)])
     if has_rel:
         cmd.extend(["--relations", str(rel_path)])
+        er_file = _pick_er_file(ws_dir / paths["er_dir"])
+        if er_file is not None:
+            cmd.extend(["--er", str(er_file)])
 
     proc = _run_cmd(cmd)
     if proc.returncode != 0:
@@ -1470,8 +1480,23 @@ def _build_sql(
 
 
 def _build_ppt(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
+    mapped_pngs, updated_pngs, sync_errors = _sync_ppt_assets(ws_dir, paths)
+    if sync_errors:
+        return _stage_result(
+            "ppt",
+            "FAIL",
+            f"Failed to refresh {len(sync_errors)} stale PPT diagram PNG(s) from diagrams/",
+            details={"emitted": mapped_pngs, "synced_assets": updated_pngs},
+            output="\n".join(sync_errors),
+        )
+
     if not PPT_BUILD_SCRIPT.is_file():
-        return _stage_result("ppt", "SKIPPED", f"Tool missing: {PPT_BUILD_SCRIPT.name}")
+        return _stage_result(
+            "ppt",
+            "SKIPPED",
+            f"Tool missing: {PPT_BUILD_SCRIPT.name}",
+            details={"emitted": mapped_pngs, "synced_assets": updated_pngs} if mapped_pngs else None,
+        )
 
     deck_path = ws_dir / paths["ppt_deck_file"]
     deck_state, deck_res = _inspect_deck_file(deck_path)
@@ -1483,6 +1508,13 @@ def _build_ppt(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             output=deck_res.format_error(),
         )
     if deck_state != "READY":
+        if updated_pngs:
+            return _stage_result(
+                "ppt",
+                "PASS",
+                f"Synced {len(updated_pngs)} PNG asset(s) to ppt/assets/ (no authored slide deck)",
+                details={"emitted": mapped_pngs, "synced_assets": updated_pngs},
+            )
         return _stage_result("ppt", "SKIPPED", f"No authored slide deck at {paths['ppt_deck_file']}")
 
     out_pptx = ws_dir / paths["ppt_out_file"]
@@ -1502,33 +1534,39 @@ def _build_ppt(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             "ppt",
             "FAIL",
             f"build_pptx.py exited {proc.returncode}",
+            details={"emitted": mapped_pngs, "synced_assets": updated_pngs} if mapped_pngs else None,
             output=_trim_output(proc.stderr or proc.stdout),
         )
     after = _snapshot_files(out_pptx.parent)
     emitted = _diff_emitted(ws_dir, before, after)
     if not emitted and out_pptx.is_file():
         emitted = [str(out_pptx.relative_to(ws_dir).as_posix())]
+    emitted = sorted(dict.fromkeys(emitted + mapped_pngs))
+    sync_note = f" (synced {len(updated_pngs)}/{len(mapped_pngs)} asset PNG(s))" if mapped_pngs else ""
     return _stage_result(
         "ppt",
         "PASS",
-        f"Built {paths['ppt_out_file']} from {paths['ppt_deck_file']}",
-        details={"emitted": emitted},
+        f"Built {paths['ppt_out_file']} from {paths['ppt_deck_file']}{sync_note}",
+        details={"emitted": emitted, "synced_assets": updated_pngs},
     )
 
 
-def _discover_asset_svg_mappings(ws_dir: Path, paths: dict[str, str]) -> list[tuple[Path, Path]]:
-    """Map existing report/assets/*.svg files to their canonical diagrams/{tfd,dfd,er}/*.svg sources.
+def _discover_diagram_asset_mappings(
+    ws_dir: Path,
+    paths: dict[str, str],
+    assets_dir: Path,
+    ext: str,
+) -> list[tuple[Path, Path]]:
+    """Map existing assets/*<ext> files to canonical diagrams/{tfd,dfd,er}/*.svg sources.
 
-    Supports exact filenames (e.g. dfd_l0.svg, er_global.svg) and canonical short-name prefixes
-    (e.g. tfd_01.svg <-> tfd_01_card_visitor.svg).
+    Supports exact stems (e.g. dfd_l0, er_global) and unique mode-prefixed short stems
+    (e.g. tfd_01 <-> tfd_01_card_visitor.svg).
     """
-    ws_root = ws_dir.resolve()
-    assets_dir = (ws_root / paths["report_dir"]) / "assets"
     if not assets_dir.is_dir():
         return []
 
-    diag_root = ws_root / paths["diagrams_dir"]
-    by_name: dict[str, Path] = {}
+    diag_root = ws_dir.resolve() / paths["diagrams_dir"]
+    by_stem: dict[str, Path] = {}
     by_mode: dict[str, list[Path]] = {"tfd": [], "dfd": [], "er": []}
     for mode in ("tfd", "dfd", "er"):
         mdir = diag_root / mode
@@ -1536,26 +1574,127 @@ def _discover_asset_svg_mappings(ws_dir: Path, paths: dict[str, str]) -> list[tu
             continue
         for p in sorted(mdir.glob("*.svg")):
             if p.is_file():
-                by_name[p.name] = p
+                by_stem[p.stem] = p
                 by_mode[mode].append(p)
 
-    if not by_name:
+    if not by_stem:
         return []
 
     mappings: list[tuple[Path, Path]] = []
-    for asset_svg in sorted(assets_dir.glob("*.svg")):
-        if not asset_svg.is_file():
+    for asset_file in sorted(assets_dir.glob(f"*{ext}")):
+        if not asset_file.is_file():
             continue
-        if asset_svg.name in by_name:
-            mappings.append((by_name[asset_svg.name], asset_svg))
+        stem = asset_file.stem
+        if stem in by_stem:
+            mappings.append((by_stem[stem], asset_file))
             continue
-        stem = asset_svg.stem
         mode_hint = stem.split("_", 1)[0].lower()
-        pool = by_mode.get(mode_hint) if mode_hint in by_mode and by_mode[mode_hint] else list(by_name.values())
+        pool = by_mode.get(mode_hint) if mode_hint in by_mode and by_mode[mode_hint] else list(by_stem.values())
         cands = [p for p in pool if p.stem.startswith(stem + "_")]
         if len(cands) == 1:
-            mappings.append((cands[0], asset_svg))
+            mappings.append((cands[0], asset_file))
     return mappings
+
+
+def _discover_asset_svg_mappings(ws_dir: Path, paths: dict[str, str]) -> list[tuple[Path, Path]]:
+    """Map existing report/assets/*.svg files to their canonical diagrams/{tfd,dfd,er}/*.svg sources."""
+    ws_root = ws_dir.resolve()
+    return _discover_diagram_asset_mappings(ws_root, paths, (ws_root / paths["report_dir"]) / "assets", ".svg")
+
+
+def _discover_ppt_asset_png_mappings(ws_dir: Path, paths: dict[str, str]) -> list[tuple[Path, Path]]:
+    """Map existing ppt/assets/*.png files to their canonical diagrams/{tfd,dfd,er}/*.svg sources."""
+    ws_root = ws_dir.resolve()
+    return _discover_diagram_asset_mappings(ws_root, paths, (ws_root / paths["ppt_dir"]) / "assets", ".png")
+
+
+def _load_recorded_ppt_src_hashes(ws_root: Path) -> dict[str, str]:
+    bm_path = ws_root / BUILD_MANIFEST_NAME
+    bm_res = load_json_strict(bm_path)
+    if bm_res.status != "READY" or not isinstance(bm_res.data, dict):
+        return {}
+    out: dict[str, str] = {}
+    dist_files = bm_res.data.get("dist_files")
+    if isinstance(dist_files, list):
+        for item in dist_files:
+            if isinstance(item, dict) and item.get("path") and item.get("source_svg_sha256"):
+                out[str(item["path"])] = str(item["source_svg_sha256"])
+    return out
+
+
+def _is_ppt_png_stale(
+    src_svg: Path,
+    dst_png: Path,
+    dst_rel: str,
+    recorded_src_hashes: dict[str, str],
+) -> bool:
+    if not dst_png.is_file():
+        return True
+    if dst_png.stat().st_mtime_ns < src_svg.stat().st_mtime_ns:
+        return True
+    rec_hash = recorded_src_hashes.get(dst_rel)
+    if rec_hash and rec_hash != _sha256_file(src_svg):
+        return True
+    return False
+
+
+def _rasterize_svg_to_png(src_svg: Path, dst_png: Path, *, dpi: int = 180) -> tuple[bool, str]:
+    """Rasterize an SVG diagram to PNG using rsvg-convert or typst+pdftoppm."""
+    dst_png.parent.mkdir(parents=True, exist_ok=True)
+    rsvg_bin = shutil.which("rsvg-convert")
+    if rsvg_bin:
+        proc = _run_cmd([rsvg_bin, "-f", "png", "-d", str(dpi), "-p", str(dpi), "-o", str(dst_png), str(src_svg)])
+        if proc.returncode == 0 and dst_png.is_file():
+            return True, "rsvg-convert"
+        return False, f"rsvg-convert failed: {_trim_output(proc.stderr or proc.stdout, max_lines=4)}"
+
+    typst_bin = _find_typst_bin()
+    pdftoppm_bin = shutil.which("pdftoppm")
+    if typst_bin and pdftoppm_bin:
+        with tempfile.TemporaryDirectory(prefix="nwafu_svg2png_") as tmp:
+            tmp_dir = Path(tmp)
+            tmp_svg = tmp_dir / "diagram.svg"
+            tmp_typ = tmp_dir / "diagram.typ"
+            tmp_pdf = tmp_dir / "diagram.pdf"
+            out_prefix = tmp_dir / "diagram_out"
+            shutil.copyfile(src_svg, tmp_svg)
+            tmp_typ.write_text(
+                '#set page(width: auto, height: auto, margin: 0pt, fill: white)\n#image("diagram.svg")\n',
+                encoding="utf-8",
+            )
+            r1 = _run_cmd([typst_bin, "compile", "--root", str(tmp_dir), str(tmp_typ), str(tmp_pdf)])
+            if r1.returncode != 0 or not tmp_pdf.is_file():
+                return False, f"typst failed: {_trim_output(r1.stderr or r1.stdout, max_lines=4)}"
+            r2 = _run_cmd([pdftoppm_bin, "-png", "-r", str(dpi), "-singlefile", str(tmp_pdf), str(out_prefix)])
+            gen_png = Path(f"{out_prefix}.png")
+            if r2.returncode != 0 or not gen_png.is_file():
+                return False, f"pdftoppm failed: {_trim_output(r2.stderr or r2.stdout, max_lines=4)}"
+            shutil.copyfile(gen_png, dst_png)
+            return True, "typst+pdftoppm"
+
+    return False, "No SVG rasterizer found (install rsvg-convert, or typst + pdftoppm)"
+
+
+def _sync_ppt_assets(ws_dir: Path, paths: dict[str, str]) -> tuple[list[str], list[str], list[str]]:
+    """Refresh stale ppt/assets/*.png files from diagrams/{tfd,dfd,er}/*.svg.
+
+    Returns (all_mapped_rel_paths, updated_rel_paths, error_messages).
+    """
+    ws_root = ws_dir.resolve()
+    recorded = _load_recorded_ppt_src_hashes(ws_root)
+    all_mapped: list[str] = []
+    updated: list[str] = []
+    errors: list[str] = []
+    for src_svg, dst_png in _discover_ppt_asset_png_mappings(ws_root, paths):
+        rel = dst_png.resolve().relative_to(ws_root).as_posix()
+        all_mapped.append(rel)
+        if _is_ppt_png_stale(src_svg, dst_png, rel, recorded):
+            ok, info = _rasterize_svg_to_png(src_svg, dst_png)
+            if ok:
+                updated.append(rel)
+            else:
+                errors.append(f"{rel}: {info}")
+    return sorted(dict.fromkeys(all_mapped)), sorted(dict.fromkeys(updated)), errors
 
 
 def _sync_report_assets(ws_dir: Path, paths: dict[str, str]) -> tuple[list[str], list[str]]:
@@ -2048,17 +2187,28 @@ def _check_freshness(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
     if bm_res.status in ("EMPTY", "INVALID"):
         return _stage_result("freshness", "FAIL", f"Corrupt {BUILD_MANIFEST_NAME}", output=bm_res.format_error())
     if bm_res.status == "MISSING":
-        # No build manifest yet: check whether SQL dist exists without manifest or differs, or report/assets stale
+        # No build manifest yet: check whether SQL dist exists without manifest or differs, or diagram assets stale
         stale_assets_nomf: list[str] = []
         for src_svg, dst_asset in _discover_asset_svg_mappings(ws_root, paths):
             if _sha256_file(src_svg) != _sha256_file(dst_asset):
                 src_rel = src_svg.resolve().relative_to(ws_root).as_posix()
                 dst_rel = dst_asset.resolve().relative_to(ws_root).as_posix()
                 stale_assets_nomf.append(f"{dst_rel} != {src_rel}")
+        stale_ppt_assets_nomf: list[str] = []
+        for src_svg, dst_png in _discover_ppt_asset_png_mappings(ws_root, paths):
+            dst_rel = dst_png.resolve().relative_to(ws_root).as_posix()
+            if _is_ppt_png_stale(src_svg, dst_png, dst_rel, {}):
+                src_rel = src_svg.resolve().relative_to(ws_root).as_posix()
+                stale_ppt_assets_nomf.append(f"{dst_rel} older than {src_rel}")
         if stale_assets_nomf:
             stale_reasons.append(
                 f"report/assets SVG(s) out of sync with diagrams/: {', '.join(stale_assets_nomf[:8])}"
                 + (f" (+{len(stale_assets_nomf) - 8} more)" if len(stale_assets_nomf) > 8 else "")
+            )
+        if stale_ppt_assets_nomf:
+            stale_reasons.append(
+                f"ppt/assets PNG(s) older than diagrams/: {', '.join(stale_ppt_assets_nomf[:8])}"
+                + (f" (+{len(stale_ppt_assets_nomf) - 8} more)" if len(stale_ppt_assets_nomf) > 8 else "")
             )
         if cur_sql_hashes and sql_dist.is_dir() and any(sql_dist.rglob("*.sql")):
             if sql_manifest_path.is_file():
@@ -2070,11 +2220,16 @@ def _check_freshness(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             else:
                 stale_reasons.append(f"Missing {BUILD_MANIFEST_NAME} and {SQL_MANIFEST_NAME}")
         if stale_reasons:
+            nomf_details: dict[str, Any] = {}
+            if stale_assets_nomf:
+                nomf_details["stale_assets"] = stale_assets_nomf
+            if stale_ppt_assets_nomf:
+                nomf_details["stale_ppt_assets"] = stale_ppt_assets_nomf
             return _stage_result(
                 "freshness",
                 "STALE",
                 "Build outputs are stale; re-run build",
-                details={"stale_assets": stale_assets_nomf} if stale_assets_nomf else None,
+                details=nomf_details or None,
                 output="\n".join(stale_reasons),
             )
         return _stage_result("freshness", "SKIPPED", f"No {BUILD_MANIFEST_NAME} yet (run build first)")
@@ -2125,16 +2280,34 @@ def _check_freshness(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             + (f" (+{len(stale_assets) - 8} more)" if len(stale_assets) > 8 else "")
         )
 
+    recorded_ppt_src: dict[str, str] = {}
+    if isinstance(bm_data.get("dist_files"), list):
+        for item in bm_data["dist_files"]:
+            if isinstance(item, dict) and item.get("path") and item.get("source_svg_sha256"):
+                recorded_ppt_src[str(item["path"])] = str(item["source_svg_sha256"])
+    stale_ppt_assets: list[str] = []
+    for src_svg, dst_png in _discover_ppt_asset_png_mappings(ws_root, paths):
+        dst_rel = dst_png.resolve().relative_to(ws_root).as_posix()
+        if _is_ppt_png_stale(src_svg, dst_png, dst_rel, recorded_ppt_src):
+            src_rel = src_svg.resolve().relative_to(ws_root).as_posix()
+            stale_ppt_assets.append(f"{dst_rel} out of sync with {src_rel}")
+    if stale_ppt_assets:
+        stale_reasons.append(
+            f"ppt/assets PNG(s) out of sync with diagrams/: {', '.join(stale_ppt_assets[:8])}"
+            + (f" (+{len(stale_ppt_assets) - 8} more)" if len(stale_ppt_assets) > 8 else "")
+        )
+
     if stale_reasons:
         return _stage_result(
             "freshness",
             "STALE",
-            f"Build artifacts are STALE ({len(changed)} modified, {len(added)} added, {len(removed)} removed, {len(stale_assets)} stale asset SVG(s))",
+            f"Build artifacts are STALE ({len(changed)} modified, {len(added)} added, {len(removed)} removed, {len(stale_assets)} stale asset SVG(s), {len(stale_ppt_assets)} stale PPT PNG(s))",
             details={
                 "modified": sorted(changed),
                 "added": sorted(added),
                 "removed": sorted(removed),
                 "stale_assets": stale_assets,
+                "stale_ppt_assets": stale_ppt_assets,
             },
             output="\n".join(stale_reasons),
         )

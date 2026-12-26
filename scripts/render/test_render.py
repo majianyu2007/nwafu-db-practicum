@@ -730,6 +730,72 @@ class TestRenderTables(unittest.TestCase):
                         self.assertLessEqual(line.count("UK("), 1, f"{out_name} duplicate UK(: {line}")
                         self.assertLessEqual(line.count("PK"), 1, f"{out_name} duplicate PK: {line}")
 
+    def test_source_er_maps_chinese_names_and_omits_raw_snake_case_ids(self) -> None:
+        if str(RENDER_DIR) not in sys.path:
+            sys.path.insert(0, str(RENDER_DIR))
+        import render_tables as rt  # noqa: PLC0415
+
+        raw_rel = {
+            "relations": [
+                {
+                    "name": "VISITOR_TRIAL",
+                    "description": "访客体验",
+                    "source_er": ["visitor_trial", "r_trial_course"],
+                    "attributes": ["TrialNo", "CourseNo"],
+                    "primary_key": ["TrialNo"],
+                    "foreign_keys": [],
+                    "functional_dependencies": [{"lhs": ["TrialNo"], "rhs": ["CourseNo"]}],
+                },
+                {
+                    "name": "COACH_SHIFT",
+                    "description": "教练排班",
+                    "source_er": "coach_shift, r_coach_shift",
+                    "attributes": ["ShiftNo", "CoachNo"],
+                    "primary_key": ["ShiftNo"],
+                    "foreign_keys": [],
+                    "functional_dependencies": [{"lhs": ["ShiftNo"], "rhs": ["CoachNo"]}],
+                },
+                {
+                    "name": "LOCAL_NOTE",
+                    "description": "备注表",
+                    "source_er": ["备注实体", "关联说明"],
+                    "attributes": ["NoteNo", "Body"],
+                    "primary_key": ["NoteNo"],
+                    "foreign_keys": [],
+                    "functional_dependencies": [{"lhs": ["NoteNo"], "rhs": ["Body"]}],
+                },
+            ]
+        }
+
+        # Without ER map: raw internal snake_case/lowercase IDs are omitted; Chinese names preserved
+        typ_nomap = rt.render_relations_typst(raw_rel, [], dd=None)
+        md_nomap = rt.render_relations_markdown(raw_rel, [], dd=None)
+        for text in (typ_nomap, md_nomap):
+            self.assertNotIn("visitor_trial", text)
+            self.assertNotIn("r_trial_course", text)
+            self.assertNotIn("coach_shift", text)
+            self.assertNotIn("r_coach_shift", text)
+            self.assertIn("E-R 来源：备注实体、关联说明", text)
+            self.assertEqual(text.count("E-R 来源："), 1)
+
+        # With ER map: internal IDs map to Chinese display names (no #raw / backticks)
+        er_map = {
+            "visitor_trial": "访客体验",
+            "r_trial_course": "体验课程",
+            "coach_shift": "教练排班",
+            "r_coach_shift": "安排班次",
+        }
+        typ_mapped = rt.render_relations_typst(raw_rel, [], dd=None, er_name_map=er_map)
+        md_mapped = rt.render_relations_markdown(raw_rel, [], dd=None, er_name_map=er_map)
+        for text in (typ_mapped, md_mapped):
+            self.assertNotIn("visitor_trial", text)
+            self.assertNotIn("r_trial_course", text)
+            self.assertIn("E-R 来源：访客体验、体验课程", text)
+            self.assertIn("E-R 来源：教练排班、安排班次", text)
+            self.assertIn("E-R 来源：备注实体、关联说明", text)
+            self.assertNotIn('#raw("访客体验', text)
+            self.assertNotIn("`访客体验", text)
+
 
 if __name__ == "__main__":
     unittest.main()

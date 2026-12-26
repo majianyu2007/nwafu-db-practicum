@@ -15,6 +15,7 @@ tempfile.TemporaryDirectory(), verifying every orchestrated sub-tool:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -430,6 +431,60 @@ class TestPracticumWorkspace(unittest.TestCase):
             chk_ok_data = json.loads(chk_ok.stdout)
             fresh_ok = next(s for s in chk_ok_data["stages"] if s["stage"] == "freshness")
             self.assertEqual(fresh_ok["status"], "PASS", fresh_ok)
+
+    def test_ppt_assets_png_staleness_detection_and_auto_sync(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="practicum_ppt_assets_sync_") as tmp:
+            ws = Path(tmp) / "ws"
+            res = _run("init", "--title", "玩具进销存管理系统", "--out", str(ws), "--with-sample", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+            b1 = _run("build", "--dir", str(ws), "--only", "diagrams", "--json")
+            self.assertEqual(b1.returncode, 0, b1.stderr or b1.stdout)
+            tfd_src = next((ws / "diagrams" / "tfd").glob("tfd_*.svg"))
+            dfd_src = ws / "diagrams" / "dfd" / "dfd_l0.svg"
+            er_src = ws / "diagrams" / "er" / "er_global.svg"
+
+            ppt_assets = ws / "ppt" / "assets"
+            ppt_assets.mkdir(parents=True, exist_ok=True)
+            tfd_png = ppt_assets / f"{'_'.join(tfd_src.stem.split('_')[:2])}.png"
+            dfd_png = ppt_assets / "dfd_l0.png"
+            er_png = ppt_assets / "er_global.png"
+            old_ts = dfd_src.stat().st_mtime - 120
+            for png in (tfd_png, dfd_png, er_png):
+                png.write_bytes(b"stale-png")
+                os.utime(png, (old_ts, old_ts))
+
+            chk_stale = _run("check", "--dir", str(ws), "--strict", "--json")
+            self.assertNotEqual(chk_stale.returncode, 0)
+            chk_data = json.loads(chk_stale.stdout)
+            fresh = next(s for s in chk_data["stages"] if s["stage"] == "freshness")
+            self.assertEqual(fresh["status"], "STALE")
+            stale_ppt = (fresh.get("details") or {}).get("stale_ppt_assets") or []
+            self.assertEqual(len(stale_ppt), 3)
+
+            has_rasterizer = bool(
+                shutil.which("rsvg-convert")
+                or (shutil.which("typst") and shutil.which("pdftoppm"))
+            )
+            if has_rasterizer:
+                b_ppt = _run("build", "--dir", str(ws), "--only", "ppt", "--json")
+                self.assertEqual(b_ppt.returncode, 0, b_ppt.stderr or b_ppt.stdout)
+                for png in (tfd_png, dfd_png, er_png):
+                    self.assertTrue(png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), f"{png.name} must be refreshed PNG")
+
+                b_all = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+                self.assertEqual(b_all.returncode, 0, b_all.stderr or b_all.stdout)
+                bm = json.loads((ws / "build_manifest.json").read_text(encoding="utf-8"))
+                dist_by_path = {d["path"]: d for d in bm.get("dist_files") or []}
+                for png in (tfd_png, dfd_png, er_png):
+                    rel = f"ppt/assets/{png.name}"
+                    self.assertIn(rel, dist_by_path)
+                    self.assertIn("source_svg_sha256", dist_by_path[rel])
+
+                chk_ok = _run("check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+                chk_ok_data = json.loads(chk_ok.stdout)
+                fresh_ok = next(s for s in chk_ok_data["stages"] if s["stage"] == "freshness")
+                self.assertEqual(fresh_ok["status"], "PASS", fresh_ok)
 
 
 if __name__ == "__main__":

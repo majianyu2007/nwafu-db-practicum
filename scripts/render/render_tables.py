@@ -1375,14 +1375,55 @@ def _format_constraints_and_meta(
     return oracle_type, constraints, _clean_text(desc)
 
 
-def _format_source_er(rel: dict[str, Any]) -> str:
+_RAW_INTERNAL_ER_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+def _load_er_name_map(er_path: Path | None) -> dict[str, str]:
+    """Build an internal-ID -> display-name map from an E-R JSON spec."""
+    mapping: dict[str, str] = {}
+    if er_path is None or not er_path.is_file():
+        return mapping
+    data = _load_json(er_path, "E-R")
+    for section in ("entities", "relationships"):
+        for item in data.get(section) or []:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or "").strip()
+            item_name = str(item.get("name") or "").strip()
+            if item_id and item_name:
+                mapping[item_id] = item_name
+    return mapping
+
+
+def _format_source_er(rel: dict[str, Any], er_name_map: dict[str, str] | None = None) -> str:
+    """Format relation `source_er` for academic prose without leaking raw internal IDs.
+
+    - Prefers human-readable Chinese entity/relationship names from `er_name_map` when provided.
+    - Omits unmapped bare lowercase ASCII/snake_case IDs (e.g. `visitor_trial`, `r_trial_course`).
+    - Preserves already-human-readable values (e.g. Chinese names).
+    """
     src = rel.get("source_er")
+    raw_items: list[str] = []
     if isinstance(src, str) and src.strip():
-        return src.strip()
-    if isinstance(src, list):
-        items = [str(s).strip() for s in src if str(s).strip()]
-        return ", ".join(items)
-    return ""
+        raw_items = [part.strip() for part in re.split(r"[,，、;；]+", src) if part.strip()]
+    elif isinstance(src, list):
+        raw_items = [str(s).strip() for s in src if str(s).strip()]
+    if not raw_items:
+        return ""
+
+    display_items: list[str] = []
+    seen: set[str] = set()
+    for tok in raw_items:
+        if er_name_map and tok in er_name_map:
+            disp = er_name_map[tok]
+        elif _RAW_INTERNAL_ER_ID_RE.fullmatch(tok):
+            continue
+        else:
+            disp = tok
+        if disp and disp not in seen:
+            seen.add(disp)
+            display_items.append(disp)
+    return "、".join(display_items)
 
 
 def _format_fd_list(rel: dict[str, Any]) -> str:
@@ -1434,6 +1475,7 @@ def render_relations_markdown(
     reports: list[RelationReport],
     *,
     dd: dict[str, Any] | None = None,
+    er_name_map: dict[str, str] | None = None,
 ) -> str:
     rels = [r for r in (raw_rel.get("relations") or []) if isinstance(r, dict)]
     di_by_name = _build_di_by_name(dd)
@@ -1472,9 +1514,9 @@ def render_relations_markdown(
         suffix_parts: list[str] = []
         if fk_summaries:
             suffix_parts.append("外键：" + "；".join(escape_md_cell(s) for s in fk_summaries))
-        src_er = _format_source_er(rel)
+        src_er = _format_source_er(rel, er_name_map=er_name_map)
         if src_er:
-            suffix_parts.append(f"E-R 来源：`{escape_md_cell(src_er)}`")
+            suffix_parts.append(f"E-R 来源：{escape_md_cell(src_er)}")
         suffix = f"（{'；'.join(suffix_parts)}）" if suffix_parts else ""
         lines.append(f"- **{escape_md_cell(name)}**({', '.join(formatted_attrs)}){suffix}")
 
@@ -1559,6 +1601,7 @@ def render_relations_typst(
     reports: list[RelationReport],
     *,
     dd: dict[str, Any] | None = None,
+    er_name_map: dict[str, str] | None = None,
     standalone: bool = False,
     platform: str = "macos",
 ) -> str:
@@ -1606,9 +1649,9 @@ def render_relations_typst(
         extra_bits: list[str] = []
         if fk_summaries:
             extra_bits.append("外键：" + "；".join(escape_typst_markup(s) for s in fk_summaries))
-        src_er = _format_source_er(rel)
+        src_er = _format_source_er(rel, er_name_map=er_name_map)
         if src_er:
-            extra_bits.append(f"E-R 来源：#raw(\"{escape_typst_string(src_er)}\")")
+            extra_bits.append(f"E-R 来源：{escape_typst_markup(src_er)}")
         extra_str = f" #text(size: 8.5pt, fill: luma(90))[（{'；'.join(extra_bits)}）]" if extra_bits else ""
         overview_lines.append(
             f"  - #strong[{escape_typst_markup(name)}]\\({', '.join(attr_parts)}\\){extra_str}"
@@ -1735,6 +1778,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to the relation schemas & functional dependencies JSON spec (relations.json).",
     )
     parser.add_argument(
+        "--er",
+        default="",
+        help="Optional path to the global E-R JSON spec (er_global.json) to map internal source_er IDs to Chinese display names.",
+    )
+    parser.add_argument(
         "--format",
         choices=("typst", "md", "both", "xlsx", "all"),
         default="both",
@@ -1775,6 +1823,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.dd:
         dd_data = _load_json(Path(args.dd).expanduser(), "DD")
 
+    er_name_map: dict[str, str] | None = None
+    if args.er:
+        er_name_map = _load_er_name_map(Path(args.er).expanduser())
+
     written: list[Path] = []
     want_typst = args.format in ("typst", "both", "all")
     want_md = args.format in ("md", "both", "all")
@@ -1809,7 +1861,7 @@ def main(argv: list[str] | None = None) -> int:
         if want_md:
             out_path = out_dir / "schema_tables.md"
             out_path.write_text(
-                render_relations_markdown(raw_rel, reports, dd=dd_data),
+                render_relations_markdown(raw_rel, reports, dd=dd_data, er_name_map=er_name_map),
                 encoding="utf-8",
             )
             written.append(out_path)
@@ -1820,6 +1872,7 @@ def main(argv: list[str] | None = None) -> int:
                     raw_rel,
                     reports,
                     dd=dd_data,
+                    er_name_map=er_name_map,
                     standalone=args.standalone_typst,
                     platform=args.platform,
                 ),
