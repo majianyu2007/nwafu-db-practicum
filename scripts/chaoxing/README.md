@@ -8,7 +8,7 @@
 |---|---|
 | `cdp_cookies.py` | 本地 CDP WebSocket 客户端与 Cookie 存取（读 `$HOME/.nwafu-db-practicum/browser-state.json`，`0600` 存 `chaoxing-cookies.json`；支持 Netscape / `Cookie:` 头 / stdin） |
 | `client.py` | `ChaoxingClient`：课程消歧、令牌提取、须知、章节、资料/下载、作业、考试、活动/签到、`task.chaoxing.com` 任务引擎、`situationalDialogue` 信息、AI 工作台 |
-| `dialogue_style.py` | 统一学生两拍自然对话风格检查器（`check_student_chat_style`、`strip_markdown_for_chat`），供 HTTP CLI 与浏览器副驾复用 |
+| `dialogue_style.py` | 统一学生自然对话风格检查器（`check_student_chat_style`、`strip_markdown_for_chat`），供 HTTP CLI 与浏览器副驾复用 |
 | `cli.py` | CLI 入口（`login` 优先 `pycryptodome`，回退系统 `openssl`） |
 
 ## 命令速查
@@ -38,20 +38,20 @@ python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type
 python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type ai
 python3 scripts/chaoxing/cli.py ai-workbench --course <classId或班级名>
 
-# 6. 纯 HTTP AI 实践情景对话 & 未提交作业暂存（发送前建议先 dialogue-check-style 自检；dialogue-send 须 --auto-send --ack-risk，绝不代交最终作业）
-python3 scripts/chaoxing/cli.py dialogue-check-style --text "<单轮草稿>" --phase opening|middle|closing [--strict-style] [--json]
+# 6. 纯 HTTP AI 实践情景对话 & 未提交作业暂存（发送前建议先 dialogue-check-style 自检；dialogue-send 须 --auto-send --ack-risk；dowork-upload / dowork-save-draft 须 --confirm-draft，绝不代交最终作业）
+python3 scripts/chaoxing/cli.py dialogue-check-style --text "<单轮草稿>" --phase opening|middle|confirm|closing [--strict-style] [--json]
 python3 scripts/chaoxing/cli.py dialogue-init --url "<situationalDialogue_url>" [--reuse-active] --ack-risk --json
 python3 scripts/chaoxing/cli.py dialogue-send --url "<situationalDialogue_url>" --record-uuid "<uuid>" --text "<单轮发言>" --phase middle --auto-send --ack-risk --json
 python3 scripts/chaoxing/cli.py dialogue-submit --url "<situationalDialogue_url>" --record-uuid "<uuid>" --confirm-submit --ack-risk --json
 python3 scripts/chaoxing/cli.py dowork-inspect --url "<dowork_url>" [--json]
-python3 scripts/chaoxing/cli.py dowork-upload --url "<dowork_url>" --file ./out/dfd.edx --ack-risk --json
-python3 scripts/chaoxing/cli.py dowork-save-draft --url "<dowork_url>" --qid <qid> --text "<说明>" --file ./out/dfd.edx --file ./out/dd_tables.xlsx --ack-risk --json
+python3 scripts/chaoxing/cli.py dowork-upload --url "<dowork_url>" --file ./out/dfd.edx --confirm-draft --json
+python3 scripts/chaoxing/cli.py dowork-save-draft --url "<dowork_url>" --qid <qid> --text "<说明>" --file ./out/dfd.edx --file ./out/dd_tables.xlsx --confirm-draft --json
 
 # 7. 下载资料或附件
 python3 scripts/chaoxing/cli.py download --objectid <objectId> --dir /tmp/materials
 python3 scripts/chaoxing/cli.py download --url "<download_url>" --dir /tmp/materials
 
-# 8. 手动导入 Cookie
-python3 scripts/chaoxing/cli.py import-cookies --from-file <path|-> [--format netscape]
-python3 scripts/chaoxing/cli.py import-cookies --cookie-header "_uid=<uid>; vc3=<vc3>; JSESSIONID=<sid>"
+# 8. 手动导入 Cookie（推荐 --cookie-file 或 --cookie-stdin，避免原文留在命令历史）
+python3 scripts/chaoxing/cli.py import-cookies --cookie-file <path|-> [--format netscape]
+printf '%s\n' "_uid=<uid>; vc3=<vc3>; JSESSIONID=<sid>" | python3 scripts/chaoxing/cli.py import-cookies --cookie-stdin
 ```

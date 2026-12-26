@@ -37,8 +37,8 @@ Unlike small PDF readers on a laptop screen, lecture-hall slides must be effortl
 
 - Canvas: `13.333" × 7.5"` (16:9 widescreen).
 - Use strong, stable margins (`0.55"–0.65"` left/right) and a crisp thin top rule (`y ≈ 1.15"–1.25"`).
-- Content area runs cleanly from `y ≈ 1.45"` down to `y ≈ 6.95"` — giving **`~5.5 inches` (`~73%` vertical canvas)** to real content instead of leaving the bottom 35% blank!
-- When a slide has fewer bullets or fewer table rows, **increase row heights, card heights, vertical spacing, or font size** — do NOT leave content bunched in the top half.
+- Content area runs cleanly from `y ≈ 1.45"` down to `y ≈ 6.95"` — giving **`~5.5 inches` (`~73%` vertical canvas)** to real content instead of leaving the bottom 35% blank.
+- **Size containers to their content**: when a slide has only 2 short items per card (e.g., a brief `summary` or `bullets` slide), tighten card heights and center the group gently rather than stretching hollow rectangles across the whole canvas. Avoid nesting 4-sided bordered boxes inside outer bordered boxes — use whitespace and thin horizontal hairlines instead.
 - Remove ALL meta-junk banners:
   - NO `建议用时 30 s` badges on slides (timing lives only in speaker notes).
   - NO `本页要点：` takeaway footer strips (put the conclusion directly in the slide title or highlight key words inline!).
@@ -48,7 +48,7 @@ Unlike small PDF readers on a laptop screen, lecture-hall slides must be effortl
 
 Write for the projector, not for the paper. Detailed stories live in speaker notes:
 
-- Slide title: 1 concise line stating the takeaway (e.g., `6 张核心表都满足 3NF，按查询建索引`).
+- Slide title: 1 concise line with natural sentence rhythm — mix short noun phrases, plain questions, and concrete conclusions (e.g., `选课表怎么避免数据冗余`, `8 张表结构与 3NF 检查`). Do NOT force every slide into a symmetrical `数字 + 动作，数字 + 结论` couplet.
 - Normal bullet slide: 2–4 points, ~14–22 Chinese characters per bullet.
 - Card body: 1–2 short, concrete lines mentioning real tables, columns, or `ORA-*` codes.
 - Code snippet: show the 10–22 lines that actually enforce the key rule; omit boilerplate DDL headers.

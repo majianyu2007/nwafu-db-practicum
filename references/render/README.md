@@ -41,12 +41,11 @@ python3 scripts/render/test_render.py
 | 输入 | 文件 | 内容 |
 |---|---|---|
 | `--dd` | `dd_tables.typ` / `dd_tables.md` | 官方五表（`DI-n`/`DS-n`/`Fn`/`Pn.m`/`Sn`），Typst 启用跨页重复表头 |
-| `--dd`（`xlsx`/`all`） | `dd_tables.xlsx` | 5 个中文页签：`数据项`、`数据结构`、`数据流`、`数据存储`、`数据处理`（`数据项` 7 列：`编号 \| 数据项名 \| 数据项含义 \| 数据类型 \| 长度 \| 取值范围 \| 约束规则`），兼容 Excel/WPS |
+| `--dd`（`xlsx`/`all`） | `dd_tables.xlsx` | 5 个中文页签：`数据项`、`数据结构`、`数据流`、`数据存储`、`数据处理`（`数据项` 7 列：`数据项编号 \| 数据项名 \| 数据项含义 \| 与其它数据项关系 \| 类型 \| 长度 \| 取值范围`），兼容 Excel/WPS |
 | `--relations` | `schema_tables.typ` / `schema_tables.md` | 关系模式概览（PK 下划线、FK 上标）、逐表物理结构表、FD 与 3NF 判定汇总 |
 
-### `dd.json` 字段映射（`relation` 与 `约束规则`）
-- **Excel（`数据项` 第 7 列 `约束规则`）**：按顺序汇总 `约束规则` / `constraints` / `constraint`（支持字符串或数组）、布尔标志（`primary_key` → `主键`、`nullable: false` → `非空`、`unique` → `唯一`）及 `relation`（自动加前缀 `关系：`）；若上述均为空，则从 `range` 提取 `非空`/`唯一` 兜底，最终去重后以 `、` 连接。
-- **Typst / Markdown（`数据项` 第 4 列 `与其它数据项关系`）**：保留官方标准表头的同时，统一读取 `relation` 以及 `constraints` / `约束规则` / `constraint` / 布尔约束标志（两者并存时以 `；` 分隔），避免跨格式丢失约束信息。
+### `dd.json` 字段映射（`与其它数据项关系` 与约束信息）
+- **Excel / Typst / Markdown 三端一致（`数据项` 第 4 列 `与其它数据项关系`）**：统一使用官方 7 列表头（`数据项编号 | 数据项名 | 数据项含义 | 与其它数据项关系 | 类型 | 长度 | 取值范围`），按顺序读取 `relation` 以及显式约束字段 `约束规则` / `constraints` / `constraint`（支持字符串或数组）和布尔标志（`primary_key` → `主键`、`nullable: false` → `非空`、`unique` → `唯一`）；两者并存时以 `；` 分隔，显式约束去重后以 `、` 连接，避免跨格式丢失约束信息。
 
 ### Typst 排版与防重叠策略
 - 默认片段内部函数前缀为 `_ssot-`，可直接 `#include`：
