@@ -53,6 +53,13 @@ from .manifest import (
     stage_manifest_path,
 )
 from .status import Status, TransactionState
+from .transaction import (
+    WalState,
+    clear_transaction_log,
+    create_transaction_record,
+    transition_transaction_state,
+    write_transaction_log,
+)
 from .workspace import (
     MANAGED_MARKER,
     WorkspaceSecurityError,
@@ -320,10 +327,136 @@ def cleanup_commit_staging(commit_obj: Any, ws_root: Path) -> None:
     sdir = getattr(commit_obj, "staging_dir", None)
     if sdir is not None and sdir.exists():
         try:
+            _finalize_managed_marker_for_cleanup(sdir, role="deliverables_staging")
             safe_rmtree(sdir, ws_root, preserve_unmanaged=True)
         except Exception:
             pass
         commit_obj.staging_dir = None
+    pending_p = getattr(commit_obj, "pending_manifest_path", None)
+    if pending_p is not None and Path(pending_p).exists() and not Path(pending_p).is_symlink():
+        try:
+            Path(pending_p).unlink(missing_ok=True)
+        except OSError:
+            pass
+        commit_obj.pending_manifest_path = None
+
+
+def _finalize_managed_marker_for_cleanup(dir_path: Path, *, role: str, build_id: str = "") -> None:
+    """Prune empty subdirs and update ``.practicum-managed`` ``managed_files`` on a private temp dir."""
+    if not dir_path.is_dir() or dir_path.is_symlink():
+        return
+    _prune_empty_subdirs(dir_path, stop_at=dir_path)
+    rels = sorted(
+        normalize_rel_path(p.relative_to(dir_path).as_posix())
+        for p in dir_path.rglob("*")
+        if p.name != MANAGED_MARKER and (p.is_file() or p.is_symlink())
+    )
+    meta: dict[str, Any] = {"role": role}
+    if build_id:
+        meta["build_id"] = build_id
+    write_managed_marker(dir_path, meta, files=rels)
+
+
+class OutputChangedDuringBuildError(RuntimeError):
+    """Raised when a frozen build output changes before staging, swap, or manifest commit (P0-03)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        modified: list[str] | None = None,
+        removed: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.modified = list(modified or [])
+        self.removed = list(removed or [])
+        self.changed = self.modified + self.removed
+
+
+def _freeze_produced_hashes(ws_root: Path, rel_paths: Iterable[str]) -> dict[str, str]:
+    """Immediately compute and freeze SHA-256 digests of produced outputs right after writing."""
+    frozen: dict[str, str] = {}
+    for rel_str in rel_paths:
+        rel = normalize_rel_path(rel_str)
+        if not rel or rel in frozen:
+            continue
+        fp = ws_root / rel
+        if fp.is_file() and not fp.is_symlink():
+            frozen[rel] = sha256_file(fp)
+    return frozen
+
+
+def collect_frozen_hashes(stages: Iterable[Mapping[str, Any]] | None) -> dict[str, str]:
+    """Merge frozen ``produced_hashes`` maps recorded by producer stages."""
+    merged: dict[str, str] = {}
+    if not stages:
+        return merged
+    for st in stages:
+        if not isinstance(st, Mapping):
+            continue
+        details = st.get("details")
+        if not isinstance(details, Mapping):
+            continue
+        ph = details.get("produced_hashes")
+        if isinstance(ph, Mapping):
+            for k, v in ph.items():
+                norm = normalize_rel_path(str(k))
+                if norm and isinstance(v, str) and v.strip():
+                    merged[norm] = v.strip().lower()
+    return merged
+
+
+def detect_output_conflict_stage(
+    ws_root: Path,
+    frozen_hashes: Mapping[str, str] | None,
+    *,
+    phase: str = "commit",
+    path_overrides: Mapping[str, Path] | None = None,
+) -> dict[str, Any] | None:
+    """Return a ``Status.CONFLICT`` stage if any frozen build output changed or vanished (P0-03)."""
+    if not frozen_hashes:
+        return None
+    root = ws_root.resolve()
+    modified: list[str] = []
+    removed: list[str] = []
+    for rel_raw, exp_sha in sorted(frozen_hashes.items()):
+        rel = normalize_rel_path(rel_raw)
+        if not rel or not isinstance(exp_sha, str) or not exp_sha.strip():
+            continue
+        fp = path_overrides.get(rel) if path_overrides and rel in path_overrides else (root / rel)
+        if not fp.is_file() or fp.is_symlink():
+            removed.append(rel)
+            continue
+        try:
+            actual_sha = sha256_file(fp)
+        except OSError:
+            removed.append(rel)
+            continue
+        if actual_sha.lower() != exp_sha.strip().lower():
+            modified.append(rel)
+    if not modified and not removed:
+        return None
+    changed_all = modified + removed
+    lines: list[str] = []
+    if modified:
+        lines.append(f"Modified during {phase}: {', '.join(modified)}")
+    if removed:
+        lines.append(f"Removed during {phase}: {', '.join(removed)}")
+    return stage_result(
+        "deliverables",
+        Status.CONFLICT,
+        f"OUTPUT_CHANGED_DURING_BUILD: aborted {phase} because {len(changed_all)} produced output(s) changed during build",
+        details={
+            "reason": "OUTPUT_CHANGED_DURING_BUILD",
+            "phase": phase,
+            "modified": modified,
+            "removed": removed,
+            "changed": changed_all,
+            "preserved_previous": True,
+            "transaction_state": TransactionState.ABORTED.value,
+        },
+        output="\n".join(lines),
+    )
 
 
 def validate_and_resolve_paths(ws_dir: Path, raw_paths: dict[str, str]) -> dict[str, str]:
@@ -1111,6 +1244,11 @@ def _record_stage_manifest_from_result(
     details = stage_res.get("details") or {}
     emitted = details.get("emitted") or []
     prov_map = details.get("provenance") if isinstance(details.get("provenance"), Mapping) else {}
+    produced_hashes = (
+        {normalize_rel_path(str(k)): str(v).strip().lower() for k, v in details["produced_hashes"].items() if isinstance(v, str) and v.strip()}
+        if isinstance(details.get("produced_hashes"), Mapping)
+        else {}
+    )
     deliv_dir = paths["deliverables_dir"]
     artifacts: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -1120,6 +1258,9 @@ def _record_stage_manifest_from_result(
             continue
         fp = ws_root / rel
         if not fp.is_file():
+            continue
+        if rel in produced_hashes and sha256_file(fp).lower() != produced_hashes[rel]:
+            # P0-03: Never record a user-modified intermediate artifact hash as generated.
             continue
         seen.add(rel)
         prov = prov_map.get(rel) if isinstance(prov_map, Mapping) else None
@@ -1138,6 +1279,8 @@ def _record_stage_manifest_from_result(
             inputs=inputs,
             origin=origin,
         )
+        if rel in produced_hashes:
+            entry["sha256"] = produced_hashes[rel]
         entry["build_id"] = build_id
         artifacts.append(entry)
     if not artifacts:
@@ -1272,7 +1415,9 @@ def build_diagrams(
         )
     diag_specs = discover_diagram_specs(ws_root, paths)
     out_root = ws_root / paths["diagrams_dir"]
+    diagrams_rel_root = normalize_rel_path(paths["diagrams_dir"]).rstrip("/")
     emitted: list[str] = []
+    produced_hashes: dict[str, str] = {}
     provenance: dict[str, dict[str, Any]] = {}
     cleaned_all: list[str] = []
     conflicts_all: list[str] = []
@@ -1283,13 +1428,36 @@ def build_diagrams(
     dfd_levels: list[int] = []
     total_units = 0
 
-    # P0-01: pre-check ALL planned diagram output targets before writing or deleting anything.
+    # P1-04: fail early without touching diagrams/ if any mode directory has invalid JSON files.
+    invalid_dir_errors: list[str] = []
+    for mode in ("tfd", "dfd", "er"):
+        ms = diag_specs.by_mode(mode)
+        for bad_file in ms.invalid_dir_files:
+            total_units += 1
+            res = load_json_strict_file(bad_file)
+            msg = res.format_error() if res.status != "READY" else f"{bad_file.name}: non-object JSON spec"
+            invalid_dir_errors.append(f"[{mode}] {msg}")
+    if invalid_dir_errors:
+        return stage_result(
+            "diagrams",
+            Status.FAIL,
+            f"{len(invalid_dir_errors)}/{total_units} target(s) failed (none ok)",
+            details={
+                "emitted": [],
+                "produced_hashes": {},
+                "provenance": {},
+                "counts": per_mode,
+                "fresh_edx": fresh_mode_edx,
+                "dfd_levels": dfd_levels,
+            },
+            output="\n".join(invalid_dir_errors),
+        )
+
+    # P0-01: pre-check ALL planned diagram output targets before rendering, writing, or deleting anything.
     planned_targets: list[str] = []
     for mode in ("tfd", "dfd", "er"):
         ms = diag_specs.by_mode(mode)
-        if ms.invalid_dir_files:
-            continue
-        mode_rel_prefix = normalize_rel_path(paths["diagrams_dir"]).rstrip("/") + f"/{mode}"
+        mode_rel_prefix = f"{diagrams_rel_root}/{mode}"
         single_pre: list[Path] = []
         for sf in ms.dir_singles:
             res = load_json_strict_file(sf)
@@ -1353,211 +1521,255 @@ def build_diagrams(
             cmd.append("--strict")
         return run_cmd(cmd)
 
-    def _record_prov(rel_out: str, inputs: list[str]) -> None:
-        provenance[rel_out] = {
+    def _make_prov(inputs: list[str]) -> dict[str, Any]:
+        return {
             "producer": "generate_edraw.py",
             "inputs": list(inputs),
             "origin": "generated",
         }
 
-    for mode in ("tfd", "dfd", "er"):
-        ms = diag_specs.by_mode(mode)
-        mode_out = out_root / mode
+    # P1-04 & P1-05 (T87-T89): Render ALL TFD/DFD/E-R targets inside an isolated workspace temp dir;
+    # commit via os.replace ONLY when ALL targets succeed, leaving diagrams/ untouched on any failure.
+    diag_stage_id = new_build_id("diag")
+    stage_diag_dir = make_staging_dir(
+        ws_root,
+        prefix=".stage_diagrams_",
+        build_id=diag_stage_id,
+        ws_root=ws_root,
+        meta={"role": "diagrams_staging", "build_id": diag_stage_id},
+    )
+    staged_outputs: list[tuple[Path, str, str, dict[str, Any]]] = []  # (stage_fp, mode, dst_rel, prov)
+    active_modes: list[str] = []
 
-        if ms.invalid_dir_files:
-            dir_errors: list[str] = []
-            for bad_file in ms.invalid_dir_files:
-                total_units += 1
-                res = load_json_strict_file(bad_file)
-                msg = res.format_error() if res.status != "READY" else f"{bad_file.name}: non-object JSON spec"
-                dir_errors.append(f"[{mode}] {msg}")
-            errors.extend(dir_errors)
-            continue
+    try:
+        for mode in ("tfd", "dfd", "er"):
+            ms = diag_specs.by_mode(mode)
+            stage_mode_out = stage_diag_dir / mode
+            mode_rel_prefix = f"{diagrams_rel_root}/{mode}"
 
-        single_specs: list[tuple[Path, dict[str, Any]]] = []
-        for sf in ms.dir_singles:
-            res = load_json_strict_file(sf)
-            if res.status == "READY" and isinstance(res.data, dict):
-                single_specs.append((sf, res.data))
+            single_specs: list[tuple[Path, dict[str, Any]]] = []
+            for sf in ms.dir_singles:
+                res = load_json_strict_file(sf)
+                if res.status == "READY" and isinstance(res.data, dict):
+                    single_specs.append((sf, res.data))
 
-        if mode in ("dfd", "tfd"):
-            if len(single_specs) >= 2:
-                total_units += 1
-                if mode == "dfd":
-                    ordered = sorted(single_specs, key=lambda item: dfd_sort_key(item[0], item[1]))
-                    dfd_levels = sorted({dfd_page_level(d) for _, d in ordered})
-                else:
-                    ordered = sorted(single_specs, key=lambda item: natural_key(item[0].stem))
+            if mode in ("dfd", "tfd"):
+                if len(single_specs) >= 2:
+                    total_units += 1
+                    active_modes.append(mode)
+                    if mode == "dfd":
+                        ordered = sorted(single_specs, key=lambda item: dfd_sort_key(item[0], item[1]))
+                        dfd_levels = sorted({dfd_page_level(d) for _, d in ordered})
+                    else:
+                        ordered = sorted(single_specs, key=lambda item: natural_key(item[0].stem))
 
-                mode_out.mkdir(parents=True, exist_ok=True)
-                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
-                cleaned_all.extend(cl)
-                conflicts_all.extend(cf)
-                write_managed_marker(mode_out, f"diagrams-{mode}")
-                out_edx = mode_out / f"{mode}_all_tabs.edx"
-                bundle_payload = {"pages": [data for _, data in ordered]}
-                spec_rels = [sf.resolve().relative_to(ws_root).as_posix() for sf, _ in ordered]
-                with tempfile.TemporaryDirectory(prefix=f"nwafu_{mode}_bundle_") as tmp:
-                    tmp_dir = Path(tmp)
-                    tmp_bundle = tmp_dir / f"{mode}_all_tabs.json"
-                    tmp_svg_base = tmp_dir / f"{mode}_all_tabs.svg"
-                    write_json(tmp_bundle, bundle_payload)
-                    proc = _run_edraw(mode, tmp_bundle, out_edx, tmp_svg_base)
+                    stage_mode_out.mkdir(parents=True, exist_ok=True)
+                    stage_edx = stage_mode_out / f"{mode}_all_tabs.edx"
+                    bundle_payload = {"pages": [data for _, data in ordered]}
+                    spec_rels = [sf.resolve().relative_to(ws_root).as_posix() for sf, _ in ordered]
+                    with tempfile.TemporaryDirectory(prefix=f"nwafu_{mode}_bundle_") as tmp:
+                        tmp_dir = Path(tmp)
+                        tmp_bundle = tmp_dir / f"{mode}_all_tabs.json"
+                        tmp_svg_base = tmp_dir / f"{mode}_all_tabs.svg"
+                        write_json(tmp_bundle, bundle_payload)
+                        proc = _run_edraw(mode, tmp_bundle, stage_edx, tmp_svg_base)
+                        if proc.returncode != 0:
+                            err_msg = trim_output(proc.stderr or proc.stdout, max_lines=6)
+                            errors.append(f"[{mode}] {stage_edx.name}: {err_msg or f'exit {proc.returncode}'}")
+                        else:
+                            per_mode[mode] += len(ordered)
+                            bundled_notes.append(f"{mode.upper()}={len(ordered)}p->1edx")
+                            rel_edx = normalize_rel_path(f"{mode_rel_prefix}/{mode}_all_tabs.edx")
+                            staged_outputs.append((stage_edx, mode, rel_edx, _make_prov(spec_rels)))
+                            for idx, (spec_file, _) in enumerate(ordered, start=1):
+                                gen_svg = tmp_dir / f"{mode}_all_tabs_p{idx}.svg"
+                                if gen_svg.is_file():
+                                    stage_svg = stage_mode_out / f"{spec_file.stem}.svg"
+                                    shutil.copyfile(gen_svg, stage_svg)
+                                    rel_svg = normalize_rel_path(f"{mode_rel_prefix}/{spec_file.stem}.svg")
+                                    spec_rel = spec_file.resolve().relative_to(ws_root).as_posix()
+                                    staged_outputs.append((stage_svg, mode, rel_svg, _make_prov([spec_rel])))
+                    continue
+
+                if len(single_specs) == 1:
+                    spec_file, spec_data = single_specs[0]
+                    total_units += 1
+                    active_modes.append(mode)
+                    if mode == "dfd":
+                        dfd_levels = [dfd_page_level(spec_data)]
+                    stage_mode_out.mkdir(parents=True, exist_ok=True)
+                    before = snapshot_files(stage_mode_out)
+                    stage_edx = stage_mode_out / f"{spec_file.stem}.edx"
+                    stage_svg = stage_mode_out / f"{spec_file.stem}.svg"
+                    proc = _run_edraw(mode, spec_file, stage_edx, stage_svg)
                     if proc.returncode != 0:
                         err_msg = trim_output(proc.stderr or proc.stdout, max_lines=6)
-                        errors.append(f"[{mode}] {out_edx.name}: {err_msg or f'exit {proc.returncode}'}")
+                        errors.append(f"[{mode}] {spec_file.name}: {err_msg or f'exit {proc.returncode}'}")
                     else:
-                        per_mode[mode] += len(ordered)
-                        bundled_notes.append(f"{mode.upper()}={len(ordered)}p->1edx")
-                        rel_edx = out_edx.resolve().relative_to(ws_root).as_posix()
-                        emitted.append(rel_edx)
-                        fresh_mode_edx[mode].append(rel_edx)
-                        _record_prov(rel_edx, spec_rels)
-                        for idx, (spec_file, _) in enumerate(ordered, start=1):
-                            gen_svg = tmp_dir / f"{mode}_all_tabs_p{idx}.svg"
-                            if gen_svg.is_file():
-                                dst_svg = mode_out / f"{spec_file.stem}.svg"
-                                shutil.copyfile(gen_svg, dst_svg)
-                                rel_svg = dst_svg.resolve().relative_to(ws_root).as_posix()
-                                emitted.append(rel_svg)
-                                _record_prov(rel_svg, [spec_file.resolve().relative_to(ws_root).as_posix()])
+                        per_mode[mode] += 1
+                        after = snapshot_files(stage_mode_out)
+                        spec_rel = spec_file.resolve().relative_to(ws_root).as_posix()
+                        for rel_in_stage in diff_emitted(stage_mode_out, before, after):
+                            dst_rel = normalize_rel_path(f"{mode_rel_prefix}/{rel_in_stage}")
+                            staged_outputs.append((stage_mode_out / rel_in_stage, mode, dst_rel, _make_prov([spec_rel])))
+                    continue
+
+                explicit_bundles = list(ms.dir_bundles)
+                if not explicit_bundles and ms.external_bundle is not None:
+                    bres = load_json_strict_file(ms.external_bundle)
+                    if bres.status != "READY" or not isinstance(bres.data, dict):
+                        total_units += 1
+                        errors.append(f"[{mode}] {bres.format_error() or ms.external_bundle.name + ': invalid bundle'}")
+                        continue
+                    if is_bundle_spec(ms.external_bundle, bres.data):
+                        explicit_bundles.append(ms.external_bundle)
+                    else:
+                        total_units += 1
+                        errors.append(f"[{mode}] {ms.external_bundle.name}: bundle JSON must contain a 'pages' list")
+                        continue
+
+                if explicit_bundles:
+                    stage_mode_out.mkdir(parents=True, exist_ok=True)
+                    active_modes.append(mode)
+
+                for bundle_file in explicit_bundles:
+                    total_units += 1
+                    bres = load_json_strict_file(bundle_file)
+                    if bres.status != "READY" or not isinstance(bres.data, dict):
+                        errors.append(f"[{mode}] {bres.format_error() or bundle_file.name + ': invalid bundle'}")
+                        continue
+                    if mode == "dfd":
+                        pages = [pg for pg in (bres.data.get("pages") or []) if isinstance(pg, dict)]
+                        dfd_levels = sorted({dfd_page_level(pg) for pg in pages})
+                    before = snapshot_files(stage_mode_out)
+                    stage_edx = stage_mode_out / f"{bundle_file.stem}.edx"
+                    stage_svg = stage_mode_out / f"{bundle_file.stem}.svg"
+                    proc = _run_edraw(mode, bundle_file, stage_edx, stage_svg)
+                    if proc.returncode != 0:
+                        err_msg = trim_output(proc.stderr or proc.stdout, max_lines=6)
+                        errors.append(f"[{mode}] {bundle_file.name}: {err_msg or f'exit {proc.returncode}'}")
+                    else:
+                        n_pages = len(bres.data["pages"]) if isinstance(bres.data.get("pages"), list) else 1
+                        per_mode[mode] += n_pages
+                        bundled_notes.append(f"{mode.upper()}={n_pages}p->1edx")
+                        after = snapshot_files(stage_mode_out)
+                        b_rel = bundle_file.resolve().relative_to(ws_root).as_posix()
+                        for rel_in_stage in diff_emitted(stage_mode_out, before, after):
+                            dst_rel = normalize_rel_path(f"{mode_rel_prefix}/{rel_in_stage}")
+                            staged_outputs.append((stage_mode_out / rel_in_stage, mode, dst_rel, _make_prov([b_rel])))
                 continue
 
-            if len(single_specs) == 1:
-                spec_file, spec_data = single_specs[0]
+            # ER mode (supports specs/er/*.json and external specs/er_bundle.json)
+            er_targets = list(ms.active_files)
+            if er_targets:
+                stage_mode_out.mkdir(parents=True, exist_ok=True)
+                active_modes.append(mode)
+            for spec_file in er_targets:
                 total_units += 1
-                if mode == "dfd":
-                    dfd_levels = [dfd_page_level(spec_data)]
-                mode_out.mkdir(parents=True, exist_ok=True)
-                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
-                cleaned_all.extend(cl)
-                conflicts_all.extend(cf)
-                write_managed_marker(mode_out, f"diagrams-{mode}")
-                before = snapshot_files(mode_out)
-                out_edx = mode_out / f"{spec_file.stem}.edx"
-                out_svg = mode_out / f"{spec_file.stem}.svg"
-                proc = _run_edraw(mode, spec_file, out_edx, out_svg)
+                before = snapshot_files(stage_mode_out)
+                stage_edx = stage_mode_out / f"{spec_file.stem}.edx"
+                stage_svg = stage_mode_out / f"{spec_file.stem}.svg"
+                proc = _run_edraw(mode, spec_file, stage_edx, stage_svg)
                 if proc.returncode != 0:
                     err_msg = trim_output(proc.stderr or proc.stdout, max_lines=6)
                     errors.append(f"[{mode}] {spec_file.name}: {err_msg or f'exit {proc.returncode}'}")
                 else:
                     per_mode[mode] += 1
-                    after = snapshot_files(mode_out)
-                    diffed = diff_emitted(ws_root, before, after)
+                    after = snapshot_files(stage_mode_out)
                     spec_rel = spec_file.resolve().relative_to(ws_root).as_posix()
-                    for rel_p in diffed:
-                        _record_prov(rel_p, [spec_rel])
-                    emitted.extend(diffed)
-                    fresh_mode_edx[mode].extend(p for p in diffed if p.lower().endswith(".edx"))
-                continue
+                    for rel_in_stage in diff_emitted(stage_mode_out, before, after):
+                        dst_rel = normalize_rel_path(f"{mode_rel_prefix}/{rel_in_stage}")
+                        staged_outputs.append((stage_mode_out / rel_in_stage, mode, dst_rel, _make_prov([spec_rel])))
 
-            explicit_bundles = list(ms.dir_bundles)
-            if not explicit_bundles and ms.external_bundle is not None:
-                bres = load_json_strict_file(ms.external_bundle)
-                if bres.status != "READY" or not isinstance(bres.data, dict):
-                    total_units += 1
-                    errors.append(f"[{mode}] {bres.format_error() or ms.external_bundle.name + ': invalid bundle'}")
-                    continue
-                if is_bundle_spec(ms.external_bundle, bres.data):
-                    explicit_bundles.append(ms.external_bundle)
-                else:
-                    total_units += 1
-                    errors.append(f"[{mode}] {ms.external_bundle.name}: bundle JSON must contain a 'pages' list")
-                    continue
+        if total_units == 0:
+            for mode in ("tfd", "dfd", "er"):
+                mode_out = out_root / mode
+                if mode_out.is_dir():
+                    cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
+                    cleaned_all.extend(cl)
+                    conflicts_all.extend(cf)
+            skip_details: dict[str, Any] = {}
+            if cleaned_all:
+                skip_details["cleaned"] = sorted(dict.fromkeys(cleaned_all))
+            if conflicts_all:
+                skip_details["preserved_conflicts"] = conflicts_all
+            msg = "No TFD/DFD/ER JSON specs authored yet"
+            if cleaned_all:
+                msg += f"; cleaned {len(cleaned_all)} obsolete generated diagram(s)"
+            return stage_result(
+                "diagrams",
+                Status.SKIPPED,
+                msg,
+                details=skip_details or None,
+                output="\n".join(conflicts_all),
+            )
 
-            if explicit_bundles:
+        # Atomic abort: if ANY sub-target failed, discard staging dir without touching diagrams/.
+        if errors:
+            return stage_result(
+                "diagrams",
+                Status.FAIL,
+                f"{len(errors)}/{total_units} target(s) failed (atomic rollback: diagrams/ untouched)",
+                details={
+                    "emitted": [],
+                    "produced_hashes": {},
+                    "provenance": {},
+                    "counts": {"tfd": 0, "dfd": 0, "er": 0},
+                    "fresh_edx": {"tfd": [], "dfd": [], "er": []},
+                    "dfd_levels": [],
+                },
+                output="\n".join(errors),
+            )
+
+        # Final write-conflict gate across EVERY actual rendered target before touching diagrams/.
+        actual_target_rels = [dst_rel for _, _, dst_rel, _ in staged_outputs]
+        final_conflicts = _check_write_conflicts(ws_root, actual_target_rels, prev_res, stage_manifest=sm_res)
+        if final_conflicts:
+            return stage_result(
+                "diagrams",
+                Status.CONFLICT,
+                f"Refused to overwrite {len(final_conflicts)} protected diagram file(s)",
+                details={"conflicts": final_conflicts},
+                output="\n".join(final_conflicts),
+            )
+
+        # Commit all verified staged outputs atomically via os.replace and freeze SHA-256 hashes.
+        for mode in ("tfd", "dfd", "er"):
+            mode_out = out_root / mode
+            if mode in active_modes:
                 mode_out.mkdir(parents=True, exist_ok=True)
                 cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
                 cleaned_all.extend(cl)
                 conflicts_all.extend(cf)
                 write_managed_marker(mode_out, f"diagrams-{mode}")
-
-            for bundle_file in explicit_bundles:
-                total_units += 1
-                bres = load_json_strict_file(bundle_file)
-                if bres.status != "READY" or not isinstance(bres.data, dict):
-                    errors.append(f"[{mode}] {bres.format_error() or bundle_file.name + ': invalid bundle'}")
-                    continue
-                if mode == "dfd":
-                    pages = [pg for pg in (bres.data.get("pages") or []) if isinstance(pg, dict)]
-                    dfd_levels = sorted({dfd_page_level(pg) for pg in pages})
-                before = snapshot_files(mode_out)
-                out_edx = mode_out / f"{bundle_file.stem}.edx"
-                out_svg = mode_out / f"{bundle_file.stem}.svg"
-                proc = _run_edraw(mode, bundle_file, out_edx, out_svg)
-                if proc.returncode != 0:
-                    err_msg = trim_output(proc.stderr or proc.stdout, max_lines=6)
-                    errors.append(f"[{mode}] {bundle_file.name}: {err_msg or f'exit {proc.returncode}'}")
-                else:
-                    n_pages = len(bres.data["pages"]) if isinstance(bres.data.get("pages"), list) else 1
-                    per_mode[mode] += n_pages
-                    bundled_notes.append(f"{mode.upper()}={n_pages}p->1edx")
-                    after = snapshot_files(mode_out)
-                    diffed = diff_emitted(ws_root, before, after)
-                    b_rel = bundle_file.resolve().relative_to(ws_root).as_posix()
-                    for rel_p in diffed:
-                        _record_prov(rel_p, [b_rel])
-                    emitted.extend(diffed)
-                    fresh_mode_edx[mode].extend(p for p in diffed if p.lower().endswith(".edx"))
-            if not explicit_bundles and mode_out.is_dir():
+            elif mode_out.is_dir():
                 cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
                 cleaned_all.extend(cl)
                 conflicts_all.extend(cf)
-            continue
 
-        # ER mode (supports specs/er/*.json and external specs/er_bundle.json)
-        er_targets = list(ms.active_files)
-        if er_targets:
-            mode_out.mkdir(parents=True, exist_ok=True)
-            cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
-            cleaned_all.extend(cl)
-            conflicts_all.extend(cf)
-            write_managed_marker(mode_out, f"diagrams-{mode}")
-        for spec_file in er_targets:
-            total_units += 1
-            before = snapshot_files(mode_out)
-            out_edx = mode_out / f"{spec_file.stem}.edx"
-            out_svg = mode_out / f"{spec_file.stem}.svg"
-            proc = _run_edraw(mode, spec_file, out_edx, out_svg)
-            if proc.returncode != 0:
-                err_msg = trim_output(proc.stderr or proc.stdout, max_lines=6)
-                errors.append(f"[{mode}] {spec_file.name}: {err_msg or f'exit {proc.returncode}'}")
-            else:
-                per_mode[mode] += 1
-                after = snapshot_files(mode_out)
-                diffed = diff_emitted(ws_root, before, after)
-                spec_rel = spec_file.resolve().relative_to(ws_root).as_posix()
-                for rel_p in diffed:
-                    _record_prov(rel_p, [spec_rel])
-                emitted.extend(diffed)
-                fresh_mode_edx[mode].extend(p for p in diffed if p.lower().endswith(".edx"))
-        if not er_targets and mode_out.is_dir():
-            cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
-            cleaned_all.extend(cl)
-            conflicts_all.extend(cf)
-
-    if total_units == 0:
-        skip_details: dict[str, Any] = {}
-        if cleaned_all:
-            skip_details["cleaned"] = sorted(dict.fromkeys(cleaned_all))
-        if conflicts_all:
-            skip_details["preserved_conflicts"] = conflicts_all
-        msg = "No TFD/DFD/ER JSON specs authored yet"
-        if cleaned_all:
-            msg += f"; cleaned {len(cleaned_all)} obsolete generated diagram(s)"
-        return stage_result(
-            "diagrams",
-            Status.SKIPPED,
-            msg,
-            details=skip_details or None,
-            output="\n".join(conflicts_all),
-        )
+        for stage_fp, mode, dst_rel, prov in staged_outputs:
+            dst_fp = ensure_within_workspace(dst_rel, ws_root, allow_root=False)
+            dst_fp.parent.mkdir(parents=True, exist_ok=True)
+            frozen_sha = sha256_file(stage_fp)
+            os.replace(stage_fp, dst_fp)
+            emitted.append(dst_rel)
+            produced_hashes[dst_rel] = frozen_sha
+            provenance[dst_rel] = prov
+            if dst_rel.lower().endswith(".edx"):
+                fresh_mode_edx[mode].append(dst_rel)
+    finally:
+        try:
+            _finalize_managed_marker_for_cleanup(stage_diag_dir, role="diagrams_staging", build_id=diag_stage_id)
+            safe_rmtree(stage_diag_dir, ws_root, preserve_unmanaged=True)
+        except Exception:
+            pass
 
     emitted = sorted(dict.fromkeys(emitted))
     counts_desc = ", ".join(f"{m.upper()}={c}" for m, c in per_mode.items() if c > 0)
     bundle_suffix = f" [multi-tab: {', '.join(bundled_notes)}]" if bundled_notes else ""
-    details: dict[str, Any] = {
+    details = {
         "emitted": emitted,
+        "produced_hashes": produced_hashes,
         "provenance": provenance,
         "counts": per_mode,
         "fresh_edx": fresh_mode_edx,
@@ -1567,14 +1779,6 @@ def build_diagrams(
         details["cleaned"] = sorted(dict.fromkeys(cleaned_all))
     if conflicts_all:
         details["preserved_conflicts"] = conflicts_all
-    if errors:
-        return stage_result(
-            "diagrams",
-            Status.FAIL,
-            f"{len(errors)}/{total_units} target(s) failed ({counts_desc or 'none ok'})",
-            details=details,
-            output="\n".join(errors + conflicts_all),
-        )
     return stage_result(
         "diagrams",
         Status.PASS,
@@ -1714,9 +1918,11 @@ def build_tables(
             p_inputs = ([dd_rel] if has_dd else []) + ([rel_rel] if has_rel else [])
         provenance[rel_p] = {"producer": "render_tables.py", "inputs": p_inputs, "origin": "generated"}
     sources = [name for ok, name in ((has_dd, "dd.json"), (has_rel, "relations.json")) if ok]
+    produced_hashes = _freeze_produced_hashes(ws_root, emitted)
     details: dict[str, Any] = {
         "format": fmt,
         "emitted": emitted,
+        "produced_hashes": produced_hashes,
         "provenance": provenance,
         "has_dd": has_dd,
         "has_rel": has_rel,
@@ -1915,11 +2121,12 @@ def build_sql(
         rel_p: {"producer": "package_sql.py", "inputs": list(src_rels), "origin": "generated"}
         for rel_p in emitted
     }
+    produced_hashes = _freeze_produced_hashes(ws_root, emitted)
     return stage_result(
         "sql",
         Status.PASS,
         f"Packaged {len(sql_files)} src SQL file(s) -> {len(emitted)} fresh dist file(s) (encoding={encoding})",
-        details={"encoding": encoding, "emitted": emitted, "provenance": provenance},
+        details={"encoding": encoding, "emitted": emitted, "produced_hashes": produced_hashes, "provenance": provenance},
     )
 
 
@@ -2017,6 +2224,7 @@ def build_ppt(
     *,
     ppt_cfg: Mapping[str, Any] | None = None,
     stage_manifest: ManifestLoadResult | None = None,
+    submission_mode: str | None = None,
 ) -> dict[str, Any]:
     ws_root = ws_dir.resolve()
     cfg = dict(ppt_cfg or {"origin": "generated"})
@@ -2136,6 +2344,10 @@ def build_ppt(
         "--out",
         str(out_pptx),
     ]
+    if submission_mode in ("sample", "identified", "anonymous"):
+        cmd.extend(["--submission-mode", submission_mode])
+        if submission_mode == "anonymous":
+            cmd.append("--anonymous")
     proc = run_cmd(cmd)
     if proc.returncode != 0:
         return stage_result(
@@ -2171,12 +2383,13 @@ def build_ppt(
         }
 
     emitted = sorted(dict.fromkeys(emitted + mapped_pngs))
+    produced_hashes = _freeze_produced_hashes(ws_root, emitted)
     sync_note = f" (synced {len(updated_pngs)}/{len(mapped_pngs)} asset PNG(s))" if mapped_pngs else ""
     return stage_result(
         "ppt",
         Status.PASS,
         f"Built {paths['ppt_out_file']} from {paths['ppt_deck_file']}{sync_note}",
-        details={"emitted": emitted, "synced_assets": updated_pngs, "provenance": provenance},
+        details={"emitted": emitted, "produced_hashes": produced_hashes, "synced_assets": updated_pngs, "provenance": provenance},
     )
 
 
@@ -2400,8 +2613,9 @@ def build_typst(
             emitted.extend(out_rels)
 
     emitted = sorted(dict.fromkeys(emitted))
+    produced_hashes = _freeze_produced_hashes(ws_root, emitted)
     sync_note = f", synced {len(updated_assets)}/{len(mapped_assets)} asset SVG(s)" if mapped_assets else ""
-    details = {"emitted": emitted, "synced_assets": updated_assets, "provenance": provenance}
+    details = {"emitted": emitted, "produced_hashes": produced_hashes, "synced_assets": updated_assets, "provenance": provenance}
     if cleaned:
         details["cleaned"] = cleaned
     if conflicts:
@@ -2684,11 +2898,17 @@ class DeliverablesCommit:
     ws_root: Path
     deliv_root: Path
     deliv_rel: str
+    build_id: str = ""
     staging_dir: Path | None = None
     prev_dir: Path | None = None
+    pending_manifest_path: Path | None = None
     had_old: bool = False
     swapped: bool = False
     deliv_before: dict[str, str] = field(default_factory=dict)
+    staging_hashes: dict[str, str] = field(default_factory=dict)
+    producer_frozen_hashes: dict[str, str] = field(default_factory=dict)
+    frozen_hashes: dict[str, str] = field(default_factory=dict)
+    wal_record: dict[str, Any] | None = None
     transaction_state: TransactionState | None = None
     backup_retained: Path | None = None
     stage: dict[str, Any] = field(default_factory=dict)
@@ -2696,9 +2916,20 @@ class DeliverablesCommit:
     def _safe_discard_staging(self) -> None:
         if self.staging_dir is not None and self.staging_dir.exists():
             try:
+                _finalize_managed_marker_for_cleanup(
+                    self.staging_dir, role="deliverables_staging", build_id=self.build_id
+                )
                 safe_rmtree(self.staging_dir, self.ws_root, preserve_unmanaged=True)
             except Exception:
                 pass
+
+    def _safe_discard_pending_manifest(self) -> None:
+        if self.pending_manifest_path is not None and self.pending_manifest_path.exists():
+            if not self.pending_manifest_path.is_symlink():
+                try:
+                    self.pending_manifest_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def verify_backup_unchanged(self, *, phase: str = "post_swap") -> None:
         """Verify ``backup_dir`` still matches ``deliv_before`` before manifest commit."""
@@ -2759,6 +2990,10 @@ class DeliverablesCommit:
             self.transaction_state = TransactionState.ABORTED
             raise
 
+        # Record WAL SWAPPED immediately after atomic directory rename (P1-06 / T91).
+        if self.wal_record is not None:
+            self.wal_record = transition_transaction_state(self.ws_root, self.wal_record, WalState.SWAPPED)
+
         # Post-swap TOCTOU check (T70): ensure backup matches deliv_before BEFORE manifest commit.
         self.verify_backup_unchanged(phase="post_swap")
 
@@ -2788,6 +3023,7 @@ class DeliverablesCommit:
     def finalize_cleanup(self) -> None:
         if self.prev_dir is not None and self.prev_dir.exists():
             safe_rmtree(self.prev_dir, self.ws_root, preserve_unmanaged=True)
+        self._safe_discard_pending_manifest()
 
 
 def stage_deliverables(
@@ -3127,20 +3363,28 @@ def stage_deliverables(
         meta={"role": "deliverables", "build_id": build_id},
     )
     prev_dir = ensure_within_workspace(ws_root / f".prev_{build_id}", ws_root, allow_root=False)
+    pending_manifest_path = ensure_within_workspace(
+        ws_root / f".pending_manifest_{build_id}.json", ws_root, allow_root=False
+    )
+    producer_frozen = collect_frozen_hashes(prior_stages.values() if prior_stages is not None else None)
     commit = DeliverablesCommit(
         ws_root=ws_root,
         deliv_root=deliv_root,
         deliv_rel=deliv_rel,
+        build_id=build_id,
         staging_dir=staging_dir,
         prev_dir=prev_dir,
+        pending_manifest_path=pending_manifest_path,
         had_old=deliv_root.exists(),
         deliv_before=deliv_before,
+        producer_frozen_hashes=dict(producer_frozen),
     )
 
+    emitted_rel_within: list[str] = []
     try:
-        emitted_rel_within: list[str] = []
         counts: dict[str, int] = {}
         provenance: dict[str, dict[str, Any]] = {}
+        deliv_produced_hashes: dict[str, str] = {}
 
         for sub_name, items in plan.items():
             if not items:
@@ -3148,14 +3392,42 @@ def stage_deliverables(
             sub_dir = staging_dir / sub_name
             sub_dir.mkdir(parents=True, exist_ok=True)
             for src, rel_dst in items:
+                src_resolved = src.resolve()
+                src_rel = normalize_rel_path(src_resolved.relative_to(ws_root).as_posix())
+                if not src_resolved.is_file() or src_resolved.is_symlink():
+                    raise OutputChangedDuringBuildError(
+                        f"OUTPUT_CHANGED_DURING_BUILD: produced output '{src_rel}' vanished before staging",
+                        removed=[src_rel],
+                    )
+                actual_src_sha = sha256_file(src_resolved)
+                if src_rel in producer_frozen:
+                    expected_sha = producer_frozen[src_rel]
+                    if actual_src_sha.lower() != expected_sha.lower():
+                        raise OutputChangedDuringBuildError(
+                            f"OUTPUT_CHANGED_DURING_BUILD: produced output '{src_rel}' changed before staging "
+                            f"(frozen {expected_sha[:12]}..., disk {actual_src_sha[:12]}...)",
+                            modified=[src_rel],
+                        )
+                else:
+                    expected_sha = actual_src_sha
+
                 dst = sub_dir / rel_dst
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+                shutil.copy2(src_resolved, dst)
+                staged_sha = sha256_file(dst)
+                if staged_sha.lower() != expected_sha.lower():
+                    raise OutputChangedDuringBuildError(
+                        f"OUTPUT_CHANGED_DURING_BUILD: staged copy hash mismatch for '{src_rel}' -> "
+                        f"'{sub_name}/{rel_dst}' (expected {expected_sha[:12]}..., staged {staged_sha[:12]}...)",
+                        modified=[src_rel],
+                    )
                 within_rel = f"{sub_name}/{rel_dst}"
                 emitted_rel_within.append(within_rel)
-                provenance[f"{deliv_rel}/{within_rel}"] = {
+                deliv_out_rel = normalize_rel_path(f"{deliv_rel}/{within_rel}")
+                deliv_produced_hashes[deliv_out_rel] = staged_sha
+                provenance[deliv_out_rel] = {
                     "producer": "deliverables",
-                    "inputs": [src.resolve().relative_to(ws_root).as_posix()],
+                    "inputs": [src_rel],
                     "origin": "generated",
                 }
             counts[sub_name] = len(items)
@@ -3171,9 +3443,11 @@ def stage_deliverables(
                     within_pdf = "04-论文与汇报/答辩PPT.pdf"
                     emitted_rel_within.append(within_pdf)
                     counts["04-论文与汇报"] = counts.get("04-论文与汇报", 0) + 1
-                    provenance[f"{deliv_rel}/{within_pdf}"] = {
+                    deliv_pdf_rel = normalize_rel_path(f"{deliv_rel}/{within_pdf}")
+                    deliv_produced_hashes[deliv_pdf_rel] = sha256_file(pptx_pdf_dst)
+                    provenance[deliv_pdf_rel] = {
                         "producer": "libreoffice_from_pptx",
-                        "inputs": [pptx_file.resolve().relative_to(ws_root).as_posix()],
+                        "inputs": [normalize_rel_path(pptx_file.resolve().relative_to(ws_root).as_posix())],
                         "origin": "generated",
                     }
                     pptx_pdf_source = "libreoffice_from_pptx"
@@ -3189,11 +3463,27 @@ def stage_deliverables(
             files=emitted_rel_within,
         )
 
+        # P0-03 (T82-T84): Re-verify ALL producer frozen hashes after staging completes.
+        post_stage_conflict = detect_output_conflict_stage(
+            ws_root, producer_frozen, phase="staging"
+        )
+        if post_stage_conflict is not None:
+            commit._safe_discard_staging()
+            commit.staging_dir = None
+            commit.transaction_state = TransactionState.ABORTED
+            commit.stage = post_stage_conflict
+            return commit
+
+        commit.staging_hashes = snapshot_directory_hashes(ws_root, staging_dir)
+        commit.frozen_hashes = dict(producer_frozen)
+        commit.frozen_hashes.update(deliv_produced_hashes)
+
         emitted = [f"{deliv_rel}/{p}" for p in emitted_rel_within]
         summary_parts = [f"{k}={v}" for k, v in counts.items()]
         details: dict[str, Any] = {
             "counts": counts,
             "emitted": emitted,
+            "produced_hashes": deliv_produced_hashes,
             "provenance": provenance,
             "build_id": build_id,
         }
@@ -3206,13 +3496,31 @@ def stage_deliverables(
             details=details,
         )
         return commit
+    except OutputChangedDuringBuildError as exc:
+        try:
+            _finalize_managed_marker_for_cleanup(staging_dir, role="deliverables", build_id=build_id)
+            safe_rmtree(staging_dir, ws_root, preserve_unmanaged=True)
+        except Exception:
+            pass
+        commit.staging_dir = None
+        commit.transaction_state = TransactionState.ABORTED
+        commit.stage = stage_result(
+            "deliverables",
+            Status.CONFLICT,
+            str(exc),
+            details={
+                "reason": "OUTPUT_CHANGED_DURING_BUILD",
+                "modified": exc.modified,
+                "removed": exc.removed,
+                "changed": exc.changed,
+                "preserved_previous": True,
+                "transaction_state": TransactionState.ABORTED.value,
+            },
+        )
+        return commit
     except Exception as exc:
         try:
-            write_managed_marker(
-                staging_dir,
-                {"role": "deliverables", "build_id": build_id},
-                files=emitted_rel_within,
-            )
+            _finalize_managed_marker_for_cleanup(staging_dir, role="deliverables", build_id=build_id)
             safe_rmtree(staging_dir, ws_root, preserve_unmanaged=True)
         except Exception:
             pass
@@ -3419,22 +3727,364 @@ def merge_stage_into_existing_manifest(
     return data
 
 
+def build_manifest_payload(
+    ws_dir: Path,
+    paths: dict[str, str],
+    oracle_cfg: dict[str, str],
+    *,
+    build_id: str,
+    encoding_mode: str,
+    stages: list[dict[str, Any]],
+    config: CourseConfig | None = None,
+    frozen_hashes: Mapping[str, str] | None = None,
+    path_overrides: Mapping[str, Path] | None = None,
+) -> dict[str, Any]:
+    """Construct a schema-valid ``build_manifest.json`` payload using frozen output hashes (P0-03)."""
+    ws_root = ws_dir.resolve()
+    src_hashes = collect_src_hashes(ws_root, paths)
+    course_cfg_sha = compute_course_config_sha256(config)
+    ppt_asset_src_map = {
+        dst.resolve().relative_to(ws_root).as_posix(): src
+        for src, dst in discover_ppt_asset_png_mappings(ws_root, paths)
+    }
+
+    effective_frozen = collect_frozen_hashes(stages)
+    if frozen_hashes:
+        for k, v in frozen_hashes.items():
+            norm_k = normalize_rel_path(str(k))
+            if norm_k and isinstance(v, str) and v.strip():
+                effective_frozen[norm_k] = v.strip().lower()
+
+    dist_files: list[dict[str, Any]] = []
+    artifacts: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+
+    for st in stages:
+        stage_name = str(st.get("stage") or "")
+        details = st.get("details") or {}
+        prov_map = details.get("provenance") if isinstance(details.get("provenance"), Mapping) else {}
+        for rel_str in details.get("emitted") or []:
+            norm = normalize_rel_path(rel_str)
+            if norm in seen_paths:
+                continue
+            override_fp = path_overrides.get(norm) if path_overrides and norm in path_overrides else None
+            fp = override_fp if override_fp is not None else (ws_root / norm)
+            if not fp.is_file() or fp.is_symlink():
+                if norm in effective_frozen:
+                    raise OutputChangedDuringBuildError(
+                        f"OUTPUT_CHANGED_DURING_BUILD: produced output '{norm}' is missing before manifest commit",
+                        removed=[norm],
+                    )
+                continue
+            seen_paths.add(norm)
+            enc = "utf-8"
+            if stage_name == "sql" or norm.lower().endswith((".sql", ".bat")):
+                enc = detect_sql_encoding_for_file(Path(norm), encoding_mode)
+
+            prov = prov_map.get(norm) if isinstance(prov_map, Mapping) else None
+            producer = str(prov.get("producer") or stage_name) if isinstance(prov, Mapping) else stage_name
+            inputs = prov.get("inputs") if isinstance(prov, Mapping) else None
+            origin = str(prov.get("origin") or "generated") if isinstance(prov, Mapping) else "generated"
+
+            actual_sha = sha256_file(fp)
+            if norm in effective_frozen:
+                frozen_sha = effective_frozen[norm]
+                if actual_sha.lower() != frozen_sha.lower():
+                    raise OutputChangedDuringBuildError(
+                        f"OUTPUT_CHANGED_DURING_BUILD: produced output '{norm}' changed before manifest commit "
+                        f"(frozen {frozen_sha[:12]}..., disk {actual_sha[:12]}...)",
+                        modified=[norm],
+                    )
+                entry_sha = frozen_sha
+            else:
+                entry_sha = actual_sha
+
+            if override_fp is not None:
+                entry: dict[str, Any] = {
+                    "path": norm,
+                    "sha256": entry_sha,
+                    "size": fp.stat().st_size,
+                    "origin": origin,
+                }
+                if stage_name:
+                    entry["stage"] = stage_name
+                if enc:
+                    entry["encoding"] = enc
+                if producer:
+                    entry["producer"] = producer
+                if inputs is not None:
+                    norm_inputs: list[str] = []
+                    input_hashes: dict[str, str] = {}
+                    for item in inputs:
+                        inp_rel = normalize_rel_path(item)
+                        norm_inputs.append(inp_rel)
+                        inp_fp = ws_root / inp_rel
+                        if inp_fp.is_file():
+                            input_hashes[inp_rel] = (
+                                effective_frozen[inp_rel]
+                                if inp_rel in effective_frozen
+                                else sha256_file(inp_fp)
+                            )
+                    entry["inputs"] = norm_inputs
+                    if input_hashes:
+                        entry["input_hashes"] = input_hashes
+            else:
+                entry = build_artifact_entry(
+                    ws_root,
+                    norm,
+                    stage=stage_name,
+                    encoding=enc,
+                    producer=producer,
+                    inputs=inputs,
+                    origin=origin,
+                )
+                entry["sha256"] = entry_sha
+            if stage_name == "ppt" and norm.lower().endswith(".png"):
+                src_svg = ppt_asset_src_map.get(norm)
+                if src_svg is not None and src_svg.is_file():
+                    entry["source_svg_sha256"] = sha256_file(src_svg)
+            dist_files.append(entry)
+            art_entry = {k: v for k, v in entry.items() if k != "source_svg_sha256"}
+            artifacts.append(art_entry)
+
+    return {
+        "schema_version": MANIFEST_VERSION,
+        "build_id": build_id,
+        "deliverables_dir": paths["deliverables_dir"],
+        "encoding_mode": encoding_mode,
+        "built_at": utc_now(),
+        "service": oracle_cfg["service"],
+        "dmp_file": oracle_cfg["dmp_file"],
+        "course_config_sha256": course_cfg_sha,
+        "src_hashes": src_hashes,
+        "dist_files": dist_files,
+        "artifacts": artifacts,
+    }
+
+
+def merge_stage_into_existing_manifest(
+    ws_dir: Path,
+    paths: dict[str, str],
+    oracle_cfg: dict[str, str],
+    *,
+    build_id: str,
+    stage: dict[str, Any],
+    encoding_mode: str | None = None,
+    build_only: bool = False,
+    frozen_hashes: Mapping[str, str] | None = None,
+    path_overrides: Mapping[str, Path] | None = None,
+) -> dict[str, Any] | None:
+    """Incrementally update an existing valid ``build_manifest.json`` for a single stage."""
+    ws_root = ws_dir.resolve()
+    bm_path = ws_root / BUILD_MANIFEST_NAME
+    bm_res = load_manifest_strict(bm_path)
+    if bm_res.status is not Status.PASS or bm_res.data is None:
+        return None
+
+    data = dict(bm_res.data)
+    stage_name = str(stage.get("stage") or "")
+    eff_enc = encoding_mode or str(data.get("encoding_mode") or "both")
+
+    keep_dist = [
+        e for e in (data.get("dist_files") or [])
+        if isinstance(e, dict) and str(e.get("stage") or "") != stage_name
+    ]
+    keep_art = [
+        e for e in (data.get("artifacts") or [])
+        if isinstance(e, dict) and str(e.get("stage") or "") != stage_name
+    ]
+    new_payload = build_manifest_payload(
+        ws_root,
+        paths,
+        oracle_cfg,
+        build_id=build_id,
+        encoding_mode=eff_enc,
+        stages=[stage],
+        frozen_hashes=frozen_hashes,
+        path_overrides=path_overrides,
+    )
+    # Remove any cleaned files from remaining entries too
+    cleaned_set = {normalize_rel_path(p) for p in ((stage.get("details") or {}).get("cleaned") or [])}
+    if cleaned_set:
+        keep_dist = [e for e in keep_dist if normalize_rel_path(str(e.get("path") or "")) not in cleaned_set]
+        keep_art = [e for e in keep_art if normalize_rel_path(str(e.get("path") or "")) not in cleaned_set]
+
+    # When deliverables refreshes, sync the active encoding_mode and leave src_hashes verified;
+    # for a specific stage, only update src_hashes owned by that stage.
+    merged_src = dict(data.get("src_hashes") or {})
+    cur_src = collect_src_hashes(ws_root, paths)
+    if stage_name == "sql":
+        sql_prefix = normalize_rel_path(paths["sql_src_dir"]).rstrip("/") + "/"
+        merged_src = {k: v for k, v in merged_src.items() if not k.startswith(sql_prefix)}
+        for k, v in cur_src.items():
+            if k.startswith(sql_prefix):
+                merged_src[k] = v
+        if encoding_mode:
+            data["encoding_mode"] = encoding_mode
+    elif stage_name == "ppt":
+        deck_rel = normalize_rel_path(paths["ppt_deck_file"])
+        if deck_rel in cur_src:
+            merged_src[deck_rel] = cur_src[deck_rel]
+        else:
+            merged_src.pop(deck_rel, None)
+        deck_fp = ws_root / deck_rel
+        if deck_fp.is_file():
+            for dep_rel in extract_ppt_image_deps(ws_root, deck_fp).deps:
+                norm_dep = normalize_rel_path(dep_rel)
+                if norm_dep in cur_src:
+                    merged_src[norm_dep] = cur_src[norm_dep]
+    elif stage_name == "typst":
+        tables_prefix = normalize_rel_path(paths["tables_dir"]).rstrip("/") + "/"
+        for key in ("report_dir", "ppt_dir"):
+            prefix = normalize_rel_path(paths[key]).rstrip("/") + "/"
+            merged_src = {
+                k: v
+                for k, v in merged_src.items()
+                if not (k.startswith(prefix) and not k.startswith(tables_prefix) and k.lower().endswith(".typ"))
+            }
+            for k, v in cur_src.items():
+                if k.startswith(prefix) and not k.startswith(tables_prefix) and k.lower().endswith(".typ"):
+                    merged_src[k] = v
+            for top_typ in list_top_typ_files(ws_root / paths[key]):
+                for dep_rel in extract_typst_deps(ws_root, top_typ).deps:
+                    norm_dep = normalize_rel_path(dep_rel)
+                    if norm_dep in cur_src:
+                        merged_src[norm_dep] = cur_src[norm_dep]
+    elif stage_name == "diagrams":
+        # P2-06 / T41: refresh ALL diagram spec hashes including external *_bundle.json files
+        diag_specs = discover_diagram_specs(ws_root, paths)
+        prefixes = tuple(normalize_rel_path(paths[k]).rstrip("/") + "/" for k in ("tfd_dir", "dfd_dir", "er_dir"))
+        ext_bundle_rels = {
+            normalize_rel_path(Path(paths[f"{m}_dir"]).parent / f"{m}_bundle.json")
+            for m in ("tfd", "dfd", "er")
+        }
+        cur_diag_rels = set(diag_specs.all_rel_paths(ws_root))
+        merged_src = {
+            k: v
+            for k, v in merged_src.items()
+            if not (k.startswith(prefixes) or k in ext_bundle_rels)
+        }
+        for rel in sorted(cur_diag_rels):
+            if rel in cur_src:
+                merged_src[rel] = cur_src[rel]
+    elif stage_name == "tables":
+        for key in ("dd_file", "relations_file"):
+            rel = normalize_rel_path(paths[key])
+            if rel in cur_src:
+                merged_src[rel] = cur_src[rel]
+            else:
+                merged_src.pop(rel, None)
+
+    data["build_id"] = build_id
+    data["built_at"] = utc_now()
+    data["deliverables_dir"] = paths["deliverables_dir"]
+    data["src_hashes"] = merged_src
+    data["dist_files"] = keep_dist + new_payload["dist_files"]
+    data["artifacts"] = keep_art + new_payload["artifacts"]
+    if not build_only:
+        save_manifest_atomic(bm_path, data, validate=True)
+    return data
+
+
+def _build_deliverables_path_overrides(commit: DeliverablesCommit) -> dict[str, Path]:
+    """Map ``交付成品/<rel>`` to ``staging_dir/<rel>`` prior to atomic directory swap."""
+    if commit.staging_dir is None or not commit.staging_dir.is_dir():
+        return {}
+    overrides: dict[str, Path] = {}
+    prefix = normalize_rel_path(commit.deliv_rel).rstrip("/")
+    for rel_within in commit.staging_hashes:
+        norm_within = normalize_rel_path(rel_within)
+        overrides[normalize_rel_path(f"{prefix}/{norm_within}")] = commit.staging_dir / norm_within
+    return overrides
+
+
+def _abort_wal(commit: DeliverablesCommit, state: WalState) -> None:
+    if commit.wal_record is not None:
+        try:
+            transition_transaction_state(commit.ws_root, commit.wal_record, state)
+        except Exception:
+            pass
+    commit._safe_discard_pending_manifest()
+    if commit.wal_record is not None:
+        try:
+            clear_transaction_log(commit.ws_root)
+        except Exception:
+            pass
+        commit.wal_record = None
+
+
 def commit_deliverables_and_manifest(
     commit: DeliverablesCommit,
     manifest_payload_or_builder: dict[str, Any] | Any,
     manifest_path: Path,
 ) -> tuple[bool, str]:
-    """Atomically swap deliverables and commit ``build_manifest.json`` in one transaction.
+    """Atomically swap deliverables and commit ``build_manifest.json`` with WAL durability.
 
     Sets ``commit.transaction_state`` explicitly to one of:
       - ``COMMITTED``: deliverables + manifest committed and backup removed.
       - ``COMMITTED_WITH_BACKUP``: deliverables + manifest committed, backup retained due to unmanaged entries (T78).
-      - ``ABORTED``: pre-commit TOCTOU conflict or error; previous deliverables preserved/restored.
+      - ``ABORTED``: pre-commit conflict/TOCTOU or error; previous deliverables preserved/restored.
       - ``ROLLBACK_FAILED``: rollback itself failed; operator intervention required.
     """
+    build_id = commit.build_id or new_build_id("build")
+    prev_manifest_sha = (
+        sha256_file(manifest_path) if manifest_path.is_file() and not manifest_path.is_symlink() else None
+    )
+
+    # P0-03: Check frozen producer hashes BEFORE creating PREPARED or touching deliverables.
+    pre_frozen_conflict = detect_output_conflict_stage(
+        commit.ws_root, commit.producer_frozen_hashes, phase="pre_swap"
+    )
+    if pre_frozen_conflict is not None:
+        commit._safe_discard_staging()
+        commit._safe_discard_pending_manifest()
+        commit.transaction_state = TransactionState.ABORTED
+        return False, pre_frozen_conflict["summary"]
+
+    # Step 1 (WAL PREPARED): Persist candidate manifest (if already built) and WAL log.
+    pending_path = commit.pending_manifest_path
+    if not callable(manifest_payload_or_builder) and pending_path is not None:
+        try:
+            save_manifest_atomic(pending_path, manifest_payload_or_builder, validate=True)
+        except Exception as exc:
+            commit._safe_discard_staging()
+            commit._safe_discard_pending_manifest()
+            commit.transaction_state = TransactionState.ABORTED
+            return False, f"Manifest preparation failed: {exc}"
+
+    staging_snap = (
+        commit.staging_hashes
+        if commit.staging_hashes
+        else (
+            snapshot_directory_hashes(commit.ws_root, commit.staging_dir)
+            if commit.staging_dir is not None and commit.staging_dir.exists()
+            else {}
+        )
+    )
+    commit.staging_hashes = staging_snap
+    wal_rec = create_transaction_record(
+        build_id=build_id,
+        deliverables_dir=commit.deliv_rel,
+        staging_dir=commit.staging_dir,
+        backup_dir=commit.prev_dir if commit.had_old else None,
+        pending_manifest_path=(
+            pending_path if (pending_path is not None and pending_path.exists()) else None
+        ),
+        manifest_path=manifest_path,
+        deliv_before_hashes=commit.deliv_before,
+        staging_hashes=staging_snap,
+        prev_manifest_sha256=prev_manifest_sha,
+        state=WalState.PREPARED,
+        ws_root=commit.ws_root,
+    )
+    write_transaction_log(commit.ws_root, wal_rec)
+    commit.wal_record = wal_rec
+
+    # Step 2 (Swap + WAL SWAPPED + backup tamper check).
     try:
         commit.perform_swap()
     except DeliverablesConflictError as exc:
+        _abort_wal(commit, WalState.ROLLED_BACK if exc.phase != "pre_swap" else WalState.ABORTED)
         commit.transaction_state = TransactionState.ABORTED
         return False, str(exc)
     except DeliverablesRollbackFailedError as exc:
@@ -3446,14 +4096,52 @@ def commit_deliverables_and_manifest(
         except DeliverablesRollbackFailedError as rb_exc:
             commit.transaction_state = TransactionState.ROLLBACK_FAILED
             return False, f"Deliverables swap failed ({exc}); rollback failed: {rb_exc}"
+        _abort_wal(commit, WalState.ABORTED)
         commit.transaction_state = TransactionState.ABORTED
         return False, f"Deliverables swap failed: {exc}"
 
+    # Step 3 (Verify frozen hashes + backup unchanged + save manifest -> WAL MANIFEST_COMMITTED).
     try:
+        post_swap_conflict = detect_output_conflict_stage(
+            commit.ws_root, commit.frozen_hashes, phase="pre_manifest_commit"
+        )
+        if post_swap_conflict is not None:
+            raise OutputChangedDuringBuildError(
+                post_swap_conflict["summary"],
+                modified=list((post_swap_conflict.get("details") or {}).get("modified") or []),
+                removed=list((post_swap_conflict.get("details") or {}).get("removed") or []),
+            )
         payload = manifest_payload_or_builder() if callable(manifest_payload_or_builder) else manifest_payload_or_builder
         commit.verify_backup_unchanged(phase="pre_manifest_commit")
+        final_conflict = detect_output_conflict_stage(
+            commit.ws_root, commit.frozen_hashes, phase="pre_manifest_commit"
+        )
+        if final_conflict is not None:
+            raise OutputChangedDuringBuildError(
+                final_conflict["summary"],
+                modified=list((final_conflict.get("details") or {}).get("modified") or []),
+                removed=list((final_conflict.get("details") or {}).get("removed") or []),
+            )
         save_manifest_atomic(manifest_path, payload, validate=True)
+        new_manifest_sha = sha256_file(manifest_path)
+        if commit.wal_record is not None:
+            commit.wal_record = transition_transaction_state(
+                commit.ws_root,
+                commit.wal_record,
+                WalState.MANIFEST_COMMITTED,
+                new_manifest_sha256=new_manifest_sha,
+            )
+    except OutputChangedDuringBuildError as exc:
+        try:
+            commit.rollback()
+        except DeliverablesRollbackFailedError as rb_exc:
+            commit.transaction_state = TransactionState.ROLLBACK_FAILED
+            return False, f"{exc}; rollback failed: {rb_exc}"
+        _abort_wal(commit, WalState.ROLLED_BACK)
+        commit.transaction_state = TransactionState.ABORTED
+        return False, str(exc)
     except DeliverablesConflictError as exc:
+        _abort_wal(commit, WalState.ROLLED_BACK)
         commit.transaction_state = TransactionState.ABORTED
         return False, str(exc)
     except DeliverablesRollbackFailedError as exc:
@@ -3465,12 +4153,21 @@ def commit_deliverables_and_manifest(
         except DeliverablesRollbackFailedError as rb_exc:
             commit.transaction_state = TransactionState.ROLLBACK_FAILED
             return False, f"Manifest commit failed ({exc}); rollback failed: {rb_exc}"
+        _abort_wal(commit, WalState.ROLLED_BACK)
         commit.transaction_state = TransactionState.ABORTED
         return False, f"Manifest commit failed (deliverables rolled back): {exc}"
 
+    # Step 4 (Cleanup backup & pending manifest -> WAL CLEANED -> clear_transaction_log).
     try:
         commit.finalize_cleanup()
     except WorkspaceSecurityError as exc:
+        commit._safe_discard_pending_manifest()
+        if commit.wal_record is not None:
+            try:
+                clear_transaction_log(commit.ws_root)
+            except Exception:
+                pass
+            commit.wal_record = None
         commit.transaction_state = TransactionState.COMMITTED_WITH_BACKUP
         commit.backup_retained = commit.prev_dir
         backup_label = (
@@ -3482,6 +4179,11 @@ def commit_deliverables_and_manifest(
             True,
             f"Committed deliverables and manifest, but retained backup directory '{backup_label}' because unmanaged entries were preserved: {exc}",
         )
+
+    if commit.wal_record is not None:
+        transition_transaction_state(commit.ws_root, commit.wal_record, WalState.CLEANED)
+        clear_transaction_log(commit.ws_root)
+        commit.wal_record = None
     commit.transaction_state = TransactionState.COMMITTED
     return True, ""
 
@@ -3498,15 +4200,18 @@ def finalize_deliverables_commit(
     prior_stages_list: list[dict[str, Any]],
     config: CourseConfig | None = None,
 ) -> tuple[dict[str, Any], bool, str | None]:
-    """Commit staged deliverables (for ``all`` or ``--only deliverables``).
+    """Commit staged deliverables (for ``all`` or ``--only deliverables``) via WAL protocol.
 
     Returns ``(updated_stage, manifest_written, transaction_state_value)``.
     """
     st = commit.stage
-    if only == "all":
-        ok_commit, commit_msg = commit_deliverables_and_manifest(
-            commit,
-            lambda: build_manifest_payload(
+    commit.build_id = commit.build_id or build_id
+    bm_path = ws_dir / BUILD_MANIFEST_NAME
+    overrides = _build_deliverables_path_overrides(commit)
+
+    try:
+        if only == "all":
+            candidate_payload = build_manifest_payload(
                 ws_dir,
                 paths,
                 oracle_cfg,
@@ -3514,89 +4219,94 @@ def finalize_deliverables_commit(
                 encoding_mode=encoding_mode,
                 stages=prior_stages_list + [st],
                 config=config,
-            ),
-            ws_dir / BUILD_MANIFEST_NAME,
-        )
-        tx_val = commit.transaction_state.value if commit.transaction_state else None
-        if ok_commit:
-            det = dict(st.get("details") or {})
-            det["transaction_state"] = tx_val
-            if commit.backup_retained is not None:
-                det["backup_dir"] = str(commit.backup_retained)
-                return (
-                    stage_result("deliverables", Status.PASS, f"{st['summary']} [{tx_val}]", details=det, output=commit_msg),
-                    True,
-                    tx_val,
-                )
-            st["details"] = det
-            return st, True, tx_val
-        is_conflict = (
-            commit.transaction_state is TransactionState.ABORTED
-            and ("changed during" in commit_msg or "changed before" in commit_msg)
-        )
-        err_status = Status.CONFLICT if is_conflict else Status.FAIL
+                frozen_hashes=commit.frozen_hashes,
+                path_overrides=overrides,
+            )
+        else:
+            candidate_payload = merge_stage_into_existing_manifest(
+                ws_dir,
+                paths,
+                oracle_cfg,
+                build_id=build_id,
+                stage=st,
+                build_only=True,
+                frozen_hashes=commit.frozen_hashes,
+                path_overrides=overrides,
+            )
+    except OutputChangedDuringBuildError as exc:
+        cleanup_commit_staging(commit, ws_dir)
+        tx_val = TransactionState.ABORTED.value
         return (
             stage_result(
                 "deliverables",
-                err_status,
-                commit_msg,
+                Status.CONFLICT,
+                str(exc),
                 details={
+                    "reason": "OUTPUT_CHANGED_DURING_BUILD",
+                    "modified": exc.modified,
+                    "removed": exc.removed,
+                    "changed": exc.changed,
                     "transaction_state": tx_val,
-                    "preserved_previous": commit.transaction_state is TransactionState.ABORTED,
+                    "preserved_previous": True,
                 },
             ),
             False,
             tx_val,
         )
 
-    # --only deliverables
-    try:
-        commit.perform_swap()
-        merged = merge_stage_into_existing_manifest(
-            ws_dir, paths, oracle_cfg, build_id=build_id, stage=st
-        )
-        manifest_written = merged is not None
-        commit.verify_backup_unchanged(phase="pre_manifest_commit")
-        try:
-            commit.finalize_cleanup()
-            commit.transaction_state = TransactionState.COMMITTED
-            tx_val = TransactionState.COMMITTED.value
-            det = dict(st.get("details") or {})
-            det["transaction_state"] = tx_val
-            st["details"] = det
-            return st, manifest_written, tx_val
-        except WorkspaceSecurityError as cl_exc:
-            commit.transaction_state = TransactionState.COMMITTED_WITH_BACKUP
-            commit.backup_retained = commit.prev_dir
-            tx_val = TransactionState.COMMITTED_WITH_BACKUP.value
-            det = dict(st.get("details") or {}, transaction_state=tx_val, backup_dir=str(commit.prev_dir))
-            return (
-                stage_result("deliverables", Status.PASS, f"{st['summary']} [{tx_val}]", details=det, output=str(cl_exc)),
-                manifest_written,
-                tx_val,
-            )
-    except DeliverablesConflictError as exc:
+    if candidate_payload is None:
+        cleanup_commit_staging(commit, ws_dir)
         tx_val = TransactionState.ABORTED.value
         return (
-            stage_result("deliverables", Status.CONFLICT, str(exc), details={"transaction_state": tx_val, "diff": exc.diff, "preserved_previous": True}),
+            stage_result(
+                "deliverables",
+                Status.FAIL,
+                f"Cannot commit deliverables: {BUILD_MANIFEST_NAME} missing or invalid",
+                details={"transaction_state": tx_val, "preserved_previous": True},
+            ),
             False,
             tx_val,
         )
-    except DeliverablesRollbackFailedError as exc:
-        tx_val = TransactionState.ROLLBACK_FAILED.value
-        return (
-            stage_result("deliverables", Status.FAIL, str(exc), details={"transaction_state": tx_val, "backup_dir": str(exc.backup_dir)}),
-            False,
-            tx_val,
+
+    ok_commit, commit_msg = commit_deliverables_and_manifest(
+        commit,
+        candidate_payload,
+        bm_path,
+    )
+    tx_val = commit.transaction_state.value if commit.transaction_state else None
+    if ok_commit:
+        det = dict(st.get("details") or {})
+        det["transaction_state"] = tx_val
+        if commit.backup_retained is not None:
+            det["backup_dir"] = str(commit.backup_retained)
+            return (
+                stage_result("deliverables", Status.PASS, f"{st['summary']} [{tx_val}]", details=det, output=commit_msg),
+                True,
+                tx_val,
+            )
+        st["details"] = det
+        return st, True, tx_val
+
+    is_conflict = (
+        commit.transaction_state is TransactionState.ABORTED
+        and (
+            "changed during" in commit_msg
+            or "changed before" in commit_msg
+            or "OUTPUT_CHANGED_DURING_BUILD" in commit_msg
         )
-    except Exception as exc:
-        commit.rollback()
-        tx_val = commit.transaction_state.value if commit.transaction_state else TransactionState.ABORTED.value
-        return (
-            stage_result("deliverables", Status.FAIL, f"Deliverables commit failed: {exc}", details={"transaction_state": tx_val}),
-            False,
-            tx_val,
-        )
+    )
+    err_status = Status.CONFLICT if is_conflict else Status.FAIL
+    det_err: dict[str, Any] = {
+        "transaction_state": tx_val,
+        "preserved_previous": commit.transaction_state is TransactionState.ABORTED,
+    }
+    if "OUTPUT_CHANGED_DURING_BUILD" in commit_msg:
+        det_err["reason"] = "OUTPUT_CHANGED_DURING_BUILD"
+    return (
+        stage_result("deliverables", err_status, commit_msg, details=det_err),
+        False,
+        tx_val,
+    )
 
 
 def seed_sample_sql(sql_src_dir: Path, service: str, dmp_file: str) -> list[str]:

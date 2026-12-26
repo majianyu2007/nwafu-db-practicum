@@ -34,6 +34,9 @@ jobs:
       - name: Unit tests - core
         run: python -B tests/test_core.py
 
+      - name: Unit tests - transaction WAL
+        run: python -B tests/test_transaction.py
+
       - name: Unit tests - kb
         run: python -B scripts/kb/test_kb.py
 
@@ -81,6 +84,12 @@ jobs:
 
       - name: Regression tests - T69-T80
         run: python -B tests/test_regression_t69_t80.py
+
+      - name: Regression tests - T82-T96
+        run: python -B tests/test_regression_t82_t96.py
+
+      - name: Stateful lifecycle invariants
+        run: python -B tests/test_stateful_lifecycle.py
 
       - name: Non-UTF-8 regression check (T31 & Chinese KB search)
         env:
@@ -148,3 +157,12 @@ jobs:
 
       - name: Full T69-T80 regression suite (with Typst)
         run: python -B tests/test_regression_t69_t80.py
+
+      - name: Transaction WAL tests (with Typst)
+        run: python -B tests/test_transaction.py
+
+      - name: Full T82-T96 regression suite (with Typst)
+        run: python -B tests/test_regression_t82_t96.py
+
+      - name: Full stateful lifecycle invariants (with Typst)
+        run: python -B tests/test_stateful_lifecycle.py

@@ -50,6 +50,7 @@ from core.builders import (  # noqa: E402
     collect_src_hashes,
     commit_deliverables_and_manifest,
     course_defaults,
+    detect_output_conflict_stage,
     detect_snapshot_conflict_stage,
     finalize_deliverables_commit,
     is_inside,
@@ -77,6 +78,7 @@ from core.checks import (  # noqa: E402
 from core.course_config import load_course_config  # noqa: E402
 from core.io_utils import decode_fs_text, ensure_utf8_stdio, write_text_utf8  # noqa: E402
 from core.status import Status, TransactionState, aggregate_status, coerce_status  # noqa: E402
+from core.transaction import recover_incomplete_transactions  # noqa: E402
 from core.workspace import WorkspaceBuildLock, WorkspaceLockError, new_build_id  # noqa: E402
 
 ensure_utf8_stdio()
@@ -314,10 +316,16 @@ def cmd_build(args: argparse.Namespace) -> int:
         return _emit_error(args, str(exc), status="LOCKED")
 
     try:
+        rec = recover_incomplete_transactions(
+            ws_dir, deliverables_dir=paths["deliverables_dir"], manifest_path=ws_dir / BUILD_MANIFEST_NAME
+        )
+        if not rec.ok:
+            return _emit_error(args, f"Transaction recovery blocked build: {rec.message}", status=rec.status.value)
         stages: list[dict[str, Any]] = []
         stage_map: dict[str, dict[str, Any]] = {}
         manifest_written = False
         tx_state: str | None = None
+        sub_mode = resolve_submission_mode(manifest_data=manifest)
         sm_res = _load_prev_stage_manifest_strict(ws_dir)
         if sm_res.status is Status.CORRUPT:
             return _emit_error(args, f"Corrupt stage manifest: {sm_res.reason}", status=Status.CORRUPT.value)
@@ -332,7 +340,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             elif name == "sql":
                 st = build_sql(ws_dir, paths, manifest["oracle"], encoding=encoding_mode, strict=args.strict, force=args.force, stage_manifest=sm_res)
             elif name == "ppt":
-                st = build_ppt(ws_dir, paths, ppt_cfg=manifest["ppt"], stage_manifest=sm_res)
+                st = build_ppt(ws_dir, paths, ppt_cfg=manifest["ppt"], stage_manifest=sm_res, submission_mode=sub_mode)
             elif name == "typst":
                 st = build_typst(ws_dir, paths, report_cfg=manifest["report"], ppt_cfg=manifest["ppt"], stage_manifest=sm_res)
             elif name == "deliverables":
@@ -371,9 +379,12 @@ def cmd_build(args: argparse.Namespace) -> int:
                     if commit.transaction_state is not None:
                         tx_state = commit.transaction_state.value
                     if st["status"] not in (Status.FAIL.value, Status.CONFLICT.value):
-                        # P1-05: re-verify input snapshot before committing deliverables/manifest.
+                        # P1-05 + P0-03: re-verify input snapshot and frozen output hashes before commit.
                         after_snapshot = collect_src_hashes(ws_dir, paths, exclude_auto_synced=True)
-                        conflict_st = detect_snapshot_conflict_stage(before_snapshot, after_snapshot)
+                        conflict_st = (
+                            detect_snapshot_conflict_stage(before_snapshot, after_snapshot)
+                            or detect_output_conflict_stage(ws_dir, commit.producer_frozen_hashes, phase="pre_commit")
+                        )
                         if conflict_st is not None:
                             cleanup_commit_staging(commit, ws_dir)
                             tx_state = TransactionState.ABORTED.value
@@ -403,7 +414,11 @@ def cmd_build(args: argparse.Namespace) -> int:
 
         if ok and args.only != "all" and args.only != "deliverables":
             after_snapshot = collect_src_hashes(ws_dir, paths, exclude_auto_synced=True)
-            conflict_st = detect_snapshot_conflict_stage(before_snapshot, after_snapshot)
+            frozen_single = (stages[0].get("details") or {}).get("produced_hashes")
+            conflict_st = (
+                detect_snapshot_conflict_stage(before_snapshot, after_snapshot)
+                or detect_output_conflict_stage(ws_dir, frozen_single, phase="pre_manifest_merge")
+            )
             if conflict_st is not None:
                 stages.append(conflict_st)
                 failed_stages = [conflict_st["stage"]]
@@ -423,9 +438,13 @@ def cmd_build(args: argparse.Namespace) -> int:
         if ok:
             record_build_state(ws_dir, ok=True, build_id=build_id, only=args.only)
         else:
-            err_note = ""
-            if any((s.get("details") or {}).get("reason") == "SOURCE_CHANGED_DURING_BUILD" for s in stages):
-                err_note = "SOURCE_CHANGED_DURING_BUILD"
+            err_note = next(
+                (
+                    r for r in ("OUTPUT_CHANGED_DURING_BUILD", "SOURCE_CHANGED_DURING_BUILD")
+                    if any((s.get("details") or {}).get("reason") == r for s in stages)
+                ),
+                "",
+            )
             record_build_state(ws_dir, ok=False, build_id=build_id, only=args.only, failed_stages=failed_stages, error=err_note)
 
         return _finish_build(
@@ -471,7 +490,8 @@ def cmd_check(args: argparse.Namespace) -> int:
     oracle_stage = check_oracle(ws_dir, paths, strict=strict, profile=profile)
     ppt_stage = check_ppt(
         ws_dir, paths, manifest["ppt"], strict=strict, profile=profile,
-        anonymous=anonymous, submission_mode=submission_mode, config=cfg,
+        anonymous=anonymous, submission_mode=submission_mode,
+        submission_info=manifest.get("submission"), config=cfg,
     )
     freshness_stage = check_freshness(ws_dir, paths, config=cfg)
     integrity_stage = check_artifact_integrity_stage(ws_dir, paths, profile=profile, strict=strict)
@@ -481,7 +501,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         stages.append(
             check_release_completeness(
                 ws_dir, paths, manifest_res, qa_stage,
-                anonymous=anonymous, submission_mode=submission_mode, config=cfg,
+                anonymous=anonymous, submission_mode=submission_mode,
+                submission_info=manifest.get("submission"), config=cfg,
             )
         )
 
