@@ -376,6 +376,61 @@ class TestPracticumWorkspace(unittest.TestCase):
                 if f.is_file() and f.name != ".practicum-managed":
                     self.assertNotIn(f.suffix.lower(), {".json", ".typ", ".svg", ".tmp"})
 
+    def test_report_assets_staleness_detection_and_auto_sync(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="practicum_assets_sync_") as tmp:
+            ws = Path(tmp) / "ws"
+            res = _run("init", "--title", "玩具进销存管理系统", "--out", str(ws), "--with-sample", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+            # First build diagrams + report
+            b1 = _run("build", "--dir", str(ws), "--only", "diagrams", "--json")
+            self.assertEqual(b1.returncode, 0, b1.stderr or b1.stdout)
+            tfd_src = next((ws / "diagrams" / "tfd").glob("tfd_*.svg"))
+            dfd_src = ws / "diagrams" / "dfd" / "dfd_l0.svg"
+            er_src = ws / "diagrams" / "er" / "er_global.svg"
+            self.assertTrue(tfd_src.is_file())
+            self.assertTrue(dfd_src.is_file())
+            self.assertTrue(er_src.is_file())
+
+            # Seed report/assets with stale short-name TFD and exact-name DFD/ER SVGs
+            assets = ws / "report" / "assets"
+            assets.mkdir(parents=True, exist_ok=True)
+            tfd_short = assets / f"{'_'.join(tfd_src.stem.split('_')[:2])}.svg"
+            tfd_short.write_text("<svg>stale-tfd</svg>", encoding="utf-8")
+            (assets / "dfd_l0.svg").write_text("<svg>stale-dfd</svg>", encoding="utf-8")
+            (assets / "er_global.svg").write_text("<svg>stale-er</svg>", encoding="utf-8")
+
+            # Check must detect STALE and fail in --strict mode
+            chk_stale = _run("check", "--dir", str(ws), "--strict", "--json")
+            self.assertNotEqual(chk_stale.returncode, 0)
+            chk_data = json.loads(chk_stale.stdout)
+            fresh = next(s for s in chk_data["stages"] if s["stage"] == "freshness")
+            self.assertEqual(fresh["status"], "STALE")
+            stale_assets = (fresh.get("details") or {}).get("stale_assets") or []
+            self.assertEqual(len(stale_assets), 3)
+
+            # Build typst stage (or full build) must auto-sync report/assets/
+            b2 = _run("build", "--dir", str(ws), "--only", "typst", "--json")
+            self.assertEqual(b2.returncode, 0, b2.stderr or b2.stdout)
+            self.assertEqual(tfd_short.read_bytes(), tfd_src.read_bytes())
+            self.assertEqual((assets / "dfd_l0.svg").read_bytes(), dfd_src.read_bytes())
+            self.assertEqual((assets / "er_global.svg").read_bytes(), er_src.read_bytes())
+
+            # Full build writes synced report/assets/*.svg hashes into build_manifest.json
+            b3 = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+            self.assertEqual(b3.returncode, 0, b3.stderr or b3.stdout)
+            bm = json.loads((ws / "build_manifest.json").read_text(encoding="utf-8"))
+            dist_paths = {d["path"] for d in bm.get("dist_files") or []}
+            self.assertIn(f"report/assets/{tfd_short.name}", dist_paths)
+            self.assertIn("report/assets/dfd_l0.svg", dist_paths)
+            self.assertIn("report/assets/er_global.svg", dist_paths)
+
+            # Freshness is now PASS
+            chk_ok = _run("check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+            chk_ok_data = json.loads(chk_ok.stdout)
+            fresh_ok = next(s for s in chk_ok_data["stages"] if s["stage"] == "freshness")
+            self.assertEqual(fresh_ok["status"], "PASS", fresh_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

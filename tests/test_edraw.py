@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import unittest
 import xml.etree.ElementTree as ET
@@ -514,6 +515,47 @@ class TestEdrawRound2Fixes(unittest.TestCase):
                             _segment_hits_rect_any(p0, p1, box, pad=1.0),
                             f"{spec['page_name']}: card '{e.begin_label}' on {e.from_uid}-{e.to_uid} clipped by {o.from_uid}-{o.to_uid}",
                         )
+
+    def test_dfd_single_occurrence_store_not_marked_duplicate(self) -> None:
+        spec = {
+            "page_name": "第二层数据流程图（1层图）",
+            "title": "Single vs Duplicate Store Test",
+            "boundary": {"id": "P0", "name": "系统"},
+            "externals": [{"id": "E1", "name": "用户", "side": "left"}],
+            "processes": [
+                {"id": "P1", "name": "登记"},
+                {"id": "P2", "name": "汇总"},
+            ],
+            "stores": [
+                {"id": "S1", "name": "共享档案"},
+                {"id": "S10", "name": "唯一汇总"},
+            ],
+            "flows": [
+                {"id": "F1", "from": "E1", "to": "P1", "label": "录入"},
+                {"id": "F2", "from": "P1", "to": "S1", "label": "写入档案"},
+                {"id": "F3", "from": "S1", "to": "P2", "label": "读取档案"},
+                {"id": "F4", "from": "P2", "to": "S10", "label": "写入汇总"},
+                {"id": "F5", "from": "S10", "to": "P2", "label": "读取汇总"},
+            ],
+        }
+        page = build_dfd_page(spec)
+        self.assertEqual(page.errors, [])
+        stores = [n for n in page.nodes if n.kind == "dfd_store"]
+        s10_nodes = [n for n in stores if n.code == "S10"]
+        s1_nodes = [n for n in stores if n.code == "S1"]
+        self.assertEqual(len(s10_nodes), 1)
+        self.assertFalse(s10_nodes[0].is_duplicate)
+        self.assertGreaterEqual(len(s1_nodes), 2)
+        self.assertTrue(all(n.is_duplicate for n in s1_nodes))
+
+        svg = build_svg(page)
+        s10_block = re.search(r'<g data-uid="S10" data-kind="dfd_store">(.*?)</g>', svg, re.S)
+        self.assertIsNotNone(s10_block)
+        self.assertNotIn("#FDE68A", s10_block.group(1))
+        for n in s1_nodes:
+            blk = re.search(rf'<g data-uid="{re.escape(n.uid)}" data-kind="dfd_store">(.*?)</g>', svg, re.S)
+            self.assertIsNotNone(blk)
+            self.assertIn("#FDE68A", blk.group(1))
 
 
 if __name__ == "__main__":

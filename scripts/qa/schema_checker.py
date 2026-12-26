@@ -303,10 +303,171 @@ def _check_nullable_contradictions(rel_by_name: dict[str, dict[str, Any]], issue
                 )
 
 
+_IN_CLAUSE_RE = re.compile(r"\bIN\s*\(([^()]*)\)", re.IGNORECASE)
+_QUOTED_STR_RE = re.compile(r"'([^']*)'")
+_NUMERIC_OR_DATE_LIT_RE = re.compile(r"^\d+(?:[.\-:/]\d+)*$")
+_CHECK_CLAUSE_RE = re.compile(r"\bCHECK\s*\(", re.IGNORECASE)
+_CREATE_TABLE_RE = re.compile(r"\bCREATE\s+TABLE\s+(?:\"?\w+\"?\.)?\"?([A-Za-z_]\w*)\"?\s*\(", re.IGNORECASE)
+_SIMPLE_COL_IN_RE = re.compile(r"^\s*\"?([A-Za-z_]\w*)\"?\s+IN\s*\(([^()]*)\)\s*$", re.IGNORECASE)
+
+
+def _strip_sql_comments(sql: str) -> str:
+    sql = re.sub(r"/\*.*?\*/", " ", sql, flags=re.S)
+    sql = re.sub(r"--[^\n]*", " ", sql)
+    return sql
+
+
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
+    depth = 0
+    in_str = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            if in_str and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            in_str = not in_str
+        elif not in_str:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[open_idx + 1 : i], i
+        i += 1
+    return text[open_idx + 1 :], n - 1
+
+
+def _extract_sql_col_in_checks(sql_schema_path: Path | None) -> dict[tuple[str, str], set[str]]:
+    """Parse simple CHECK (col IN ('...')) enums from 01_schema.sql keyed by (TABLE_UPPER, COL_UPPER)."""
+    result: dict[tuple[str, str], set[str]] = {}
+    if sql_schema_path is None or not sql_schema_path.is_file():
+        return result
+    try:
+        raw = sql_schema_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return result
+    cleaned = _strip_sql_comments(raw)
+    for m in _CREATE_TABLE_RE.finditer(cleaned):
+        tname = m.group(1).upper()
+        body, _ = _extract_balanced_parens(cleaned, m.end() - 1)
+        for cm in _CHECK_CLAUSE_RE.finditer(body):
+            expr, _ = _extract_balanced_parens(body, cm.end() - 1)
+            sm = _SIMPLE_COL_IN_RE.match(expr)
+            if not sm:
+                continue
+            cname = sm.group(1).upper()
+            lits = {q.strip() for q in _QUOTED_STR_RE.findall(sm.group(2)) if q.strip()}
+            if lits:
+                result[(tname, cname)] = lits
+    return result
+
+
+def _enum_literals(text: str) -> set[str]:
+    return {
+        q.strip()
+        for q in _QUOTED_STR_RE.findall(text)
+        if q.strip() and not _NUMERIC_OR_DATE_LIT_RE.match(q.strip())
+    }
+
+
+def _iter_relation_column_metas(rel: dict[str, Any]) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for list_key in ("columns", "column_meta", "attributes_meta", "column_defs"):
+        raw_list = rel.get(list_key)
+        if isinstance(raw_list, list):
+            candidates.extend(item for item in raw_list if isinstance(item, dict))
+        elif isinstance(raw_list, dict):
+            for cname, meta in raw_list.items():
+                if isinstance(meta, dict):
+                    entry = dict(meta)
+                    entry.setdefault("name", cname)
+                    candidates.append(entry)
+    for attr in rel.get("attributes") or []:
+        if isinstance(attr, dict):
+            candidates.append(attr)
+    return candidates
+
+
+def _check_check_contradictions(
+    rel_by_name: dict[str, dict[str, Any]],
+    issues: list[Issue],
+    sql_schema_path: Path | None = None,
+) -> None:
+    """REL-CHECK-CONTRADICTION / REL-SQL-CHECK-MISMATCH: catch stale column-level `check` specs."""
+    sql_in_map = _extract_sql_col_in_checks(sql_schema_path)
+    for name, rel in rel_by_name.items():
+        tname_up = name.upper()
+        for meta in _iter_relation_column_metas(rel):
+            col = str(meta.get("name") or meta.get("column") or "").strip()
+            if not col:
+                continue
+            chk_raw = str(meta.get("check") or "").strip()
+            if not chk_raw:
+                continue
+            cons_raw = meta.get("constraints") or meta.get("constraint") or ""
+            cons_str = " ".join(str(x) for x in cons_raw) if isinstance(cons_raw, list) else str(cons_raw).strip()
+
+            # 1. Compare column `check` vs sibling `constraints` inside relations.json
+            if cons_str and re.search(r"\bCHECK\b", cons_str, re.IGNORECASE):
+                chk_has_or = bool(re.search(r"\bOR\b", chk_raw, re.IGNORECASE))
+                cons_has_or = bool(re.search(r"\bOR\b", cons_str, re.IGNORECASE))
+                chk_in = _IN_CLAUSE_RE.search(chk_raw)
+                cons_in = _IN_CLAUSE_RE.search(cons_str)
+                if chk_in and cons_in and not chk_has_or and not cons_has_or:
+                    chk_set = _enum_literals(chk_in.group(1))
+                    cons_set = _enum_literals(cons_in.group(1))
+                    if chk_set and cons_set and chk_set != cons_set:
+                        issues.append(
+                            Issue(
+                                "error",
+                                "REL-CHECK-CONTRADICTION",
+                                f"Relation '{name}' column '{col}' check enum {sorted(chk_set)} conflicts with constraints {sorted(cons_set)}",
+                                f"{name}.{col}",
+                            )
+                        )
+                        continue
+                # Catch stale quoted enum tokens in compound check expressions (e.g. '退款' left behind)
+                chk_lits = _enum_literals(chk_raw)
+                if chk_lits:
+                    cons_chk_match = _CHECK_CLAUSE_RE.search(cons_str)
+                    if cons_chk_match:
+                        cons_chk_body, _ = _extract_balanced_parens(cons_str, cons_chk_match.end() - 1)
+                        missing_in_cons = sorted(tok for tok in chk_lits if tok not in cons_chk_body)
+                        if missing_in_cons:
+                            issues.append(
+                                Issue(
+                                    "error",
+                                    "REL-CHECK-CONTRADICTION",
+                                    f"Relation '{name}' column '{col}' check references token(s) {missing_in_cons} absent from constraints CHECK ({cons_chk_body})",
+                                    f"{name}.{col}",
+                                )
+                            )
+
+            # 2. Compare simple `col IN (...)` against 01_schema.sql CHECK (col IN (...))
+            sql_lits = sql_in_map.get((tname_up, col.upper()))
+            if sql_lits:
+                sm = _SIMPLE_COL_IN_RE.match(chk_raw)
+                if sm and sm.group(1).upper() == col.upper():
+                    chk_set = _enum_literals(sm.group(2))
+                    if chk_set and chk_set != sql_lits:
+                        issues.append(
+                            Issue(
+                                "error",
+                                "REL-SQL-CHECK-MISMATCH",
+                                f"Relation '{name}' column '{col}' check enum {sorted(chk_set)} conflicts with 01_schema.sql {sorted(sql_lits)}",
+                                f"{name}.{col}",
+                            )
+                        )
+
+
 def check_er_and_relations(
     er_path: Path | None,
     relations_path: Path | None,
     *,
+    sql_schema_path: Path | None = None,
     max_lr: int = 14,
     max_ck_steps: int = 10000,
     max_2nf_checks: int = 20000,
@@ -400,6 +561,7 @@ def check_er_and_relations(
 
     # Second pass: FD closure, candidate keys, 2NF & 3NF checks
     _check_nullable_contradictions(rel_by_name, summary.issues)
+    _check_check_contradictions(rel_by_name, summary.issues, sql_schema_path=sql_schema_path)
     for name, rel in rel_by_name.items():
         attrs = [str(a).strip() for a in rel.get("attributes", []) if str(a).strip()]
         universe = frozenset(attrs)

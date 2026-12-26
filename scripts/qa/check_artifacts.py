@@ -189,7 +189,15 @@ def run_qa(
     if er_file or relations_file:
         er_p = Path(er_file).expanduser() if er_file else None
         rel_p = Path(relations_file).expanduser() if relations_file else None
-        schema_summary = check_er_and_relations(er_p, rel_p)
+        sql_schema_p: Path | None = None
+        if sql_dir:
+            sd = Path(sql_dir).expanduser()
+            if sd.is_dir():
+                for cand in (sd / "01_schema.sql", sd / "UTF8" / "01_schema.sql"):
+                    if cand.is_file():
+                        sql_schema_p = cand
+                        break
+        schema_summary = check_er_and_relations(er_p, rel_p, sql_schema_path=sql_schema_p)
         all_issues.extend(schema_summary.issues)
         if validate_schemas:
             if er_p is not None:

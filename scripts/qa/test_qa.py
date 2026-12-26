@@ -1189,6 +1189,70 @@ class TestCrossArtifactConsistencyT15(unittest.TestCase):
                 },
             )
 
+    def test_relations_check_vs_constraints_and_sql_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            rel_path = tdir / "relations.json"
+            rel_path.write_text(
+                json.dumps(
+                    {
+                        "relations": [
+                            {
+                                "name": "TRANS_LOG",
+                                "attributes": ["LogNo", "TransType", "TransAmount"],
+                                "primary_key": ["LogNo"],
+                                "functional_dependencies": [{"lhs": ["LogNo"], "rhs": ["TransType", "TransAmount"]}],
+                                "columns": [
+                                    {"name": "LogNo", "constraints": "NOT NULL, PK"},
+                                    {
+                                        "name": "TransType",
+                                        "check": "TransType IN ('办卡','退款')",
+                                        "constraints": "NOT NULL, CHECK IN ('办卡','退费入卡','退卡退现')",
+                                    },
+                                    {
+                                        "name": "TransAmount",
+                                        "check": "(TransType IN ('办卡') AND TransAmount > 0) OR (TransType IN ('退款') AND TransAmount < 0)",
+                                        "constraints": "NOT NULL, CHECK (办卡>0；退卡退现<0)",
+                                    },
+                                ],
+                            },
+                            {
+                                "name": "VISITOR_TRIAL",
+                                "attributes": ["TrialNo", "PayMethod"],
+                                "primary_key": ["TrialNo"],
+                                "functional_dependencies": [{"lhs": ["TrialNo"], "rhs": ["PayMethod"]}],
+                                "columns": [
+                                    {"name": "TrialNo", "constraints": "NOT NULL, PK"},
+                                    {
+                                        "name": "PayMethod",
+                                        "check": "PayMethod IN ('储值','微信','现金')",
+                                    },
+                                ],
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            sql_schema = tdir / "01_schema.sql"
+            sql_schema.write_text(
+                """
+                CREATE TABLE VISITOR_TRIAL (
+                    TrialNo   VARCHAR2(16) NOT NULL,
+                    PayMethod VARCHAR2(10) NOT NULL,
+                    CONSTRAINT pk_vt PRIMARY KEY (TrialNo),
+                    CONSTRAINT ck_vt_pm CHECK (PayMethod IN ('微信','现金'))
+                );
+                """,
+                encoding="utf-8",
+            )
+            summary = check_er_and_relations(None, rel_path, sql_schema_path=sql_schema)
+            codes_ctx = {(i.code, i.context) for i in summary.issues}
+            self.assertIn(("REL-CHECK-CONTRADICTION", "TRANS_LOG.TransType"), codes_ctx)
+            self.assertIn(("REL-CHECK-CONTRADICTION", "TRANS_LOG.TransAmount"), codes_ctx)
+            self.assertIn(("REL-SQL-CHECK-MISMATCH", "VISITOR_TRIAL.PayMethod"), codes_ctx)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

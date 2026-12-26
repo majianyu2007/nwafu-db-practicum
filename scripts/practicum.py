@@ -1516,16 +1516,88 @@ def _build_ppt(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
     )
 
 
+def _discover_asset_svg_mappings(ws_dir: Path, paths: dict[str, str]) -> list[tuple[Path, Path]]:
+    """Map existing report/assets/*.svg files to their canonical diagrams/{tfd,dfd,er}/*.svg sources.
+
+    Supports exact filenames (e.g. dfd_l0.svg, er_global.svg) and canonical short-name prefixes
+    (e.g. tfd_01.svg <-> tfd_01_card_visitor.svg).
+    """
+    ws_root = ws_dir.resolve()
+    assets_dir = (ws_root / paths["report_dir"]) / "assets"
+    if not assets_dir.is_dir():
+        return []
+
+    diag_root = ws_root / paths["diagrams_dir"]
+    by_name: dict[str, Path] = {}
+    by_mode: dict[str, list[Path]] = {"tfd": [], "dfd": [], "er": []}
+    for mode in ("tfd", "dfd", "er"):
+        mdir = diag_root / mode
+        if not mdir.is_dir():
+            continue
+        for p in sorted(mdir.glob("*.svg")):
+            if p.is_file():
+                by_name[p.name] = p
+                by_mode[mode].append(p)
+
+    if not by_name:
+        return []
+
+    mappings: list[tuple[Path, Path]] = []
+    for asset_svg in sorted(assets_dir.glob("*.svg")):
+        if not asset_svg.is_file():
+            continue
+        if asset_svg.name in by_name:
+            mappings.append((by_name[asset_svg.name], asset_svg))
+            continue
+        stem = asset_svg.stem
+        mode_hint = stem.split("_", 1)[0].lower()
+        pool = by_mode.get(mode_hint) if mode_hint in by_mode and by_mode[mode_hint] else list(by_name.values())
+        cands = [p for p in pool if p.stem.startswith(stem + "_")]
+        if len(cands) == 1:
+            mappings.append((cands[0], asset_svg))
+    return mappings
+
+
+def _sync_report_assets(ws_dir: Path, paths: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Copy fresh diagrams/{tfd,dfd,er}/*.svg files into report/assets/.
+
+    Returns (all_mapped_rel_paths, updated_rel_paths).
+    """
+    ws_root = ws_dir.resolve()
+    all_mapped: list[str] = []
+    updated: list[str] = []
+    for src, dst in _discover_asset_svg_mappings(ws_root, paths):
+        rel = dst.resolve().relative_to(ws_root).as_posix()
+        all_mapped.append(rel)
+        if _sha256_file(src) != _sha256_file(dst):
+            shutil.copy2(src, dst)
+            updated.append(rel)
+    return sorted(dict.fromkeys(all_mapped)), sorted(dict.fromkeys(updated))
+
+
 def _build_typst(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
+    mapped_assets, updated_assets = _sync_report_assets(ws_dir, paths)
     typ_files = _list_top_typ_files(ws_dir / paths["report_dir"]) + _list_top_typ_files(ws_dir / paths["ppt_dir"])
     if not typ_files:
+        if updated_assets:
+            return _stage_result(
+                "typst",
+                "PASS",
+                f"Synced {len(updated_assets)} SVG asset(s) to report/assets/ (no top-level .typ documents)",
+                details={"emitted": mapped_assets, "synced_assets": updated_assets},
+            )
         return _stage_result("typst", "SKIPPED", f"No top-level .typ documents in {paths['report_dir']}/ or {paths['ppt_dir']}/")
 
     typst_bin = _find_typst_bin()
     if not typst_bin:
-        return _stage_result("typst", "SKIPPED", "typst CLI not found on PATH")
+        return _stage_result(
+            "typst",
+            "SKIPPED",
+            "typst CLI not found on PATH",
+            details={"emitted": mapped_assets, "synced_assets": updated_assets} if mapped_assets else None,
+        )
 
-    emitted: list[str] = []
+    emitted: list[str] = list(mapped_assets)
     errors: list[str] = []
     compiled = 0
 
@@ -1543,19 +1615,21 @@ def _build_typst(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             emitted.extend(changed if changed else [str(pdf_file.relative_to(ws_dir).as_posix())])
 
     emitted = sorted(dict.fromkeys(emitted))
+    sync_note = f", synced {len(updated_assets)}/{len(mapped_assets)} asset SVG(s)" if mapped_assets else ""
+    details = {"emitted": emitted, "synced_assets": updated_assets}
     if errors:
         return _stage_result(
             "typst",
             "FAIL",
-            f"{len(errors)}/{len(typ_files)} Typst doc(s) failed ({compiled} ok)",
-            details={"emitted": emitted},
+            f"{len(errors)}/{len(typ_files)} Typst doc(s) failed ({compiled} ok{sync_note})",
+            details=details,
             output="\n".join(errors),
         )
     return _stage_result(
         "typst",
         "PASS",
-        f"Compiled {compiled} Typst doc(s) (--root .) -> {len(emitted)} PDF(s)",
-        details={"emitted": emitted},
+        f"Compiled {compiled} Typst doc(s) (--root .{sync_note}) -> {len(emitted)} file(s)",
+        details=details,
     )
 
 
@@ -1974,7 +2048,18 @@ def _check_freshness(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
     if bm_res.status in ("EMPTY", "INVALID"):
         return _stage_result("freshness", "FAIL", f"Corrupt {BUILD_MANIFEST_NAME}", output=bm_res.format_error())
     if bm_res.status == "MISSING":
-        # No build manifest yet: check whether SQL dist exists without manifest or differs
+        # No build manifest yet: check whether SQL dist exists without manifest or differs, or report/assets stale
+        stale_assets_nomf: list[str] = []
+        for src_svg, dst_asset in _discover_asset_svg_mappings(ws_root, paths):
+            if _sha256_file(src_svg) != _sha256_file(dst_asset):
+                src_rel = src_svg.resolve().relative_to(ws_root).as_posix()
+                dst_rel = dst_asset.resolve().relative_to(ws_root).as_posix()
+                stale_assets_nomf.append(f"{dst_rel} != {src_rel}")
+        if stale_assets_nomf:
+            stale_reasons.append(
+                f"report/assets SVG(s) out of sync with diagrams/: {', '.join(stale_assets_nomf[:8])}"
+                + (f" (+{len(stale_assets_nomf) - 8} more)" if len(stale_assets_nomf) > 8 else "")
+            )
         if cur_sql_hashes and sql_dist.is_dir() and any(sql_dist.rglob("*.sql")):
             if sql_manifest_path.is_file():
                 sres = load_json_strict(sql_manifest_path)
@@ -1989,6 +2074,7 @@ def _check_freshness(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
                 "freshness",
                 "STALE",
                 "Build outputs are stale; re-run build",
+                details={"stale_assets": stale_assets_nomf} if stale_assets_nomf else None,
                 output="\n".join(stale_reasons),
             )
         return _stage_result("freshness", "SKIPPED", f"No {BUILD_MANIFEST_NAME} yet (run build first)")
@@ -2027,12 +2113,29 @@ def _check_freshness(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             if isinstance(rec_sql, dict) and rec_sql != cur_sql_hashes:
                 stale_reasons.append("sql/src hashes differ from sql/dist/sql_manifest.json")
 
+    stale_assets: list[str] = []
+    for src_svg, dst_asset in _discover_asset_svg_mappings(ws_root, paths):
+        if _sha256_file(src_svg) != _sha256_file(dst_asset):
+            src_rel = src_svg.resolve().relative_to(ws_root).as_posix()
+            dst_rel = dst_asset.resolve().relative_to(ws_root).as_posix()
+            stale_assets.append(f"{dst_rel} != {src_rel}")
+    if stale_assets:
+        stale_reasons.append(
+            f"report/assets SVG(s) out of sync with diagrams/: {', '.join(stale_assets[:8])}"
+            + (f" (+{len(stale_assets) - 8} more)" if len(stale_assets) > 8 else "")
+        )
+
     if stale_reasons:
         return _stage_result(
             "freshness",
             "STALE",
-            f"Build artifacts are STALE ({len(changed)} modified, {len(added)} added, {len(removed)} removed)",
-            details={"modified": sorted(changed), "added": sorted(added), "removed": sorted(removed)},
+            f"Build artifacts are STALE ({len(changed)} modified, {len(added)} added, {len(removed)} removed, {len(stale_assets)} stale asset SVG(s))",
+            details={
+                "modified": sorted(changed),
+                "added": sorted(added),
+                "removed": sorted(removed),
+                "stale_assets": stale_assets,
+            },
             output="\n".join(stale_reasons),
         )
 

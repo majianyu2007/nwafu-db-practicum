@@ -521,13 +521,13 @@ def _expand_duplicate_stores(
                 orig_id_by_uid[dup_uid] = sid
                 dup_uid_map[(sid, pid)] = dup_uid
 
-    # Mark ALL occurrences (including the primary) of any store appearing > 1 time on this page
+    # Mark ALL occurrences (including the primary) of any store appearing >= 2 times on this page;
+    # single-occurrence stores must NEVER be flagged as duplicates (|| / yellow marker bar).
     store_counts: dict[str, int] = defaultdict(int)
     for sc in expanded_stores:
         store_counts[str(sc["_code"])] += 1
     for sc in expanded_stores:
-        if store_counts[str(sc["_code"])] > 1:
-            sc["_dup"] = True
+        sc["_dup"] = store_counts[str(sc["_code"])] >= 2
 
     rewritten_flows: list[dict[str, Any]] = []
     for f in flows:
@@ -2395,10 +2395,14 @@ def build_dfd_page(
         inside_boundary_uids.add(uid)
         next_id += 1
 
+    page_store_counts: dict[str, int] = defaultdict(int)
+    for it in store_specs:
+        page_store_counts[str(it["_code"])] += 1
+
     for it in store_specs:
         uid = str(it["_uid"])
         code = str(it["_code"])
-        is_dup = bool(it["_dup"])
+        is_dup = bool(it["_dup"]) and page_store_counts[code] >= 2
         name = str(it.get("name", code)).strip()
         w, h = _size_store(code, name, is_duplicate=is_dup)
         nodes_by_uid[uid] = NodeShape(
