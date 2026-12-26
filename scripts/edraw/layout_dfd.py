@@ -901,12 +901,12 @@ def _layout_row_oriented_dfd(
                 default=0.0,
             )
         else:
-            # Single-column stack right beside process
+            # Single-column stack right beside process (compact heights to avoid tall empty process boxes)
             y_cursor = 0.0
             for i, su in enumerate(rst):
                 fls = ps_flows_by_store[su]
                 k = len(fls)
-                sh = 34.0 if k <= 1 else (48.0 if k == 2 else 20.0 + k * 18.0)
+                sh = 30.0 if k <= 1 else (42.0 if k == 2 else 18.0 + k * 16.0)
                 cy = y_cursor + sh * 0.5
                 nodes_by_uid[su].height = sh
                 store_local_y[su] = cy
@@ -914,16 +914,16 @@ def _layout_row_oriented_dfd(
                 if k == 1:
                     offs = [0.0]
                 elif k == 2:
-                    offs = [-9.0, 9.0]
+                    offs = [-8.5, 8.5]
                 else:
-                    span = sh - 18.0
+                    span = sh - 16.0
                     offs = [-span * 0.5 + span * j / (k - 1) for j in range(k)]
                 for f, off in zip(fls, offs):
                     store_flow_y.append((su, f, cy + off))
                 y_cursor += sh
                 if i + 1 < len(rst):
                     next_k = len(ps_flows_by_store[rst[i + 1]])
-                    y_cursor += 22.0 if (k >= 2 or next_k >= 2) else 14.0
+                    y_cursor += 16.0 if (k >= 2 or next_k >= 2) else 10.0
             cluster_top = 0.0
             cluster_bottom = y_cursor
 
@@ -931,24 +931,24 @@ def _layout_row_oriented_dfd(
         right_exit_ys: list[tuple[dict[str, Any], float]] = []
         right_bottom = cluster_bottom
         if r_ext_fls:
-            last_st_pad = 32.0 if (rst and len(ps_flows_by_store[rst[-1]]) >= 2) else 22.0
+            last_st_pad = 28.0 if (rst and len(ps_flows_by_store[rst[-1]]) >= 2) else 20.0
             exit_start = (cluster_bottom + last_st_pad) if rst else 20.0
             for k, f in enumerate(r_ext_fls):
-                right_exit_ys.append((f, exit_start + k * 24.0))
-            right_bottom = exit_start + (len(r_ext_fls) - 1) * 24.0 + 14.0
+                right_exit_ys.append((f, exit_start + k * 23.0))
+            right_bottom = exit_start + (len(r_ext_fls) - 1) * 23.0 + 12.0
 
-        # Ensure process box is tall enough for header + left ports + right ports
+        # Ensure process box is tall enough for header + left ports + right ports (without giant empty blue bands)
         right_arrow_ys = [y for _, _, y in store_flow_y] + [y for _, y in right_exit_ys]
-        left_min_h = max(62.0, len(l_ext_fls) * 24.0 + 28.0)
+        left_min_h = max(60.0, len(l_ext_fls) * 23.0 + 26.0)
         if right_arrow_ys:
             ry_min = min(right_arrow_ys)
             ry_max = max(right_arrow_ys)
-            right_span_h = (ry_max - ry_min) + 46.0
-            proc_h = max(left_min_h, right_span_h, 66.0)
-            band_h = max(23.0, min(28.0, proc_h * 0.28))
-            proc_top = min(ry_min - band_h - 10.0, (ry_min + ry_max) * 0.5 - proc_h * 0.5)
-            if proc_top + proc_h < ry_max + 12.0:
-                proc_h = (ry_max + 12.0) - proc_top
+            right_span_h = (ry_max - ry_min) + 34.0
+            proc_h = max(left_min_h, right_span_h, 64.0)
+            band_h = max(22.0, min(26.0, proc_h * 0.28))
+            proc_top = min(ry_min - band_h - 6.0, (ry_min + ry_max) * 0.5 - proc_h * 0.5)
+            if proc_top + proc_h < ry_max + 8.0:
+                proc_h = (ry_max + 8.0) - proc_top
         else:
             proc_h = max(left_min_h, 64.0)
             proc_top = -proc_h * 0.5 + 22.0
@@ -1109,9 +1109,9 @@ def _layout_row_oriented_dfd(
             nodes_by_uid[eid].x = lx
 
     right_track_bundle_w = (
-        max(96.0, right_lbl_max + 28.0)
+        44.0
         if all(right_ext_straight.get(e, False) for e in right_exts)
-        else max(100.0, sum(len(v) for v in right_flows_by_ext.values()) * 14.0 + 42.0)
+        else max(86.0, sum(len(v) for v in right_flows_by_ext.values()) * 14.0 + 36.0)
     )
     if right_exts:
         rx = b_right + right_track_bundle_w + right_ext_w * 0.5
@@ -1348,8 +1348,17 @@ def _layout_row_oriented_dfd(
                 "span": abs(py_w - ey_w),
             })
 
-    # Nest longest vertical spans on outermost (leftmost) X tracks -> minimizes crossings cleanly!
-    left_flow_items.sort(key=lambda it: (-it["span"], min(it["ey"], it["py"]), it["eid"]))
+    # Order same-direction flows monotonically so nested L-bends never cross each other:
+    # when E lies below P (ey > py), top flow gets outermost (leftmost) track;
+    # when E lies above P (ey < py), bottom flow gets outermost (leftmost) track.
+    def _left_track_key(it: dict[str, Any]) -> tuple[Any, ...]:
+        if abs(it["ey"] - it["py"]) >= 2.0 and it["ey"] > it["py"]:
+            return (0, it["py"], it["ey"], -it["span"], it["eid"])
+        if abs(it["ey"] - it["py"]) >= 2.0 and it["ey"] < it["py"]:
+            return (1, -it["py"], -it["ey"], -it["span"], it["eid"])
+        return (2, -it["span"], it["py"], it["eid"])
+
+    left_flow_items.sort(key=_left_track_key)
     bl_world = boundary_node.left if boundary_node else (proc_left_x + shift_x - left_label_lane_w)
     ext_right_world = max((nodes_by_uid[e].right for e in left_exts), default=0.0)
     track_x_start = ext_right_world + 32.0
@@ -1515,8 +1524,8 @@ def _route_orthogonal_reserved(
     bx, by = src.cpoint_world(from_cp)
     ex, ey = dst.cpoint_world(to_cp)
 
-    src_inner = (src.left + 1.0, src.top + 1.0, src.right - 1.0, src.bottom - 1.0)
-    dst_inner = (dst.left + 1.0, dst.top + 1.0, dst.right - 1.0, dst.bottom - 1.0)
+    src_inner = (src.left - 0.5, src.top - 0.5, src.right + 0.5, src.bottom + 0.5)
+    dst_inner = (dst.left - 0.5, dst.top - 0.5, dst.right + 0.5, dst.bottom + 0.5)
 
     def _side_dir(side: str) -> tuple[float, float]:
         return {"left": (-1.0, 0.0), "right": (1.0, 0.0), "top": (0.0, -1.0), "bottom": (0.0, 1.0)}.get(side, (1.0, 0.0))
@@ -1528,7 +1537,9 @@ def _route_orthogonal_reserved(
         for ln in (22.0, 15.0, 10.0, 6.0):
             cand = (pt[0] + dxy[0] * ln, pt[1] + dxy[1] * ln)
             if not any(_segment_hits_box(pt, cand, ob) for ob in other_boxes + extra_hard):
-                if not _segment_hits_box(pt, cand, own_box):
+                # Check midpoint stays outside own box
+                mid = ((pt[0] + cand[0]) * 0.5, (pt[1] + cand[1]) * 0.5)
+                if not (own_box[0] < mid[0] < own_box[2] and own_box[1] < mid[1] < own_box[3]):
                     return cand
         return (pt[0] + dxy[0] * 10.0, pt[1] + dxy[1] * 10.0)
 
@@ -1617,7 +1628,7 @@ def _route_orthogonal_reserved(
                     pen += 3200.0
             for vx, ylo, yhi in tracker.v_tracks:
                 if lo + 1.0 < vx < hi - 1.0 and ylo + 1.0 < y < yhi - 1.0:
-                    pen += 60.0
+                    pen += 220.0
         else:
             x = p0[0]
             lo, hi = min(p0[1], p1[1]), max(p0[1], p1[1])
@@ -1628,7 +1639,7 @@ def _route_orthogonal_reserved(
                     pen += 3200.0
             for hy, xlo, xhi in tracker.h_tracks:
                 if lo + 1.0 < hy < hi - 1.0 and xlo + 1.0 < x < xhi - 1.0:
-                    pen += 60.0
+                    pen += 220.0
         return pen
 
     def _run_astar(blocked_boxes: list[tuple[float, float, float, float]]) -> list[tuple[float, float]] | None:
@@ -1760,8 +1771,8 @@ def _layout_multi_rank_dfd(
     for pid in proc_ids:
         by_rank[ranks[pid]].append(pid)
 
-    # Pre-expand process heights for high fanout BEFORE vertical placement so sibling processes
-    # (like P5.1 and P5.2) NEVER crowd each other after layout!
+    # Pre-expand process heights based on per-side fanout (not raw total fanout)
+    # so balanced 4-5 flow hubs don't stretch into giant empty blue boxes.
     pre_fanout: dict[str, int] = defaultdict(int)
     for f in flows:
         u = str(f.get("from", "")).strip()
@@ -1773,9 +1784,10 @@ def _layout_multi_rank_dfd(
                 pre_fanout[v] += 1
     for pid in proc_ids:
         fan = pre_fanout[pid]
-        if fan >= 5:
+        if fan >= 6:
+            side_ports = max(2, (fan + 1) // 2)
             pn = nodes_by_uid[pid]
-            needed_h = max(pn.height, (fan - 1) * 24.0 + 44.0)
+            needed_h = max(pn.height, (side_ports - 1) * 24.0 + 44.0)
             if needed_h > pn.height:
                 pn.height = needed_h
                 if pn.code:
@@ -1841,7 +1853,7 @@ def _layout_multi_rank_dfd(
             n_col_stores = sum(len(stores_by_proc[pid]) for pid in col_procs)
             if not n_col_stores:
                 continue
-            if r == 0 and n_col_stores >= 4 and not left_exts:
+            if r == 0 and n_col_stores >= 3 and not left_exts:
                 for pid in col_procs:
                     left_side_stores.extend(stores_by_proc[pid])
                 continue
@@ -1964,14 +1976,14 @@ def _layout_multi_rank_dfd(
         default=120.0,
     )
     if left_exts:
-        lx = all_non_ext_left - max(210.0, left_ext_lbl_max + 86.0)
+        lx = all_non_ext_left - max(168.0, left_ext_lbl_max + 52.0)
         gap = 135.0
         y0 = center_y - (len(left_exts) - 1) * gap * 0.5
         for i, eid in enumerate(left_exts):
             nodes_by_uid[eid].x = lx
             nodes_by_uid[eid].y = y0 + i * gap
     if right_exts:
-        rx = all_non_ext_right + max(210.0, right_ext_lbl_max + 86.0)
+        rx = all_non_ext_right + max(168.0, right_ext_lbl_max + 52.0)
         gap = 135.0
         y0 = center_y - (len(right_exts) - 1) * gap * 0.5
         for i, eid in enumerate(right_exts):
@@ -1997,9 +2009,9 @@ def _layout_multi_rank_dfd(
 
     if boundary_spec and b_nodes:
         bl = min(n.left for n in b_nodes) - 66.0
-        bt = min(n.top for n in b_nodes) - 58.0
+        bt = min(n.top for n in b_nodes) - 66.0
         br = max(n.right for n in b_nodes) + 66.0
-        bb = max(n.bottom for n in b_nodes) + 52.0
+        bb = max(n.bottom for n in b_nodes) + 60.0
         b_label = (
             str(boundary_spec.get("label", "")).strip()
             if isinstance(boundary_spec, dict)
@@ -2127,7 +2139,7 @@ def _layout_multi_rank_dfd(
         from_cp = assigned_cp[(f_idx, u)]
         to_cp = assigned_cp[(f_idx, v)]
         other_boxes = [
-            (n.left - 8.0, n.top - 8.0, n.right + 8.0, n.bottom + 8.0)
+            (n.left - 18.0, n.top - 18.0, n.right + 18.0, n.bottom + 18.0)
             for n in nodes_by_uid.values()
             if n.uid not in (u, v)
         ]

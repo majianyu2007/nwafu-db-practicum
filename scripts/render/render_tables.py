@@ -66,7 +66,7 @@ DD_TABLE_DEFS: list[dict[str, Any]] = [
         ],
         "fields": ["id", "name", "meaning", "relation", "type", "length", "range"],
         "code_fields": {"id", "name", "type"},
-        "typst_columns": ("0.84fr", "1.34fr", "1.18fr", "1.18fr", "0.93fr", "0.98fr", "1.40fr"),
+        "typst_columns": ("0.82fr", "1.02fr", "1.64fr", "1.22fr", "0.90fr", "0.90fr", "1.24fr"),
         "typst_text_size": "8pt",
         "typst_inset_x": "3.5pt",
         "typst_align": ("center", "left", "left", "left", "center", "center", "left"),
@@ -112,7 +112,7 @@ DD_TABLE_DEFS: list[dict[str, Any]] = [
             "peak_volume",
         ],
         "code_fields": {"id", "source", "target"},
-        "typst_columns": ("0.75fr", "1.56fr", "1.56fr", "0.75fr", "0.75fr", "1.28fr", "0.72fr", "0.72fr"),
+        "typst_columns": ("0.74fr", "1.48fr", "1.64fr", "0.74fr", "0.74fr", "1.36fr", "0.70fr", "0.70fr"),
         "typst_text_size": "7.5pt",
         "typst_inset_x": "3pt",
         "typst_align": ("center", "left", "left", "center", "center", "left", "center", "center"),
@@ -134,7 +134,7 @@ DD_TABLE_DEFS: list[dict[str, Any]] = [
         ],
         "fields": ["id", "name", "description", "inputs", "logic", "outputs", "frequency"],
         "code_fields": {"id"},
-        "typst_columns": ("1.00fr", "1.20fr", "1.22fr", "0.96fr", "1.78fr", "0.96fr", "0.78fr"),
+        "typst_columns": ("0.98fr", "1.00fr", "1.56fr", "0.98fr", "1.68fr", "0.98fr", "0.70fr"),
         "typst_text_size": "7.8pt",
         "typst_inset_x": "3.5pt",
         "typst_align": ("center", "left", "left", "center", "left", "center", "center"),
@@ -234,6 +234,15 @@ def typst_code_inline(text: Any) -> str:
 def typst_content_cell(text: Any) -> str:
     s = _clean_text(text)
     return f"[{escape_typst_markup(s)}]"
+
+
+def typst_constraint_cell(text: Any) -> str:
+    """Keep multi-word SQL constraints like `NOT NULL` from splitting across lines."""
+    s = _clean_text(text)
+    esc = escape_typst_markup(s)
+    esc = re.sub(r"\bNOT NULL\b", "#box[NOT NULL]", esc)
+    esc = re.sub(r"\bPRIMARY KEY\b", "#box[PRIMARY KEY]", esc)
+    return f"[{esc}]"
 
 
 def escape_md_cell(text: Any) -> str:
@@ -1439,9 +1448,74 @@ def _format_fd_list(rel: dict[str, Any]) -> str:
     return "；".join(parts) if parts else "—"
 
 
-def _format_nf_note(rep: RelationReport) -> str:
+def _format_bcnf_note(rep: RelationReport, rel: dict[str, Any] | None) -> str:
+    """Produce a concise, structure-grounded BCNF rationale without verbatim repetition."""
+    pk = list(rep.primary_key or [])
+    if not pk and rel:
+        pk = [str(c).strip() for c in (rel.get("primary_key") or []) if str(c).strip()]
+    attrs = [str(a).strip() for a in ((rel or {}).get("attributes") or []) if str(a).strip()]
+    pk_set = set(pk)
+    non_pk = [a for a in attrs if a not in pk_set]
+
+    fk_cols: list[str] = []
+    fk_refs: list[tuple[str, str]] = []
+    if rel:
+        for fk in rel.get("foreign_keys") or []:
+            if not isinstance(fk, dict):
+                continue
+            cols = [str(c).strip() for c in (fk.get("columns") or []) if str(c).strip()]
+            ref_tbl = str(fk.get("ref_table") or "").strip()
+            for c in cols:
+                if c not in fk_cols:
+                    fk_cols.append(c)
+                if ref_tbl:
+                    fk_refs.append((c, ref_tbl))
+
+    uk_cols: list[str] = []
+    if rel:
+        for uk in rel.get("unique_keys") or []:
+            if isinstance(uk, list):
+                cleaned = [str(c).strip() for c in uk if str(c).strip()]
+                if cleaned and set(cleaned) != pk_set:
+                    uk_cols.append("、".join(cleaned))
+
+    # Case 1: multiple candidate keys
+    if len(rep.candidate_keys) > 1:
+        return f"全部 {len(rep.candidate_keys)} 个候选码均可唯一决定全表属性，决定因素均为超码，满足 BCNF"
+
+    # Case 2: composite primary key
+    if len(pk) >= 2:
+        pk_label = "、".join(pk)
+        if attrs and not non_pk:
+            return f"联合主键（{pk_label}）覆盖全部属性，无非主属性，满足 BCNF"
+        fk_in_pk = [c for c in pk if c in fk_cols]
+        if fk_in_pk:
+            return f"联合主键含外键（{'、'.join(fk_in_pk)}），非主属性仅依赖全码，无部分与传递依赖，满足 BCNF"
+        return f"复合主键（{pk_label}）作为唯一决定因素直接确定其余 {len(non_pk)} 个非主属性，满足 BCNF"
+
+    # Case 3: single-column primary key
+    pk_name = pk[0] if pk else "主键"
+    if fk_refs:
+        ref_tables = list(dict.fromkeys(rt for _, rt in fk_refs))
+        non_fk_non_pk = [a for a in non_pk if a not in fk_cols]
+        if len(ref_tables) == 1 and len(non_fk_non_pk) == 1:
+            return f"外键引用 {ref_tables[0]} 主键，{non_fk_non_pk[0]} 直接依赖 {pk_name}，无传递依赖，满足 BCNF"
+        if len(ref_tables) == 1 and non_fk_non_pk:
+            return f"外键引用 {ref_tables[0]} 主键，其余 {len(non_fk_non_pk)} 个业务属性直接依赖 {pk_name}，满足 BCNF"
+        return f"外键仅引用父表（{'、'.join(ref_tables)}）主键，非主属性间无传递依赖，满足 BCNF"
+
+    if uk_cols:
+        return f"单列主键 {pk_name} 直接决定全部非主属性，{'、'.join(uk_cols)} 另设唯一约束，无传递依赖，满足 BCNF"
+
+    if non_pk:
+        return f"单列主键 {pk_name} 直接决定其余 {len(non_pk)} 个非主属性，无部分与传递依赖，满足 BCNF"
+
+    return "全部函数依赖的决定因素均为超码，无部分与传递依赖，满足 BCNF"
+
+
+def _format_nf_note(rep: RelationReport, rel: dict[str, Any] | None = None) -> str:
     if rep.normal_form == "BCNF":
-        return "满足 BCNF（含 3NF），无部分依赖与传递依赖"
+        return _format_bcnf_note(rep, rel)
     if rep.normal_form == "3NF":
         detail = "；".join(rep.bcnf_notes)
         return f"满足 3NF（非 BCNF：{detail}）" if detail else "满足 3NF（非 BCNF）"
@@ -1582,7 +1656,7 @@ def render_relations_markdown(
                 escape_md_cell(_format_pk_display(rep.primary_key)),
                 escape_md_cell(_format_fd_list(rel)),
                 f"**{escape_md_cell(rep.normal_form)}**",
-                escape_md_cell(_format_nf_note(rep)),
+                escape_md_cell(_format_nf_note(rep, rel)),
             ]
         )
     lines.append(
@@ -1697,13 +1771,13 @@ def render_relations_typst(
                 [
                     typst_code_inline(col),
                     typst_code_inline(otype),
-                    typst_content_cell(constraints),
+                    typst_constraint_cell(constraints),
                     typst_content_cell(cdesc),
                 ]
             )
         chunks.append(
             _wrap_typst_figure_table(
-                columns=("1.3fr", "1.35fr", "1.9fr", "1.95fr"),
+                columns=("1.20fr", "1.26fr", "2.48fr", "1.72fr"),
                 aligns=("left", "center", "left", "left"),
                 headers=["列名", "数据类型(Oracle 19c)", "约束", "说明"],
                 rows=typ_rows,
@@ -1731,12 +1805,12 @@ def render_relations_typst(
                 typst_content_cell(_format_pk_display(rep.primary_key)),
                 typst_content_cell(_format_fd_list(rel)),
                 f"[#strong[{escape_typst_markup(rep.normal_form)}]]",
-                typst_content_cell(_format_nf_note(rep)),
+                typst_content_cell(_format_nf_note(rep, rel)),
             ]
         )
     chunks.append(
         _wrap_typst_figure_table(
-            columns=("1.40fr", "1.12fr", "0.98fr", "1.95fr", "0.82fr", "1.40fr"),
+            columns=("1.08fr", "0.92fr", "0.80fr", "1.70fr", "0.72fr", "2.45fr"),
             aligns=("left", "left", "left", "left", "center", "left"),
             headers=["关系模式", "候选码", "主码", "函数依赖集", "范式等级", "规范化说明"],
             rows=nf_rows,

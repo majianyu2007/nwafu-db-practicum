@@ -79,6 +79,9 @@ _KIND_FILL: dict[ShapeKind, str] = {
 def _wrap_cjk_label(text: str, max_chars_per_line: int = 7) -> str:
     if "\n" in text or len(text) <= max_chars_per_line:
         return text
+    # Prefer 2+4 split for 6-char verb-object CJK phrases (e.g. 提交/购货请求, 查询/玩具库存)
+    if len(text) == 6 and all(ord(ch) >= 0x2E80 for ch in text):
+        return text[:2] + "\n" + text[2:]
     # Wrap cleanly around the middle for balanced 2-line CJK labels
     mid = (len(text) + 1) // 2
     return text[:mid] + "\n" + text[mid:]
@@ -109,20 +112,22 @@ def _size_tfd_node(kind: ShapeKind, code: str, name: str, copies: int = 1) -> tu
     tw = estimate_text_width(name, 11.5)
     lines = max(1, len(name.splitlines()))
     if kind == "tfd_action":
-        w = max(112.0, min(206.0, tw + 28.0))
-        h = max(46.0, 30.0 + lines * 16.0 + (14.0 if code else 0.0))
+        min_w = 94.0 if lines >= 2 else 108.0
+        w = max(min_w, min(206.0, tw + 24.0))
+        h = max(46.0, 28.0 + lines * 16.0 + (14.0 if code else 0.0))
         return (w, h)
     if kind == "tfd_decision":
-        w = max(118.0, min(192.0, tw * 1.42 + 42.0))
+        w = max(112.0, min(192.0, tw * 1.40 + 38.0))
         h = max(66.0, 42.0 + lines * 21.0)
         return (w, h)
     if kind == "tfd_document":
-        w = max(108.0, min(194.0, tw + 28.0))
+        min_w = 94.0 if lines >= 2 else 104.0
+        w = max(min_w, min(194.0, tw + 24.0))
         h = max(52.0, 36.0 + lines * 16.0)
         return (w, h)
     if kind == "tfd_ledger":
-        id_w = 34.0 if code else 12.0
-        w = max(118.0, min(210.0, id_w + tw + 24.0))
+        id_w = 32.0 if code else 12.0
+        w = max(106.0, min(210.0, id_w + tw + 20.0))
         h = max(42.0, 26.0 + lines * 16.0)
         return (w, h)
     if kind == "tfd_card":
@@ -294,6 +299,7 @@ def _compute_columns(
     kinds: dict[str, ShapeKind],
     flows: list[dict[str, Any]],
     explicit_cols: dict[str, int],
+    node_role: dict[str, str] | None = None,
 ) -> dict[str, int]:
     """Assign left-to-right topological columns with cycle handling and smart leaf pulling."""
     node_set = set(node_ids)
@@ -355,11 +361,34 @@ def _compute_columns(
                 consumer = adj[u][0]
                 cols[u] = cols[consumer]
 
-    # Normalize to start at 0
-    if cols:
-        min_c = min(cols.values())
-        if min_c != 0:
-            cols = {u: c - min_c for u, c in cols.items()}
+    # Tuck trailing ledger sinks (only written by one producer, with no forward non-dashed outputs)
+    # into their producer's column to keep wide 5-7 step TFDs compact (~1.7:1 ~ 2.3:1).
+    roles_map = node_role or {}
+    for u in node_ids:
+        if u in explicit_cols or kinds[u] != "tfd_ledger":
+            continue
+        if len(radj[u]) == 1:
+            prod = radj[u][0]
+            if cols[u] <= cols[prod]:
+                continue
+            # All outgoing edges (if any) must be feedback edges pointing left of producer
+            all_feedback = all(cols[v] < cols[prod] for v in adj[u])
+            same_or_no_lane = (not roles_map) or (roles_map.get(u, "") == roles_map.get(prod, ""))
+            if all_feedback and same_or_no_lane:
+                # Only tuck when producer's column stays tidy (<= 3 nodes in that lane)
+                same_col_cnt = sum(
+                    1
+                    for w in node_ids
+                    if cols[w] == cols[prod]
+                    and ((not roles_map) or roles_map.get(w, "") == roles_map.get(prod, ""))
+                )
+                if same_col_cnt <= 2:
+                    cols[u] = cols[prod]
+
+    # Compact any gaps left by tucked trailing columns and normalize to start at 0
+    used_cols = sorted(set(cols.values()))
+    col_remap = {c: i for i, c in enumerate(used_cols)}
+    cols = {u: col_remap[c] for u, c in cols.items()}
     return cols
 
 
@@ -1118,13 +1147,19 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
             )
         valid_flows.append(f)
 
-    # 4. Create NodeShape objects with accurate sizes
+    # 4. Compute column grid first so wide 6+ column flows can wrap labels into compact boxes
+    cols = _compute_columns(node_ids, kinds, valid_flows, explicit_cols, node_role=node_role)
+    max_col = max(cols.values(), default=0)
+    compact_wrap = max_col + 1 >= 6
+
     next_id = id_start
     nodes_by_uid: dict[str, NodeShape] = {}
     for uid in node_ids:
         item = node_meta[uid]
         kind = kinds[uid]
         name = str(item.get("name", item.get("label", uid))).strip()
+        if compact_wrap and kind in ("tfd_action", "tfd_document", "tfd_ledger", "tfd_card") and "\n" not in name and len(name) >= 6:
+            name = _wrap_cjk_label(name, max_chars_per_line=5)
         code = str(item.get("code", "")).strip()
         copies = max(1, min(3, int(item.get("copies", 1)))) if kind == "tfd_document" else 1
         w, h = _size_tfd_node(kind, code, name, copies=copies)
@@ -1150,21 +1185,18 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
         )
         next_id += 1
 
-    # 5. Compute column grid & lay out nodes (compact swimlane or free-flow)
-    cols = _compute_columns(node_ids, kinds, valid_flows, explicit_cols)
-    max_col = max(cols.values(), default=0)
-
+    # 5. Lay out nodes (compact swimlane or free-flow targeting 1.7:1 ~ 2.3:1)
     is_dense = len(valid_flows) >= 12 or len(node_ids) >= 14
-    col_gap = 74.0 if is_dense else 64.0
-    row_gap = 34.0 if is_dense else 28.0
-    lane_pad_y = 24.0 if is_dense else 20.0
-    lane_pad_x = 28.0 if is_dense else 24.0
+    col_gap = 40.0 if is_dense else 36.0
+    row_gap = 28.0 if is_dense else 24.0
+    lane_pad_y = 22.0 if is_dense else 18.0
+    lane_pad_x = 16.0 if is_dense else 14.0
     if use_lanes:
         max_role_tw = max(
             (estimate_text_width(role_names[rid], 12.0) for rid in role_ids),
             default=60.0,
         )
-        header_w = max(116.0, min(158.0, max_role_tw + 26.0))
+        header_w = max(84.0, min(122.0, max_role_tw + 20.0))
     else:
         header_w = 0.0
 
@@ -1172,8 +1204,8 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
     col_widths: list[float] = []
     for c in range(max_col + 1):
         in_c = [nodes_by_uid[u] for u in node_ids if cols[u] == c]
-        cw = max((n.width + (n.copies - 1) * 5.0 for n in in_c), default=112.0)
-        col_widths.append(max(112.0, cw))
+        cw = max((n.width + (n.copies - 1) * 5.0 for n in in_c), default=96.0)
+        col_widths.append(max(96.0, cw))
 
     col_centers: list[float] = []
     cursor_x = header_w + lane_pad_x

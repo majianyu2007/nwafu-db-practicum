@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
 import struct
@@ -170,6 +171,25 @@ def estimate_text_units(text: str) -> int:
     cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
     latin = len(re.findall(r"[A-Za-z0-9_]+", text))
     return cjk + latin
+
+
+def estimate_wrapped_lines(text: str, width_emu: int, font_pt: float) -> int:
+    """Rough CJK-aware line-count estimator for adaptive card sizing."""
+    if not text:
+        return 1
+    usable_pt = max(60.0, width_emu / EMU_PER_PT)
+    max_lines = 0
+    for para in text.splitlines() or [text]:
+        vis_em = 0.0
+        for ch in para:
+            code = ord(ch)
+            if 0x2E80 <= code <= 0x9FFF or 0xFF00 <= code <= 0xFFEF or 0x3000 <= code <= 0x303F:
+                vis_em += 1.0
+            else:
+                vis_em += 0.56
+        lines = max(1, math.ceil((vis_em * font_pt) / usable_pt))
+        max_lines = max(max_lines, lines) if para == "" else max_lines + lines
+    return max(1, max_lines)
 
 
 def parse_item(item: Any) -> tuple[str, str]:
@@ -1010,17 +1030,66 @@ class DeckBuilder:
             n = min(len(cards), 3)
             gap = 280000
             card_w = (CONTENT_W - gap * (n - 1)) // n
-            card_h = avail_h if not bullets else int(avail_h * 0.56)
+            inner_text_w = max(800000, card_w - int(round(30 * EMU_PER_PT)))
+
+            def _card_natural_h(card: dict[str, Any]) -> int:
+                raw_tag = str(card.get("tag") or "").strip()
+                c_title = str(card.get("title") or "")
+                c_body = str(card.get("body") or card.get("text") or "")
+                c_items = card.get("items") or []
+                title_len = estimate_text_units(c_title)
+                if n >= 3 and title_len >= 18:
+                    c_title_pt = 16.5
+                elif n >= 3 and title_len >= 14:
+                    c_title_pt = 18.0
+                elif title_len >= 22:
+                    c_title_pt = 18.5
+                else:
+                    c_title_pt = 20.5
+                h_pt = 36.0 + 28.0  # top/bottom padding + breathing room
+                if raw_tag:
+                    h_pt += estimate_wrapped_lines(raw_tag, inner_text_w, 14.5) * 14.5 * 1.15 + 8.0
+                h_pt += estimate_wrapped_lines(c_title, inner_text_w, c_title_pt) * c_title_pt * 1.2 + 12.0
+                if c_body:
+                    h_pt += estimate_wrapped_lines(c_body, inner_text_w, 16.5) * 16.5 * 1.35 + 10.0
+                for bi in c_items:
+                    bl, bt = parse_item(bi)
+                    line_txt = "▪  " + (f"{bl}：" if bl else "") + bt
+                    h_pt += estimate_wrapped_lines(line_txt, inner_text_w, 16.0) * 16.0 * 1.34 + 10.0
+                return int(round(h_pt * EMU_PER_PT))
+
+            natural_card_h = max(_card_natural_h(c) for c in cards[:n])
+            if bullets:
+                scope_inner_w = max(1200000, CONTENT_W - 440000)
+                scope_h_pt = 34.0
+                for idx, bi in enumerate(bullets):
+                    bl, bt = parse_item(bi)
+                    line_txt = "▸  " + (f"{bl}：" if bl else "") + bt
+                    scope_h_pt += estimate_wrapped_lines(line_txt, scope_inner_w, 16.5) * 16.5 * 1.32
+                    if idx < len(bullets) - 1:
+                        scope_h_pt += 14.0
+                scope_gap = 300000
+                max_card_h = max(1800000, int(avail_h * 0.60))
+                card_h = max(1850000, min(max_card_h, natural_card_h))
+                scope_h = max(1080000, min(avail_h - card_h - scope_gap, int(round(scope_h_pt * EMU_PER_PT))))
+                stack_h = card_h + scope_gap + scope_h
+                cards_y = cur_y + max(0, int((avail_h - stack_h) * 0.36))
+            else:
+                scope_gap = 0
+                scope_h = 0
+                card_h = max(2100000, min(avail_h, natural_card_h + 200000))
+                cards_y = cur_y + max(0, int((avail_h - card_h) * 0.38))
+
             for i, card in enumerate(cards[:n]):
                 cx = MARGIN_L + i * (card_w + gap)
                 shapes.append(
                     rect_shape(
-                        ids.next_id(), f"CardBg{i + 1}", cx, cur_y, card_w, card_h,
+                        ids.next_id(), f"CardBg{i + 1}", cx, cards_y, card_w, card_h,
                         fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75,
                     )
                 )
                 bar_color = t["primary"] if i % 2 == 0 else t["accent"]
-                shapes.append(rect_shape(ids.next_id(), f"CardBar{i + 1}", cx, cur_y, card_w, 63500, fill_hex=bar_color))
+                shapes.append(rect_shape(ids.next_id(), f"CardBar{i + 1}", cx, cards_y, card_w, 63500, fill_hex=bar_color))
 
                 raw_tag = str(card.get("tag") or "").strip()
                 c_title = str(card.get("title") or "")
@@ -1061,7 +1130,7 @@ class DeckBuilder:
                             end_size_pt=16.5, end_color=t["body"],
                         )
                     )
-                for bi in c_items:
+                for idx_bi, bi in enumerate(c_items):
                     bl, bt = parse_item(bi)
                     runs = [run_xml("▪  ", fs, fs, 15.0, bar_color, bold=True)]
                     if bl:
@@ -1069,7 +1138,8 @@ class DeckBuilder:
                     runs.append(run_xml(bt, fs, fs, 16.0, t["body"]))
                     paras.append(
                         para_xml(
-                            runs, line_spc_pct=132000, space_after_pt=10,
+                            runs, line_spc_pct=132000,
+                            space_after_pt=10 if idx_bi < len(c_items) - 1 else 0,
                             end_size_pt=16.0, end_color=t["body"],
                         )
                     )
@@ -1077,13 +1147,13 @@ class DeckBuilder:
                 shapes.append(
                     textbox(
                         ids.next_id(), f"CardText{i + 1}",
-                        cx, cur_y, card_w, card_h,
+                        cx, cards_y, card_w, card_h,
                         paras, anchor="ctr",
                         pad_l_pt=15, pad_r_pt=15, pad_t_pt=16, pad_b_pt=16,
                     )
                 )
-            cur_y += card_h + 300000
-            avail_h = BODY_BOTTOM - cur_y
+            cur_y = cards_y + card_h + scope_gap
+            avail_h = scope_h if bullets else 0
 
         if bullets and avail_h >= 600000:
             # Fill lower band cleanly with soft subtle tinted panel if paired with cards
@@ -1104,8 +1174,8 @@ class DeckBuilder:
                 )
                 self._render_bullet_rows(
                     shapes, ids,
-                    MARGIN_L + 260000, cur_y + 140000,
-                    CONTENT_W - 440000, avail_h - 280000,
+                    MARGIN_L + 260000, cur_y + 100000,
+                    CONTENT_W - 440000, avail_h - 200000,
                     bullets, font_size=16.5, anchor="ctr",
                 )
             else:
@@ -1292,13 +1362,35 @@ class DeckBuilder:
         h: int,
         diagram: dict[str, Any],
     ) -> None:
-        """Render a bold editable vector block-flow diagram filling its panel."""
+        """Render a clean editable vector block-flow diagram sized to its nodes."""
         t = self.theme
         fs = t["font_sans"]
-        shapes.append(rect_shape(ids.next_id(), "DiagramBg", x, y, w, h, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
         d_title = str(diagram.get("title") or "")
-        inner_y = y + 150000
-        inner_h = h - 300000
+        nodes = diagram.get("nodes") or []
+        direction = str(diagram.get("direction") or "vertical")
+        n = len(nodes)
+        title_h = 460000 if d_title else 0
+        pad_x = 260000
+        pad_y = 200000
+
+        if n > 0 and direction != "horizontal":
+            arrow_gap = 220000
+            nh = min(920000, max(680000, (h - 2 * pad_y - title_h - arrow_gap * (n - 1)) // n))
+            total_nh = nh * n + arrow_gap * (n - 1)
+            panel_h = min(h, 2 * pad_y + title_h + total_nh + 120000)
+            panel_y = y
+        elif n > 0:
+            nh = min(h - 2 * pad_y - title_h, 1900000)
+            panel_h = min(h, 2 * pad_y + title_h + nh + 260000)
+            panel_y = y
+        else:
+            nh = 0
+            panel_h = h
+            panel_y = y
+
+        shapes.append(rect_shape(ids.next_id(), "DiagramBg", x, panel_y, w, panel_h, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
+        inner_y = panel_y + pad_y
+        inner_h = panel_h - 2 * pad_y
         if d_title:
             tp = para_xml(
                 [run_xml(d_title, fs, fs, 17.5, t["primary"], bold=True)],
@@ -1306,20 +1398,15 @@ class DeckBuilder:
                 end_size_pt=17.5, end_color=t["primary"],
             )
             shapes.append(textbox(ids.next_id(), "DiagramTitle", x, inner_y, w, 390000, [tp], anchor="ctr", pad_l_pt=14, pad_r_pt=14))
-            inner_y += 490000
-            inner_h -= 490000
+            inner_y += title_h
+            inner_h -= title_h
 
-        nodes = diagram.get("nodes") or []
-        direction = str(diagram.get("direction") or "vertical")
-        n = len(nodes)
         if n == 0:
             return
 
-        pad_x = 260000
         if direction == "horizontal":
             arrow_gap = 280000
             nw = (w - 2 * pad_x - arrow_gap * (n - 1)) // n
-            nh = min(inner_h - 300000, 1900000)
             ny = inner_y + (inner_h - nh) // 2
             for i, node in enumerate(nodes):
                 nx = x + pad_x + i * (nw + arrow_gap)
@@ -1338,9 +1425,7 @@ class DeckBuilder:
                     ay = ny + nh // 2 - 105000
                     shapes.append(rect_shape(ids.next_id(), f"DiagArrow{i + 1}", ax, ay, arrow_gap - 70000, 210000, fill_hex=t["accent"], prst="rightArrow"))
         else:
-            arrow_gap = 240000
-            nh = (inner_h - arrow_gap * (n - 1)) // n
-            nh = min(nh, 960000)
+            arrow_gap = 220000
             total_nh = nh * n + arrow_gap * (n - 1)
             start_y = inner_y + (inner_h - total_nh) // 2
             nw = w - 2 * pad_x
@@ -1357,7 +1442,7 @@ class DeckBuilder:
                     ps.append(para_xml([run_xml(str(node["sub"]), fs, fs, 14.0, s_col)], align="ctr", line_spc_pct=115000, end_size_pt=14.0, end_color=s_col))
                 shapes.append(rect_shape(ids.next_id(), f"DiagNode{i + 1}", x + pad_x, ny, nw, nh, fill_hex=fill, line_hex=t["primary"], line_pt=1.25, prst="roundRect", adj_val=12000, paragraphs=ps, anchor="ctr", pad_l_pt=14, pad_r_pt=14))
                 if i < n - 1:
-                    shapes.append(rect_shape(ids.next_id(), f"DiagArrow{i + 1}", x + w // 2 - 120000, ny + nh + 30000, 240000, arrow_gap - 60000, fill_hex=t["accent"], prst="downArrow"))
+                    shapes.append(rect_shape(ids.next_id(), f"DiagArrow{i + 1}", x + w // 2 - 115000, ny + nh + 25000, 230000, arrow_gap - 50000, fill_hex=t["accent"], prst="downArrow"))
 
     def _render_callout(
         self,
@@ -1371,40 +1456,68 @@ class DeckBuilder:
     ) -> None:
         t = self.theme
         fs = t["font_sans"]
-        shapes.append(rect_shape(ids.next_id(), "CalloutBg", x, y, w, h, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
-        shapes.append(rect_shape(ids.next_id(), "CalloutBar", x, y, w, 63500, fill_hex=t["primary"]))
-
         c_title = str(callout.get("title") or "")
         items = callout.get("items") or []
-        cy = y + 180000
+        inner_w = max(1000000, w - 440000 - int(round(24 * EMU_PER_PT)))
+
+        row_heights: list[int] = []
+        for it in items:
+            lead, body = parse_item(it)
+            rh_pt = 16.0
+            if lead:
+                rh_pt += estimate_wrapped_lines(lead, inner_w, 15.5) * 15.5 * 1.18 + 3.0
+            if body:
+                rh_pt += estimate_wrapped_lines(body, inner_w, 14.5) * 14.5 * 1.24
+            row_heights.append(max(580000, int(round(rh_pt * EMU_PER_PT))))
+
+        title_block = 480000 if c_title else 0
+        row_gap = 100000
+        natural_rows_h = sum(row_heights) + row_gap * max(0, len(row_heights) - 1)
+        panel_h = min(h, max(min(h, 2200000), 220000 + title_block + natural_rows_h + 220000))
+        panel_y = y
+
+        shapes.append(rect_shape(ids.next_id(), "CalloutBg", x, panel_y, w, panel_h, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
+        shapes.append(rect_shape(ids.next_id(), "CalloutBar", x, panel_y, w, 63500, fill_hex=t["primary"]))
+
+        cy = panel_y + 180000
         if c_title:
             tp = para_xml(
                 [run_xml(c_title, fs, fs, 18.0, t["primary"], bold=True)],
                 line_spc_pct=115000, end_size_pt=18.0, end_color=t["primary"],
             )
             shapes.append(textbox(ids.next_id(), "CalloutTitle", x + 220000, cy, w - 440000, 390000, [tp], anchor="ctr"))
-            cy += 500000
+            cy += 470000
 
         if items:
-            row_gap = 150000
-            rem_h = y + h - 220000 - cy
-            rh = (rem_h - row_gap * (len(items) - 1)) // len(items)
+            rem_h = panel_y + panel_h - 180000 - cy
+            scale = min(1.0, max(0.75, rem_h / max(1, natural_rows_h)))
+            scaled_rh = [int(round(rv * scale)) for rv in row_heights]
+            extra = max(0, rem_h - sum(scaled_rh) - row_gap * max(0, len(items) - 1))
+            per_row_bonus = min(160000, extra // max(1, len(items)))
+            scaled_rh = [rv + per_row_bonus for rv in scaled_rh]
+            total_used = sum(scaled_rh) + row_gap * max(0, len(items) - 1)
+            ry = cy + max(0, (rem_h - total_used) // 2)
+
             for i, it in enumerate(items):
-                ry = cy + i * (rh + row_gap)
+                rh = scaled_rh[i]
                 lead, body = parse_item(it)
                 is_err = "ORA-" in lead or "ORA-" in body
-                row_bg = t["warn_bg"] if is_err else t["white"]
-                row_bd = t["warn_border"] if is_err else t["border"]
-                shapes.append(rect_shape(ids.next_id(), f"CalloutRow{i + 1}", x + 220000, ry, w - 440000, rh, fill_hex=row_bg, line_hex=row_bd, line_pt=0.75))
                 if is_err:
+                    # Borderless soft warning tint + left accent bar (avoids nested box-in-box clutter)
+                    shapes.append(rect_shape(ids.next_id(), f"CalloutRow{i + 1}", x + 220000, ry, w - 440000, rh, fill_hex=t["warn_bg"]))
                     shapes.append(rect_shape(ids.next_id(), f"CalloutErrBar{i + 1}", x + 220000, ry, 57150, rh, fill_hex=t["warn_border"]))
+                elif i < len(items) - 1:
+                    # Subtle horizontal hairline between plain rows instead of 4-sided nested boxes
+                    shapes.append(rect_shape(ids.next_id(), f"CalloutDiv{i + 1}", x + 220000, ry + rh + row_gap // 2, w - 440000, 9525, fill_hex=t["border"]))
                 ps = []
                 if lead:
                     lc = t["warn_border"] if is_err else t["ink"]
                     ps.append(para_xml([run_xml(lead, fs, fs, 15.5, lc, bold=True)], line_spc_pct=115000, space_after_pt=3, end_size_pt=15.5, end_color=lc))
                 if body:
-                    ps.append(para_xml([run_xml(body, fs, fs, 14.5, t["body"])], line_spc_pct=120000, end_size_pt=14.5, end_color=t["body"]))
-                shapes.append(textbox(ids.next_id(), f"CalloutRowTxt{i + 1}", x + 220000, ry, w - 440000, rh, ps, anchor="ctr", pad_l_pt=14, pad_r_pt=14, pad_t_pt=6, pad_b_pt=6))
+                    ps.append(para_xml([run_xml(body, fs, fs, 14.5, t["body"])], line_spc_pct=122000, end_size_pt=14.5, end_color=t["body"]))
+                pad_lr = 14 if is_err else 4
+                shapes.append(textbox(ids.next_id(), f"CalloutRowTxt{i + 1}", x + 220000, ry, w - 440000, rh, ps, anchor="ctr", pad_l_pt=pad_lr, pad_r_pt=pad_lr, pad_t_pt=4, pad_b_pt=4))
+                ry += rh + row_gap
 
     # ---- Layout 4: Full-Canvas Native Editable Table ----
     def _build_table(self, shapes: list[str], ids: ShapeIdGen, slide: dict[str, Any]) -> None:
@@ -1599,6 +1712,27 @@ class DeckBuilder:
         achievements = slide.get("achievements") or []
         limitations = slide.get("limitations") or []
 
+        def _summary_card_natural_h(title: str, items: list[Any], cw: int) -> int:
+            inner_w = max(1200000, cw - int(round(44 * EMU_PER_PT)))
+            h_pt = 48.0 + 38.0  # padding + balanced breathing room
+            h_pt += estimate_wrapped_lines(title, inner_w, 20.5) * 20.5 * 1.2 + 18.0
+            for idx, it in enumerate(items):
+                lead, body = parse_item(it)
+                line_txt = "▪  " + (f"{lead}：" if lead else "") + body
+                h_pt += estimate_wrapped_lines(line_txt, inner_w, 16.5) * 16.5 * 1.36
+                if idx < len(items) - 1:
+                    h_pt += 16.0
+            return int(round(h_pt * EMU_PER_PT))
+
+        ach_title = str(slide.get("achievements_title") or "调试复盘与核心成果")
+        lim_title = str(slide.get("limitations_title") or "已知局限与后续改进")
+        natural_h = max(
+            _summary_card_natural_h(ach_title, achievements, left_w),
+            _summary_card_natural_h(lim_title, limitations, right_w),
+        )
+        card_h = max(2500000, min(BODY_H, natural_h))
+        card_y = BODY_Y + max(0, int((BODY_H - card_h) * 0.36))
+
         def full_card(name: str, cx: int, cy: int, cw: int, ch: int, title: str, items: list[Any], accent_hex: str) -> None:
             shapes.append(rect_shape(ids.next_id(), name, cx, cy, cw, ch, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
             shapes.append(rect_shape(ids.next_id(), name + "Bar", cx, cy, cw, 63500, fill_hex=accent_hex))
@@ -1630,14 +1764,12 @@ class DeckBuilder:
             )
 
         full_card(
-            "AchCard", MARGIN_L, BODY_Y, left_w, BODY_H,
-            str(slide.get("achievements_title") or "调试复盘与核心成果"),
-            achievements, t["primary"],
+            "AchCard", MARGIN_L, card_y, left_w, card_h,
+            ach_title, achievements, t["primary"],
         )
         full_card(
-            "LimCard", right_x, BODY_Y, right_w, BODY_H,
-            str(slide.get("limitations_title") or "已知局限与后续改进"),
-            limitations, t["accent"],
+            "LimCard", right_x, card_y, right_w, card_h,
+            lim_title, limitations, t["accent"],
         )
 
     # -----------------------------------------------------------------------

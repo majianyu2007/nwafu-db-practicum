@@ -334,24 +334,58 @@ def _place_skeleton_grid(
                 _put(nb, px, py)
                 q.append(nb)
 
-        # Tighten triangle/cycle edges AND pull flat chains into compact 4:3~16:10 shapes
+        # Tighten triangle/cycle edges AND pull flat chains into compact 4:3~16:10 shapes,
+        # while strictly keeping 2-end relationship diamonds BETWEEN their two entities!
+        two_end_rels: list[tuple[str, str, str]] = [
+            (rid, rel_ends[rid][0], rel_ends[rid][1])
+            for rid in pos
+            if rid not in ent_set and len(rel_ends.get(rid, [])) == 2
+            and rel_ends[rid][0] in pos and rel_ends[rid][1] in pos
+        ]
+
         if len(pos) >= 3:
             def _layout_cost(cur_pos: dict[str, tuple[int, int]], uid: str, gx: int, gy: int) -> float:
+                def _xy(k: str) -> tuple[int, int]:
+                    return (gx, gy) if k == uid else cur_pos[k]
+
                 edge_c = 0.0
                 for v in adj[uid]:
                     vx, vy = cur_pos[v]
                     d2 = (gx - vx) ** 2 + (gy - vy) ** 2
                     diag_pen = 1.4 if (gx != vx and gy != vy) else 0.0
                     edge_c += d2 + diag_pen
+
+                between_pen = 0.0
+                for rid, ea, eb in two_end_rels:
+                    rx, ry = _xy(rid)
+                    ax, ay = _xy(ea)
+                    bx, by = _xy(eb)
+                    # Entities sharing a 2-end relationship must not collapse onto adjacent cells
+                    # with no room for the diamond between them.
+                    if abs(ax - bx) + abs(ay - by) <= 1:
+                        between_pen += 28.0
+                    min_ex, max_ex = min(ax, bx), max(ax, bx)
+                    min_ey, max_ey = min(ay, by), max(ay, by)
+                    outside_x = rx < min_ex or rx > max_ex
+                    outside_y = ry < min_ey or ry > max_ey
+                    # Penalize flinging a diamond outside the axis-aligned span of its two entities.
+                    if outside_x and outside_y:
+                        between_pen += 24.0
+                    elif outside_x or outside_y:
+                        between_pen += 14.0
+                    # Small bonus when E1-R-E2 form a clean straight line (collinear midpoint)
+                    if (rx * 2 == ax + bx) and (ry * 2 == ay + by) and (ax == bx or ay == by):
+                        between_pen -= 1.8
+
                 keys = [cur_pos[k] for k in cur_pos if k != uid] + [(gx, gy)]
                 min_x = min(x for x, _ in keys)
                 max_x = max(x for x, _ in keys)
                 min_y = min(y for _, y in keys)
                 max_y = max(y for _, y in keys)
                 area_c = (max_x - min_x + 1) * (max_y - min_y + 1) * 0.16
-                return edge_c + area_c + _aspect_penalty(keys) * 1.6
+                return edge_c + between_pen + area_c + _aspect_penalty(keys) * 1.6
 
-            for _ in range(6):
+            for _ in range(10):
                 changed = False
                 for uid in list(pos.keys()):
                     ox, oy = pos[uid]
@@ -822,8 +856,10 @@ def _place_cardinality_label(
     edge_idx: int,
     *,
     other_edge_segs: list[tuple[tuple[float, float], tuple[float, float]]] | None = None,
+    attr_boxes: list[tuple[float, float, float, float]] | None = None,
+    attr_spokes: list[tuple[tuple[float, float], tuple[float, float]]] | None = None,
 ) -> tuple[float, float]:
-    """Place 1/n/m near the entity leg avoiding nodes, sibling labels, AND crossing edges."""
+    """Place 1/n/m cleanly along the entity leg, close to its midpoint and clear of attributes/spokes."""
     p0 = pts[0]
     p1 = pts[1] if len(pts) > 1 else pts[-1]
     dx, dy = p1[0] - p0[0], p1[1] - p0[1]
@@ -833,20 +869,27 @@ def _place_cardinality_label(
     lw = max(16.0, estimate_text_width(label, 10.5) + 6.0)
     lh = 14.5
     o_segs = other_edge_segs or []
+    a_boxes = attr_boxes or []
+    a_spokes = attr_spokes or []
 
     # Preferred perpendicular sign alternates to spread adjacent edges cleanly
     perp_order = (1.0, -1.0) if edge_idx % 2 == 0 else (-1.0, 1.0)
-    dists = sorted({round(min(max(16.0, seg_len - 16.0), d), 1) for d in (22.0, 34.0, 48.0, 62.0) if d <= max(26.0, seg_len - 10.0)})
+    # Prefer the clear middle portion of the entity leg (avoiding hugging the entity's corner/attributes)
+    raw_dists = [seg_len * 0.48, seg_len * 0.36, 38.0, 52.0, 26.0, 68.0]
+    dists = sorted({round(min(max(18.0, seg_len - 16.0), d), 1) for d in raw_dists if 16.0 <= d <= max(26.0, seg_len - 10.0)})
     if not dists:
         dists = [min(24.0, seg_len * 0.5)]
 
     cands: list[tuple[float, float, float]] = []
     for d in dists:
-        for perp, p_pen in ((16.0, 0.0), (26.0, 6.0), (36.0, 14.0), (11.5, 18.0)):
+        # Mild preference for sitting near 36%-52% of the first segment (clearly attached to its own leg!)
+        mid_target = min(56.0, seg_len * 0.46)
+        d_pen = abs(d - mid_target) * 0.12
+        for perp, p_pen in ((14.5, 0.0), (24.0, 6.0), (34.0, 14.0), (11.5, 18.0)):
             for sgn in perp_order:
-                cands.append((p0[0] + ux * d + nx * perp * sgn, p0[1] + uy * d + ny * perp * sgn, d * 0.2 + p_pen))
+                cands.append((p0[0] + ux * d + nx * perp * sgn, p0[1] + uy * d + ny * perp * sgn, d_pen + p_pen))
 
-    # Also add fallback positions on the starting segment when the first leg is short or crowded
+    # Also add fallback positions on the second segment when the first leg is short or crowded
     if len(pts) >= 3:
         q0, q1 = pts[1], pts[2]
         qdx, qdy = q1[0] - q0[0], q1[1] - q0[1]
@@ -855,7 +898,7 @@ def _place_cardinality_label(
         qnx, qny = -quy, qux
         for d in (18.0, 32.0):
             if d < ql - 8.0:
-                for perp in (16.0, 26.0):
+                for perp in (15.0, 25.0):
                     for sgn in perp_order:
                         cands.append((q0[0] + qux * d + qnx * perp * sgn, q0[1] + quy * d + qny * perp * sgn, 24.0 + d * 0.2 + perp * 0.3))
 
@@ -870,6 +913,10 @@ def _place_cardinality_label(
         for nb in node_boxes:
             if _overlaps(box, nb, 4.0):
                 cost += 12000.0
+        # Keep cardinality labels well clear of attribute ovals so readers never confuse ownership
+        for ab in a_boxes:
+            if _overlaps(box, ab, 12.0):
+                cost += 2200.0
         for lb in placed_labels:
             if _overlaps(box, lb, 6.0):
                 cost += 8000.0
@@ -877,6 +924,10 @@ def _place_cardinality_label(
         for sa, sb in o_segs:
             if _segment_hits_rect_any(sa, sb, box, pad=6.0):
                 cost += 3000.0
+        # Avoid sitting directly on or next to attribute spokes
+        for sa, sb in a_spokes:
+            if _segment_hits_rect_any(sa, sb, box, pad=7.0):
+                cost += 2600.0
         if cost < best_cost:
             best_cost = cost
             best = (cx, cy)
@@ -1306,9 +1357,22 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         n.y += shift_y
     routed_er_pts = [[(x + shift_x, y + shift_y) for x, y in pts] for pts in routed_er_pts]
 
-    # 6. Build glued undirected connectors
+    # 6. Build glued undirected connectors (pre-compute attribute spokes so cardinality labels avoid them)
+    attr_edge_specs: list[tuple[str, str, int, int, tuple[float, float], tuple[float, float]]] = []
+    attr_spoke_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for p_uid, a_uid in attr_links:
+        pnode = nodes_by_uid[p_uid]
+        anode = nodes_by_uid[a_uid]
+        pcp = _closest_cpoint(pnode, anode.x, anode.y)
+        acp = _closest_cpoint(anode, pnode.x, pnode.y)
+        sp0 = pnode.cpoint_world(pcp)
+        sp1 = anode.cpoint_world(acp)
+        attr_edge_specs.append((p_uid, a_uid, pcp, acp, sp0, sp1))
+        attr_spoke_segs.append((sp0, sp1))
+
     edges: list[EdgeConnector] = []
     all_node_boxes = [(n.left, n.top, n.right, n.bottom) for n in all_nodes]
+    attr_only_boxes = [(a.left, a.top, a.right, a.bottom) for a in attr_nodes]
     placed_cards: list[tuple[float, float, float, float]] = []
 
     for leg_idx, leg in enumerate(er_legs):
@@ -1326,7 +1390,14 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         ]
         card_pos = (
             _place_cardinality_label(
-                pts, card, all_node_boxes, placed_cards, leg_idx, other_edge_segs=other_er_segs,
+                pts,
+                card,
+                all_node_boxes,
+                placed_cards,
+                leg_idx,
+                other_edge_segs=other_er_segs,
+                attr_boxes=attr_only_boxes,
+                attr_spokes=attr_spoke_segs,
             )
             if card
             else None
@@ -1355,11 +1426,9 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         next_id += 1
 
     # 5b. Parent <-> Attribute straight radial spokes
-    for p_uid, a_uid in attr_links:
+    for p_uid, a_uid, pcp, acp, sp0, sp1 in attr_edge_specs:
         pnode = nodes_by_uid[p_uid]
         anode = nodes_by_uid[a_uid]
-        pcp = _closest_cpoint(pnode, anode.x, anode.y)
-        acp = _closest_cpoint(anode, pnode.x, pnode.y)
         edges.append(
             EdgeConnector(
                 edraw_id=next_id,
@@ -1369,7 +1438,7 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
                 to_shape_id=anode.edraw_id,
                 from_cp_id=pcp,
                 to_cp_id=acp,
-                points=[pnode.cpoint_world(pcp), anode.cpoint_world(acp)],
+                points=[sp0, sp1],
                 style="straight",
                 end_arrow=False,
                 begin_arrow=False,

@@ -670,7 +670,7 @@ class TestRenderTables(unittest.TestCase):
             "data_stores": [],
         }
         typ_src = rt.render_dd_typst(dd, standalone=True)
-        self.assertIn("0.98fr", typ_src)
+        self.assertIn("0.90fr", typ_src)
         self.assertIn("20 CHAR", typ_src)
         self.assertIn("120 CHAR", typ_src)
         with tempfile.TemporaryDirectory() as tmp:

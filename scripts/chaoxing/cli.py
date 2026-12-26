@@ -832,7 +832,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--phase",
         choices=VALID_PHASES,
         default="middle",
-        help="Dialogue turn phase: opening | middle (default) | closing",
+        help="Dialogue turn phase: opening | middle (default) | confirm | closing",
     )
     p_dcs.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers before checking")
     p_dcs.add_argument("--strict-style", action="store_true", help="Exit with code 2 if any style warning is triggered")
@@ -852,7 +852,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--phase",
         choices=VALID_PHASES,
         default="middle",
-        help="Dialogue turn phase: opening | middle (default) | closing",
+        help="Dialogue turn phase: opening | middle (default) | confirm | closing",
     )
     p_ds.add_argument("--strip-markdown", action="store_true", help="Strip common Markdown markers (**, `, #, - ) before linting/sending")
     p_ds.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")

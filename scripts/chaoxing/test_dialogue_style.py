@@ -117,9 +117,9 @@ class DialogueStyleRuleTests(unittest.TestCase):
             "AI_REPORT_TONE",
             "TOO_MANY_PARAGRAPHS",
             "NO_FOLLOWUP_QUESTION",
-            "NO_CONCRETE_EXAMPLE",
         ):
             self.assertIn(expected, codes, msg=f"Missing {expected} in {codes}")
+        self.assertIn("NO_CONCRETE_EXAMPLE", res["hint_codes"])
 
     def test_chinese_ordinals_and_bullet_symbols_and_length_bounds(self) -> None:
         # Chinese ordinal list (第一、第二、)
@@ -137,7 +137,7 @@ class DialogueStyleRuleTests(unittest.TestCase):
         res_short = check_student_chat_style("嗯，知道了。", phase="middle")
         self.assertIn("TOO_SHORT", res_short["codes"])
         self.assertIn("NO_FOLLOWUP_QUESTION", res_short["codes"])
-        self.assertIn("NO_CONCRETE_EXAMPLE", res_short["codes"])
+        self.assertIn("NO_CONCRETE_EXAMPLE", res_short["hint_codes"])
 
         # Too long (> 320 chars)
         long_msg = (
@@ -285,6 +285,40 @@ class DialogueStyleRuleTests(unittest.TestCase):
         res_ok = check_student_chat_style(repeated, phase="middle", recent_turns=varied_recent)
         self.assertNotIn("REPETITIVE_OPENING", res_ok["hint_codes"])
 
+    def test_natural_student_utterances_without_fixed_cues_pass(self) -> None:
+        # Regression test for #287: natural undergraduate phrasing must not be blocked
+        # just because it omits fixed trigger words like 比如 / 举个例子.
+        utterances = [
+            (
+                "middle",
+                "明白，那我把挂号单和缴费记录拆成两张表，挂号号做外键关联。你觉得退号退款的时候直接改挂号状态还是另开一条负数记录更合适？",
+            ),
+            (
+                "middle",
+                "哦，这样说我清楚多了。像图书借阅超期一天扣一块钱，算起来挺直观的。那如果以后收费标准调了，历史罚金要不要存一份快照字段？",
+            ),
+            (
+                "opening",
+                "你好，我做的是琴房预约管理系统，目前刚开始梳需求，想先弄清学生按小时预约和取消释放的边界。你觉得我先从学生预约这段理起行不行？",
+            ),
+            (
+                "middle",
+                "懂了，我先把课表和考勤分开记，一学期十节课左右也好核对。这种情况下缺勤记录是挂在考勤明细表里还是单独建一张违纪表比较好？",
+            ),
+        ]
+        for phase, text in utterances:
+            res = check_student_chat_style(text, phase=phase)
+            self.assertTrue(res["ok"], msg=f"phase={phase} text={text}\n-> {res}")
+            self.assertEqual(res["codes"], [], msg=res)
+            self.assertTrue(res["has_example"], msg=f"Expected concrete business cue in: {text}")
+
+        # Even a valid question with zero concrete-example cues stays ok=True (hint only).
+        plain_q = "好的，那这一部分我就先按照刚才讨论的思路往下理，等画完草图再核对一遍，下一步是不是该先确认实体关系？"
+        res_plain = check_student_chat_style(plain_q, phase="middle")
+        self.assertTrue(res_plain["ok"], msg=res_plain)
+        self.assertEqual(res_plain["codes"], [])
+        self.assertIn("NO_CONCRETE_EXAMPLE", res_plain["hint_codes"])
+
 
 class DialogueStyleCliTests(unittest.TestCase):
     def test_dialogue_check_style_under_non_utf8_locale(self) -> None:
@@ -358,7 +392,7 @@ class DialogueStyleCliTests(unittest.TestCase):
         self.assertFalse(data_bad["ok"])
         self.assertIn("AI_REPORT_TONE", data_bad["codes"])
         self.assertIn("NO_FOLLOWUP_QUESTION", data_bad["codes"])
-        self.assertIn("NO_CONCRETE_EXAMPLE", data_bad["codes"])
+        self.assertIn("NO_CONCRETE_EXAMPLE", data_bad["hint_codes"])
 
         p_bad_soft = subprocess.run(
             [

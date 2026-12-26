@@ -90,7 +90,7 @@ def _svg_text_lines(
             uy = ly + font_px * 0.56
             out.append(
                 f'<line x1="{_fmt(ux0)}" y1="{_fmt(uy)}" x2="{_fmt(ux1)}" y2="{_fmt(uy)}" '
-                f'stroke="{color}" stroke-width="1.15"/>'
+                f'stroke="{color}" stroke-width="1.65"/>'
             )
     return "\n  ".join(out)
 

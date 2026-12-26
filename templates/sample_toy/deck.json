@@ -26,7 +26,7 @@
     {
       "type": "bullets",
       "kicker": "01 · 选题背景与范围",
-      "title": "手工记账易超卖漏损，把库存校验放进数据库",
+      "title": "为什么想做玩具门店进销存数据库",
       "lead": "聚焦玩具门店日常进货、盘点报损和销售出库，不做前端网页，直接在数据库层守住数据规则。",
       "cards": [
         {
@@ -61,7 +61,7 @@
     {
       "type": "two_col",
       "kicker": "02 · 需求分析",
-      "title": "三层数据流程图理清流向，五类数据字典全覆盖",
+      "title": "采购、报损和销售的数据流怎么走",
       "left_title": "建模与核对重点",
       "split": 0.43,
       "stats": [
@@ -89,7 +89,7 @@
     {
       "type": "two_col",
       "kicker": "03 · 概念设计",
-      "title": "合并采购与销售局部 E-R 图，明确基数关系",
+      "title": "从两张局部 E-R 图合并出全局模型",
       "left_title": "概念建模处理要点",
       "split": 0.44,
       "bullets": [
@@ -113,7 +113,7 @@
     {
       "type": "table",
       "kicker": "04 · 逻辑与物理设计",
-      "title": "8 张核心表全部满足 3NF，配套 3 个索引与 2 个视图",
+      "title": "8 张表结构、约束与 3NF 检查",
       "lead": "主键、外键与检查约束直接落库，避免应用层漏校验。",
       "style": "shaded",
       "headers": ["表名", "主码 / 外码 / 检查约束", "设计要点", "样本量"],
@@ -136,7 +136,7 @@
     {
       "type": "code",
       "kicker": "05 · Oracle 19c 实现",
-      "title": "1 个补货过程与 1 个出库触发器保障库存准确",
+      "title": "用存储过程和触发器防住负库存",
       "filename": "03_objects.sql",
       "code": [
         "CREATE OR REPLACE PROCEDURE sp_restock_toy (",
@@ -175,7 +175,7 @@
     {
       "type": "two_col",
       "kicker": "06 · 测试与验证",
-      "title": "核验对象编译状态、数据行数及约束拦截",
+      "title": "建完库之后测了哪些正常和异常场景",
       "left_title": "验证内容与边界",
       "split": 0.42,
       "bullets": [
@@ -199,7 +199,7 @@
     {
       "type": "summary",
       "kicker": "07 · 总结与展望",
-      "title": "设计收获与后续可扩展方向",
+      "title": "做完后的几点体会和后续打算",
       "achievements_title": "核心设计收获",
       "achievements": [
         { "lead": "导数顺序清晰", "text": "严格先父表后子表导入数据，末尾统一执行 COMMIT。" },

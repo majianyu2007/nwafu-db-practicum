@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two-beat natural student-dialogue style checker for Chaoxing AI practice.
+"""Natural student-dialogue style checker for Chaoxing AI practice.
 
 Shared by `scripts/chaoxing/cli.py`, `scripts/chaoxing/client.py`, and
 `scripts/browser/chaoxing_copilot.py` so HTTP and browser paths enforce one
@@ -33,7 +33,7 @@ AI_REPORT_PHRASES = (
     "修正草案如下",
 )
 
-# Concrete business example / scenario cues expected in opening & middle turns.
+# Concrete business example / scenario cues (non-blocking hint check in opening & middle turns).
 _CONCRETE_EXAMPLE_RES = (
     re.compile(r"比如说"),
     re.compile(r"比如"),
@@ -45,8 +45,11 @@ _CONCRETE_EXAMPLE_RES = (
     re.compile(r"像[^。！？!?\n]{1,40}(?:这样|这种|一样)"),
     re.compile(r"假如"),
     re.compile(r"要是"),
-    re.compile(r"如果[^。！？!?\n]{1,40}的话"),
+    re.compile(r"如果[^。！？!?\n]{1,40}(?:的话|了|时|后|时候)"),
     re.compile(r"假设"),
+    re.compile(r"一旦[^。！？!?\n]{1,30}"),
+    re.compile(r"(?<![这那每哪第])(?:\d+|[一二两三四五六七八九十百千万]+)\s*(?:块钱|元|角|天|小时|分钟|周|个月|年|本|节课?|张|件|份|次|人|条|笔|单|折|倍)"),
+    re.compile(r"(?:退号|退款|退卡|退课|退货|超期|逾期|扣费|扣款|扣减|罚金|违约|报修|报废|冻结|作废|挂失|补卡|改签|调价|调标准|历史罚金|负数记录|按小时|按天|快照)"),
 )
 
 # Natural reply / conversational bridge cues for middle turns.
@@ -305,8 +308,8 @@ def check_student_chat_style(
     """Check whether drafted Chaoxing AI dialogue text reads like a natural student turn.
 
     Phases:
-    - ``opening``: briefly introduce the topic and ask 1 question grounded in a concrete example.
-    - ``middle`` (default): two-beat turn — answer the previous turn + concrete example + 1 follow-up question.
+    - ``opening``: briefly introduce the topic and ask 1-2 focused questions (concrete detail encouraged as hint).
+    - ``middle`` (default): reply naturally and ask 1-2 follow-up questions (concrete detail & continuity are hints).
     - ``confirm``: brief natural confirmation; short text (>= 6 chars), 0 questions, and no forced example are allowed.
     - ``closing``: brief natural confirmation; 0 questions and no forced example are allowed.
     """
@@ -463,7 +466,8 @@ def check_student_chat_style(
             _add_issue(
                 issues,
                 "NO_CONCRETE_EXAMPLE",
-                "Missing a concrete business example/scenario (e.g., 比如 / 举个例子 / 像……这样 / 要是 / 如果……的话 / 假如).",
+                "Consider mentioning a quick concrete business detail (e.g., an amount, duration, status change, or short example) if it helps clarify your question.",
+                severity="hint",
             )
     else:
         # closing & confirm: 0 questions and no forced example allowed; only guard against multi-question blitz.
