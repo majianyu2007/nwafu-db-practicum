@@ -3,20 +3,23 @@
 
 Runs a full init --with-sample -> build --encoding both -> check --strict cycle
 inside tempfile.TemporaryDirectory(), verifying every orchestrated sub-tool:
-  1. Edraw TFD + DFD + ER (.edx + .svg)
-  2. SSOT table renderer (.typ + .md)
+  1. Edraw TFD + DFD (multi-tab .edx + per-page .svg) + ER (.edx + .svg)
+  2. SSOT table renderer (.typ + .md + 5-sheet .xlsx, accurate emitted tracking)
   3. Oracle 19c SQL packager (UTF-8 + GBK mirror + Windows runners)
   4. Editable PPTX builder (defense.pptx + speaker notes)
-  5. Unified QA / Oracle / PPT audit dashboard (PASS)
+  5. Optional Typst report/slides compilation (--root <workspace_dir>)
+  6. Unified QA / Oracle / PPT audit dashboard (PASS)
 """
 
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
@@ -59,7 +62,18 @@ class TestPracticumWorkspace(unittest.TestCase):
             self.assertEqual(build_res.returncode, 0, build_res.stderr or build_res.stdout)
             build_data = json.loads(build_res.stdout)
             self.assertTrue(build_data["ok"])
-            self.assertTrue(all(s["status"] == "SKIPPED" for s in build_data["stages"]))
+            for s in build_data["stages"]:
+                if s["stage"] == "typst" and shutil.which("typst"):
+                    self.assertEqual(s["status"], "PASS", f"Expected starter typst docs to compile: {s}")
+                else:
+                    self.assertEqual(s["status"], "SKIPPED", f"Expected {s['stage']} SKIPPED: {s}")
+
+            # Removing starter .typ docs makes typst stage gracefully SKIPPED too
+            for typ_f in list((ws / "report").glob("*.typ")) + list((ws / "ppt").glob("*.typ")):
+                typ_f.unlink()
+            typ_skip = _run("build", "--dir", str(ws), "--only", "typst", "--json")
+            self.assertEqual(typ_skip.returncode, 0, typ_skip.stderr or typ_skip.stdout)
+            self.assertEqual(json.loads(typ_skip.stdout)["stages"][0]["status"], "SKIPPED")
 
             check_res = _run("check", "--dir", str(ws), "--strict", "--json")
             self.assertEqual(check_res.returncode, 0, check_res.stderr or check_res.stdout)
@@ -101,16 +115,21 @@ class TestPracticumWorkspace(unittest.TestCase):
             for stage in ("diagrams", "tables", "sql", "ppt"):
                 self.assertEqual(status_map.get(stage), "PASS", f"Stage {stage} not PASS: {build_data}")
 
-            # Verify TFD, DFD, ER .edx & .svg outputs
+            # Verify TFD, DFD (single multi-tab .edx + individual .svg), ER outputs
             for mode in ("tfd", "dfd", "er"):
                 mode_dir = ws / "diagrams" / mode
                 self.assertTrue(list(mode_dir.glob("*.edx")), f"No .edx generated for {mode}")
                 self.assertTrue(list(mode_dir.glob("*.svg")), f"No .svg generated for {mode}")
+            dfd_edx_files = sorted((ws / "diagrams" / "dfd").glob("*.edx"))
+            self.assertEqual([p.name for p in dfd_edx_files], ["dfd_all_tabs.edx"])
 
-            # Verify Typst & Markdown table outputs
+            # Verify Typst, Markdown, and 5-sheet XLSX table outputs
             tables_dir = ws / "report" / "tables"
             self.assertTrue(list(tables_dir.glob("*.typ")), "No .typ table fragments generated")
             self.assertTrue(list(tables_dir.glob("*.md")), "No .md tables generated")
+            self.assertTrue((tables_dir / "dd_tables.xlsx").is_file(), "Missing 5-sheet dd_tables.xlsx")
+            tables_stage = next(s for s in build_data["stages"] if s["stage"] == "tables")
+            self.assertIn("report/tables/dd_tables.xlsx", tables_stage["details"]["emitted"])
 
             # Verify Oracle UTF-8 + GBK mirror bundle
             sql_dist = ws / "sql" / "dist"
@@ -149,6 +168,113 @@ class TestPracticumWorkspace(unittest.TestCase):
             self.assertEqual([s["stage"] for s in data["stages"]], ["sql"])
             self.assertEqual(data["stages"][0]["status"], "PASS")
             self.assertFalse((ws / "diagrams" / "dfd").exists())
+
+    def test_tables_emits_xlsx_and_ignores_stale_untouched_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="practicum_tables_") as tmp:
+            ws = Path(tmp) / "tables_ws"
+            init_res = _run("init", "--title", "表格新鲜度测试", "--out", str(ws), "--with-sample")
+            self.assertEqual(init_res.returncode, 0, init_res.stderr or init_res.stdout)
+
+            tables_dir = ws / "report" / "tables"
+            stale_file = tables_dir / "stale_untouched.tmp"
+            stale_file.write_text("old", encoding="utf-8")
+
+            build_res = _run("build", "--dir", str(ws), "--only", "tables", "--json")
+            self.assertEqual(build_res.returncode, 0, build_res.stderr or build_res.stdout)
+            stage = json.loads(build_res.stdout)["stages"][0]
+            self.assertEqual(stage["status"], "PASS")
+            emitted = stage["details"]["emitted"]
+            self.assertIn("report/tables/dd_tables.xlsx", emitted)
+            self.assertIn("report/tables/dd_tables.typ", emitted)
+            self.assertIn("report/tables/dd_tables.md", emitted)
+            self.assertNotIn("report/tables/stale_untouched.tmp", emitted)
+
+            # When only relations.json has content, stale dd_tables.xlsx must NOT be reported emitted
+            (ws / "specs" / "dd.json").write_text(
+                json.dumps({"data_items": [], "data_structures": [], "data_flows": [], "processes": [], "data_stores": []}),
+                encoding="utf-8",
+            )
+            rel_only_res = _run("build", "--dir", str(ws), "--only", "tables", "--json")
+            self.assertEqual(rel_only_res.returncode, 0, rel_only_res.stderr or rel_only_res.stdout)
+            rel_stage = json.loads(rel_only_res.stdout)["stages"][0]
+            self.assertEqual(rel_stage["details"]["format"], "both")
+            self.assertNotIn("report/tables/dd_tables.xlsx", rel_stage["details"]["emitted"])
+            self.assertIn("report/tables/schema_tables.typ", rel_stage["details"]["emitted"])
+
+    def test_diagrams_synthesizes_multitab_dfd_and_tfd_edx(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="practicum_multitab_") as tmp:
+            ws = Path(tmp) / "multitab_ws"
+            init_res = _run("init", "--title", "多页签合成测试", "--out", str(ws), "--with-sample")
+            self.assertEqual(init_res.returncode, 0, init_res.stderr or init_res.stdout)
+
+            # Add a second TFD spec + a wrapper bundle inside specs/dfd/ (must be ignored)
+            tfd_dir = ws / "specs" / "tfd"
+            tfd_src = next(tfd_dir.glob("*.json"))
+            tfd2_data = json.loads(tfd_src.read_text(encoding="utf-8"))
+            tfd2_data["title"] = "第二业务流程图"
+            tfd2_data["page_name"] = "TFD-2"
+            (tfd_dir / "tfd_02_second.json").write_text(json.dumps(tfd2_data, ensure_ascii=False), encoding="utf-8")
+
+            dfd_dir = ws / "specs" / "dfd"
+            fake_bundle = dfd_dir / "dfd_bundle.json"
+            fake_bundle.write_text(json.dumps({"pages": [{"page_name": "SHOULD_IGNORE"}]}, ensure_ascii=False), encoding="utf-8")
+
+            build_res = _run("build", "--dir", str(ws), "--only", "diagrams", "--json")
+            self.assertEqual(build_res.returncode, 0, build_res.stderr or build_res.stdout)
+            stage = json.loads(build_res.stdout)["stages"][0]
+            self.assertEqual(stage["status"], "PASS", stage)
+
+            dfd_edx = ws / "diagrams" / "dfd" / "dfd_all_tabs.edx"
+            tfd_edx = ws / "diagrams" / "tfd" / "tfd_all_tabs.edx"
+            self.assertTrue(dfd_edx.is_file())
+            self.assertTrue(tfd_edx.is_file())
+            self.assertEqual([p.name for p in (ws / "diagrams" / "dfd").glob("*.edx")], ["dfd_all_tabs.edx"])
+            self.assertEqual([p.name for p in (ws / "diagrams" / "tfd").glob("*.edx")], ["tfd_all_tabs.edx"])
+
+            # Verify DFD page order & count (bundle wrapper ignored)
+            root = ET.fromstring(dfd_edx.read_text(encoding="utf-8"))
+            pages = [el.attrib.get("Name", "") for el in root.findall("./Page")]
+            expected_count = len([p for p in dfd_dir.glob("*.json") if p.name != "dfd_bundle.json"])
+            self.assertEqual(len(pages), expected_count)
+            self.assertEqual(pages, ["0层DFD", "1层DFD", "2层DFD-P1", "2层DFD-P2", "2层DFD-P3"])
+
+            tfd_root = ET.fromstring(tfd_edx.read_text(encoding="utf-8"))
+            self.assertEqual(len(tfd_root.findall("./Page")), 2)
+
+            # Individual SVGs exist for each single-page spec
+            for p in dfd_dir.glob("*.json"):
+                if p.name != "dfd_bundle.json":
+                    self.assertTrue((ws / "diagrams" / "dfd" / f"{p.stem}.svg").is_file())
+            for p in tfd_dir.glob("*.json"):
+                self.assertTrue((ws / "diagrams" / "tfd" / f"{p.stem}.svg").is_file())
+
+    @unittest.skipUnless(shutil.which("typst"), "typst CLI not installed")
+    def test_typst_build_uses_workspace_root_for_parent_svg(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="practicum_typst_") as tmp:
+            ws = Path(tmp) / "typst_ws"
+            init_res = _run("init", "--title", "Typst根路径测试", "--out", str(ws), "--with-sample")
+            self.assertEqual(init_res.returncode, 0, init_res.stderr or init_res.stdout)
+
+            # Build diagrams first so diagrams/er/er_global.svg exists
+            diag_res = _run("build", "--dir", str(ws), "--only", "diagrams")
+            self.assertEqual(diag_res.returncode, 0, diag_res.stderr or diag_res.stdout)
+
+            # Author a report/*.typ referencing ../diagrams/er/er_global.svg (requires --root <ws>)
+            custom_typ = ws / "report" / "custom_report.typ"
+            custom_typ.write_text(
+                '#set page(paper: "a4")\n= Test\n#image("../diagrams/er/er_global.svg", width: 80%)\n',
+                encoding="utf-8",
+            )
+            # Also create a broken fragment under report/tables/ to confirm fragments are excluded
+            (ws / "report" / "tables" / "fragment_only.typ").write_text("#not_a_standalone_doc(", encoding="utf-8")
+
+            build_res = _run("build", "--dir", str(ws), "--only", "typst", "--json")
+            self.assertEqual(build_res.returncode, 0, build_res.stderr or build_res.stdout)
+            stage = json.loads(build_res.stdout)["stages"][0]
+            self.assertEqual(stage["status"], "PASS", stage)
+            self.assertTrue((ws / "report" / "custom_report.pdf").is_file())
+            self.assertIn("report/custom_report.pdf", stage["details"]["emitted"])
+            self.assertFalse((ws / "report" / "tables" / "fragment_only.pdf").exists())
 
 
 if __name__ == "__main__":

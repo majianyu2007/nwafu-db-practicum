@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -83,13 +84,13 @@ EMPTY_RELATIONS = {"relations": []}
 TFD_README = """# TFD 业务流程图规格目录 (`specs/tfd/`)
 
 在此放置符合 `scripts/edraw/generate_edraw.py --mode tfd` 规范的 `*.json` 文件。
-运行 `build` 后，会在 `diagrams/tfd/` 下生成对应 `.edx` 与 `.svg`。
+运行 `build` 后，当存在多份 TFD 规格时会自动在 `diagrams/tfd/` 下合成单个多页签 `tfd_all_tabs.edx` 及各页 `.svg` 预览；单份规格输出同名 `.edx` 与 `.svg`。
 """
 
 DFD_README = """# DFD 数据流程图规格目录 (`specs/dfd/`)
 
 在此放置顶层（0层）、1层与2层 DFD 的 `*.json` 文件（如 `dfd_l0.json`、`dfd_l1.json`、`dfd_l2_p1.json`）。
-运行 `build` 后，会在 `diagrams/dfd/` 下生成 `.edx` 与 `.svg`；运行 `check` 会自动核验层次平衡与红线。
+运行 `build` 后，多份单页规格会按 `第一层 → 第二层 → 第三层` 自动在 `diagrams/dfd/` 下合成单个多页签 `dfd_all_tabs.edx` 及各页 `.svg` 预览（自动忽略目录内 `*_bundle.json` 包装文件）；运行 `check` 会自动核验层次平衡与红线。
 """
 
 ER_README = """# E-R 图规格目录 (`specs/er/`)
@@ -211,6 +212,92 @@ def _list_top_sql_files(directory: Path) -> list[Path]:
     return sorted(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() == ".sql")
 
 
+def _list_top_typ_files(directory: Path) -> list[Path]:
+    """List top-level .typ document files only (excludes subdirectories like report/tables/)."""
+    if not directory.is_dir():
+        return []
+    return sorted(
+        p
+        for p in directory.iterdir()
+        if p.is_file() and p.suffix.lower() == ".typ" and not p.name.startswith("_")
+    )
+
+
+def _snapshot_files(directory: Path, *, recursive: bool = False) -> dict[Path, tuple[int, int]]:
+    if not directory.is_dir():
+        return {}
+    it = directory.rglob("*") if recursive else directory.iterdir()
+    snap: dict[Path, tuple[int, int]] = {}
+    for p in it:
+        if p.is_file():
+            st = p.stat()
+            snap[p.resolve()] = (st.st_mtime_ns, st.st_size)
+    return snap
+
+
+def _diff_emitted(
+    ws_dir: Path,
+    before: dict[Path, tuple[int, int]],
+    after: dict[Path, tuple[int, int]],
+) -> list[str]:
+    changed: list[str] = []
+    for p, meta in sorted(after.items()):
+        if before.get(p) != meta:
+            changed.append(str(p.relative_to(ws_dir)))
+    return changed
+
+
+_NATURAL_NUM_RE = re.compile(r"(\d+)")
+_DFD_BOUNDARY_RE = re.compile(r"^P(\d+)(?:\.(\d+))?$", re.IGNORECASE)
+
+
+def _natural_key(text: str) -> list[int | str]:
+    return [int(part) if part.isdigit() else part.lower() for part in _NATURAL_NUM_RE.split(text)]
+
+
+def _is_bundle_spec(path: Path, data: Any | None = None) -> bool:
+    stem = path.stem.lower()
+    if stem.endswith("_bundle") or stem == "bundle":
+        return True
+    if data is None:
+        data = _load_json(path)
+    return isinstance(data, dict) and isinstance(data.get("pages"), list)
+
+
+def _dfd_sort_key(path: Path, data: dict[str, Any]) -> tuple[int, int, int, list[int | str]]:
+    """Order DFD pages canonically: L0 (第一层) -> L1 (第二层) -> L2 (第三层——P1, P2, ...)."""
+    page_name = str(data.get("page_name") or "")
+    boundary = data.get("boundary")
+    b_id = str(boundary.get("id") or "").strip() if isinstance(boundary, dict) else ""
+
+    if b_id:
+        if b_id.upper() == "P0":
+            return (1, 0, 0, _natural_key(path.stem))
+        m = _DFD_BOUNDARY_RE.match(b_id)
+        if m:
+            return (2, int(m.group(1)), int(m.group(2) or 0), _natural_key(path.stem))
+    if "第一层" in page_name or "0层" in page_name:
+        return (0, 0, 0, _natural_key(path.stem))
+    if "第二层" in page_name or "1层" in page_name:
+        return (1, 0, 0, _natural_key(path.stem))
+    if "第三层" in page_name or "2层" in page_name:
+        return (2, 999, 0, _natural_key(path.stem))
+    stem_low = path.stem.lower()
+    if re.search(r"(^|_)l0($|_)", stem_low) or "context" in stem_low:
+        return (0, 0, 0, _natural_key(path.stem))
+    if re.search(r"(^|_)l1($|_)", stem_low):
+        return (1, 0, 0, _natural_key(path.stem))
+    if re.search(r"(^|_)l2($|_)", stem_low):
+        return (2, 999, 0, _natural_key(path.stem))
+    if not boundary:
+        return (0, 0, 0, _natural_key(path.stem))
+    return (2, 999, 0, _natural_key(path.stem))
+
+
+def _find_typst_bin() -> str | None:
+    return shutil.which("typst")
+
+
 def _pick_er_file(er_dir: Path) -> Path | None:
     files = _list_json_files(er_dir)
     if not files:
@@ -276,33 +363,237 @@ def _stage_result(
 
 
 def _seed_sample_sql(sql_src_dir: Path, service: str, dmp_file: str) -> list[str]:
-    """Generate strict-passing sample Oracle 19c source SQL files via package_sql.py --init."""
-    copied: list[str] = []
-    if not ORACLE_PKG_SCRIPT.is_file():
-        return copied
-    with tempfile.TemporaryDirectory(prefix="nwafu_sql_seed_") as tmp:
-        tmp_dir = Path(tmp)
-        proc = _run_cmd(
-            [
-                sys.executable,
-                str(ORACLE_PKG_SCRIPT),
-                "--init",
-                "--out-dir",
-                str(tmp_dir),
-                "--service",
-                service,
-                "--dmp-file",
-                dmp_file,
-            ]
+    """Generate strict-passing sample Oracle 19c SQL aligned with valid_project/relations.json."""
+    _ = (service, dmp_file)  # retained in manifest / passed to package_sql.py
+    schema_sql = """-- 01_schema.sql: 玩具进销存管理系统示例建表脚本（与 specs/relations.json 一致）
+SET DEFINE OFF;
+
+CREATE TABLE Supplier (
+    SupNo    VARCHAR2(12)  NOT NULL,
+    SupName  VARCHAR2(80)  NOT NULL,
+    SupPhone VARCHAR2(20)  NOT NULL,
+    CONSTRAINT pk_supplier PRIMARY KEY (SupNo),
+    CONSTRAINT uq_supplier_phone UNIQUE (SupPhone)
+);
+
+CREATE TABLE Toy (
+    ToyNo     VARCHAR2(12)  NOT NULL,
+    ToyName   VARCHAR2(80)  NOT NULL,
+    StockQty  NUMBER(10,0)  DEFAULT 0 NOT NULL,
+    SalePrice NUMBER(10,2)  NOT NULL,
+    CONSTRAINT pk_toy PRIMARY KEY (ToyNo),
+    CONSTRAINT ck_toy_stock CHECK (StockQty >= 0),
+    CONSTRAINT ck_toy_price CHECK (SalePrice > 0)
+);
+
+CREATE TABLE Customer (
+    CustNo   VARCHAR2(12)  NOT NULL,
+    CustName VARCHAR2(60)  NOT NULL,
+    Phone    VARCHAR2(20)  NOT NULL,
+    CONSTRAINT pk_customer PRIMARY KEY (CustNo),
+    CONSTRAINT uq_customer_phone UNIQUE (Phone)
+);
+
+CREATE TABLE Purchase (
+    PurNo   VARCHAR2(16) NOT NULL,
+    PurDate DATE         NOT NULL,
+    SupNo   VARCHAR2(12) NOT NULL,
+    CONSTRAINT pk_purchase PRIMARY KEY (PurNo),
+    CONSTRAINT fk_purchase_supplier FOREIGN KEY (SupNo) REFERENCES Supplier (SupNo)
+);
+
+CREATE TABLE PurchaseItem (
+    PurNo     VARCHAR2(16) NOT NULL,
+    ToyNo     VARCHAR2(12) NOT NULL,
+    Qty       NUMBER(10,0) NOT NULL,
+    UnitPrice NUMBER(10,2) NOT NULL,
+    CONSTRAINT pk_purchaseitem PRIMARY KEY (PurNo, ToyNo),
+    CONSTRAINT fk_pi_purchase FOREIGN KEY (PurNo) REFERENCES Purchase (PurNo),
+    CONSTRAINT fk_pi_toy FOREIGN KEY (ToyNo) REFERENCES Toy (ToyNo),
+    CONSTRAINT ck_pi_qty CHECK (Qty > 0),
+    CONSTRAINT ck_pi_price CHECK (UnitPrice > 0)
+);
+
+CREATE TABLE Damage (
+    DmgNo   VARCHAR2(16)  NOT NULL,
+    ToyNo   VARCHAR2(12)  NOT NULL,
+    DmgQty  NUMBER(10,0)  NOT NULL,
+    Reason  VARCHAR2(120) NOT NULL,
+    DmgDate DATE          NOT NULL,
+    CONSTRAINT pk_damage PRIMARY KEY (DmgNo),
+    CONSTRAINT fk_damage_toy FOREIGN KEY (ToyNo) REFERENCES Toy (ToyNo),
+    CONSTRAINT ck_damage_qty CHECK (DmgQty > 0)
+);
+
+CREATE TABLE Sale (
+    SaleNo   VARCHAR2(16) NOT NULL,
+    SaleDate DATE         NOT NULL,
+    CustNo   VARCHAR2(12) NOT NULL,
+    CONSTRAINT pk_sale PRIMARY KEY (SaleNo),
+    CONSTRAINT fk_sale_customer FOREIGN KEY (CustNo) REFERENCES Customer (CustNo)
+);
+
+CREATE TABLE SaleItem (
+    SaleNo    VARCHAR2(16) NOT NULL,
+    ToyNo     VARCHAR2(12) NOT NULL,
+    Qty       NUMBER(10,0) NOT NULL,
+    UnitPrice NUMBER(10,2) NOT NULL,
+    CONSTRAINT pk_saleitem PRIMARY KEY (SaleNo, ToyNo),
+    CONSTRAINT fk_si_sale FOREIGN KEY (SaleNo) REFERENCES Sale (SaleNo),
+    CONSTRAINT fk_si_toy FOREIGN KEY (ToyNo) REFERENCES Toy (ToyNo),
+    CONSTRAINT ck_si_qty CHECK (Qty > 0),
+    CONSTRAINT ck_si_price CHECK (UnitPrice > 0)
+);
+"""
+    sup_names = [
+        "星辰积木厂", "乐童木玩", "云帆模型", "童趣毛绒", "智慧拼图",
+        "彩虹益智", "青禾科教", "海贝动漫", "森语桌游", "跃动滑板",
+    ]
+    toy_names = [
+        "城堡积木套装", "原木轨道火车", "遥控越野车", "长耳兔毛绒", "世界地图拼图",
+        "磁力几何片", "太阳能机器人", "桌面航海棋", "声光工程车", "儿童平衡滑板",
+    ]
+    cust_names = [
+        "林小禾", "陈启明", "周雨桐", "赵景行", "吴思远",
+        "郑安然", "王书瑶", "孙明泽", "徐知夏", "胡景辰",
+    ]
+    dmg_reasons = [
+        "外箱受潮", "运输挤压破损", "展品零件缺失", "陈列掉漆", "包装封口开裂",
+        "电池仓接触不良", "轮轴卡滞", "布面轻微勾丝", "卡片折角", "漆面划痕",
+    ]
+
+    data_lines = [
+        "-- 02_data.sql: 玩具进销存管理系统示例数据（每表 10 条）",
+        "SET DEFINE OFF;",
+        "",
+    ]
+    for i in range(1, 11):
+        data_lines.append(
+            f"INSERT INTO Supplier (SupNo, SupName, SupPhone) VALUES ('SUP{i:03d}', '{sup_names[i-1]}', '1380000{i:04d}');"
         )
-        if proc.returncode != 0:
-            raise RuntimeError(f"Failed to seed sample SQL via package_sql.py: {proc.stderr.strip() or proc.stdout.strip()}")
-        for name in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql"):
-            src = tmp_dir / name
-            if src.is_file():
-                dst = sql_src_dir / name
-                shutil.copy2(src, dst)
-                copied.append(str(dst.relative_to(sql_src_dir.parent.parent)))
+    data_lines.append("")
+    for i in range(1, 11):
+        data_lines.append(
+            f"INSERT INTO Toy (ToyNo, ToyName, StockQty, SalePrice) VALUES ('TOY{i:03d}', '{toy_names[i-1]}', {40 + i * 5}, {29 + i * 10}.00);"
+        )
+    data_lines.append("")
+    for i in range(1, 11):
+        data_lines.append(
+            f"INSERT INTO Customer (CustNo, CustName, Phone) VALUES ('CUS{i:03d}', '{cust_names[i-1]}', '1390000{i:04d}');"
+        )
+    data_lines.append("")
+    for i in range(1, 11):
+        data_lines.append(
+            f"INSERT INTO Purchase (PurNo, PurDate, SupNo) VALUES ('PUR2026{i:03d}', TO_DATE('2026-09-{i:02d}', 'YYYY-MM-DD'), 'SUP{i:03d}');"
+        )
+    data_lines.append("")
+    for i in range(1, 11):
+        data_lines.append(
+            f"INSERT INTO PurchaseItem (PurNo, ToyNo, Qty, UnitPrice) VALUES ('PUR2026{i:03d}', 'TOY{i:03d}', {10 + i}, {18 + i * 6}.00);"
+        )
+    data_lines.append("")
+    for i in range(1, 11):
+        data_lines.append(
+            f"INSERT INTO Damage (DmgNo, ToyNo, DmgQty, Reason, DmgDate) VALUES ('DMG2026{i:03d}', 'TOY{i:03d}', {(i % 3) + 1}, '{dmg_reasons[i-1]}', TO_DATE('2026-10-{i:02d}', 'YYYY-MM-DD'));"
+        )
+    data_lines.append("")
+    for i in range(1, 11):
+        data_lines.append(
+            f"INSERT INTO Sale (SaleNo, SaleDate, CustNo) VALUES ('SAL2026{i:03d}', TO_DATE('2026-11-{i:02d}', 'YYYY-MM-DD'), 'CUS{i:03d}');"
+        )
+    data_lines.append("")
+    for i in range(1, 11):
+        data_lines.append(
+            f"INSERT INTO SaleItem (SaleNo, ToyNo, Qty, UnitPrice) VALUES ('SAL2026{i:03d}', 'TOY{i:03d}', {(i % 4) + 1}, {29 + i * 10}.00);"
+        )
+    data_lines.extend(["", "COMMIT;", ""])
+    data_sql = "\n".join(data_lines)
+
+    objects_sql = """-- 03_objects.sql: 索引、视图、存储过程与触发器示例
+SET DEFINE OFF;
+
+CREATE INDEX idx_purchase_supno ON Purchase (SupNo);
+CREATE INDEX idx_sale_custno ON Sale (CustNo);
+CREATE INDEX idx_damage_toyno ON Damage (ToyNo);
+
+CREATE OR REPLACE VIEW v_toy_sales_summary AS
+SELECT t.ToyNo,
+       t.ToyName,
+       NVL(SUM(si.Qty), 0) AS TotalSoldQty,
+       NVL(SUM(si.Qty * si.UnitPrice), 0) AS TotalSalesAmt
+FROM Toy t
+LEFT JOIN SaleItem si ON si.ToyNo = t.ToyNo
+GROUP BY t.ToyNo, t.ToyName;
+
+CREATE OR REPLACE VIEW v_instock_toys AS
+SELECT ToyNo, ToyName, StockQty, SalePrice
+FROM Toy
+WHERE StockQty > 0
+WITH CHECK OPTION;
+
+CREATE OR REPLACE PROCEDURE sp_restock_toy (
+    p_toy_no IN Toy.ToyNo%TYPE,
+    p_qty    IN NUMBER
+) IS
+BEGIN
+    IF p_qty <= 0 THEN
+        RAISE_APPLICATION_ERROR(-20001, '补货数量必须大于 0');
+    END IF;
+    UPDATE Toy
+    SET StockQty = StockQty + p_qty
+    WHERE ToyNo = p_toy_no;
+    IF SQL%ROWCOUNT = 0 THEN
+        RAISE_APPLICATION_ERROR(-20002, '未找到指定玩具编号');
+    END IF;
+    COMMIT;
+END sp_restock_toy;
+/
+
+CREATE OR REPLACE TRIGGER trg_si_after_insert
+AFTER INSERT ON SaleItem
+FOR EACH ROW
+BEGIN
+    UPDATE Toy
+    SET StockQty = StockQty - :NEW.Qty
+    WHERE ToyNo = :NEW.ToyNo;
+END trg_si_after_insert;
+/
+"""
+
+    verify_sql = """-- 04_verify.sql: 核验脚本
+SET DEFINE OFF;
+SET SERVEROUTPUT ON;
+
+SELECT 'SUPPLIER' AS tbl, COUNT(*) AS cnt FROM Supplier
+UNION ALL SELECT 'TOY', COUNT(*) FROM Toy
+UNION ALL SELECT 'CUSTOMER', COUNT(*) FROM Customer
+UNION ALL SELECT 'PURCHASE', COUNT(*) FROM Purchase
+UNION ALL SELECT 'PURCHASEITEM', COUNT(*) FROM PurchaseItem
+UNION ALL SELECT 'DAMAGE', COUNT(*) FROM Damage
+UNION ALL SELECT 'SALE', COUNT(*) FROM Sale
+UNION ALL SELECT 'SALEITEM', COUNT(*) FROM SaleItem;
+
+SELECT ToyNo, ToyName, TotalSoldQty, TotalSalesAmt
+FROM v_toy_sales_summary
+ORDER BY TotalSalesAmt DESC;
+
+BEGIN
+    DBMS_OUTPUT.PUT_LINE('Toy sample verification completed.');
+END;
+/
+"""
+
+    files = {
+        "01_schema.sql": schema_sql,
+        "02_data.sql": data_sql,
+        "03_objects.sql": objects_sql,
+        "04_verify.sql": verify_sql,
+    }
+    copied: list[str] = []
+    for name, content in files.items():
+        dst = sql_src_dir / name
+        dst.write_text(content, encoding="utf-8")
+        copied.append(str(dst.relative_to(sql_src_dir.parent.parent)))
     return copied
 
 
@@ -448,31 +739,21 @@ def _build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[s
         ("dfd", ws_dir / paths["dfd_dir"]),
         ("er", ws_dir / paths["er_dir"]),
     )
-    specs_to_run: list[tuple[str, Path]] = []
-    for mode, directory in mode_dirs:
-        for spec_file in _list_json_files(directory):
-            specs_to_run.append((mode, spec_file))
-
-    if not specs_to_run:
-        return _stage_result("diagrams", "SKIPPED", "No TFD/DFD/ER JSON specs authored yet")
-
     out_root = ws_dir / paths["diagrams_dir"]
     emitted: list[str] = []
     errors: list[str] = []
     per_mode: dict[str, int] = {"tfd": 0, "dfd": 0, "er": 0}
+    bundled_notes: list[str] = []
+    total_units = 0
 
-    for mode, spec_file in specs_to_run:
-        mode_out = out_root / mode
-        mode_out.mkdir(parents=True, exist_ok=True)
-        out_edx = mode_out / f"{spec_file.stem}.edx"
-        out_svg = mode_out / f"{spec_file.stem}.svg"
+    def _run_edraw(mode: str, spec_path: Path, out_edx: Path, out_svg: Path) -> subprocess.CompletedProcess[str]:
         cmd = [
             sys.executable,
             str(EDRAW_SCRIPT),
             "--mode",
             mode,
             "--spec",
-            str(spec_file),
+            str(spec_path),
             "--out-edx",
             str(out_edx),
             "--out-svg",
@@ -480,32 +761,134 @@ def _build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[s
         ]
         if strict:
             cmd.append("--strict")
-        proc = _run_cmd(cmd)
-        if proc.returncode != 0:
-            err_msg = _trim_output(proc.stderr or proc.stdout, max_lines=6)
-            errors.append(f"[{mode}] {spec_file.name}: {err_msg or f'exit {proc.returncode}'}")
-        else:
-            per_mode[mode] += 1
-            emitted.append(str(out_edx.relative_to(ws_dir)))
-            if out_svg.is_file():
-                emitted.append(str(out_svg.relative_to(ws_dir)))
-            else:
-                for p in sorted(mode_out.glob(f"{spec_file.stem}_p*.svg")):
-                    emitted.append(str(p.relative_to(ws_dir)))
+        return _run_cmd(cmd)
 
+    for mode, directory in mode_dirs:
+        all_files = _list_json_files(directory)
+        single_specs: list[tuple[Path, dict[str, Any]]] = []
+        dir_bundles: list[Path] = []
+        for spec_file in all_files:
+            data = _load_json(spec_file)
+            if not isinstance(data, dict):
+                total_units += 1
+                errors.append(f"[{mode}] {spec_file.name}: invalid JSON or non-object spec")
+                continue
+            if _is_bundle_spec(spec_file, data):
+                dir_bundles.append(spec_file)
+            else:
+                single_specs.append((spec_file, data))
+
+        mode_out = out_root / mode
+
+        if mode in ("dfd", "tfd"):
+            if len(single_specs) >= 2:
+                total_units += 1
+                if mode == "dfd":
+                    ordered = sorted(single_specs, key=lambda item: _dfd_sort_key(item[0], item[1]))
+                else:
+                    ordered = sorted(single_specs, key=lambda item: _natural_key(item[0].stem))
+
+                mode_out.mkdir(parents=True, exist_ok=True)
+                out_edx = mode_out / f"{mode}_all_tabs.edx"
+                bundle_payload = {"pages": [data for _, data in ordered]}
+                with tempfile.TemporaryDirectory(prefix=f"nwafu_{mode}_bundle_") as tmp:
+                    tmp_dir = Path(tmp)
+                    tmp_bundle = tmp_dir / f"{mode}_all_tabs.json"
+                    tmp_svg_base = tmp_dir / f"{mode}_all_tabs.svg"
+                    _write_json(tmp_bundle, bundle_payload)
+                    proc = _run_edraw(mode, tmp_bundle, out_edx, tmp_svg_base)
+                    if proc.returncode != 0:
+                        err_msg = _trim_output(proc.stderr or proc.stdout, max_lines=6)
+                        errors.append(f"[{mode}] {out_edx.name}: {err_msg or f'exit {proc.returncode}'}")
+                    else:
+                        per_mode[mode] += len(ordered)
+                        bundled_notes.append(f"{mode.upper()}={len(ordered)}p->1edx")
+                        emitted.append(str(out_edx.relative_to(ws_dir)))
+                        for idx, (spec_file, _) in enumerate(ordered, start=1):
+                            gen_svg = tmp_dir / f"{mode}_all_tabs_p{idx}.svg"
+                            if gen_svg.is_file():
+                                dst_svg = mode_out / f"{spec_file.stem}.svg"
+                                shutil.copyfile(gen_svg, dst_svg)
+                                emitted.append(str(dst_svg.relative_to(ws_dir)))
+                continue
+
+            if len(single_specs) == 1:
+                spec_file, _ = single_specs[0]
+                total_units += 1
+                mode_out.mkdir(parents=True, exist_ok=True)
+                before = _snapshot_files(mode_out)
+                out_edx = mode_out / f"{spec_file.stem}.edx"
+                out_svg = mode_out / f"{spec_file.stem}.svg"
+                proc = _run_edraw(mode, spec_file, out_edx, out_svg)
+                if proc.returncode != 0:
+                    err_msg = _trim_output(proc.stderr or proc.stdout, max_lines=6)
+                    errors.append(f"[{mode}] {spec_file.name}: {err_msg or f'exit {proc.returncode}'}")
+                else:
+                    per_mode[mode] += 1
+                    after = _snapshot_files(mode_out)
+                    emitted.extend(_diff_emitted(ws_dir, before, after))
+                continue
+
+            # No single-page specs in specs/{mode}/: fall back to explicit bundle JSON
+            explicit_bundles = list(dir_bundles)
+            if not explicit_bundles:
+                ext_bundle = ws_dir / "specs" / f"{mode}_bundle.json"
+                if ext_bundle.is_file() and _is_bundle_spec(ext_bundle):
+                    explicit_bundles.append(ext_bundle)
+
+            for bundle_file in explicit_bundles:
+                total_units += 1
+                mode_out.mkdir(parents=True, exist_ok=True)
+                before = _snapshot_files(mode_out)
+                out_edx = mode_out / f"{bundle_file.stem}.edx"
+                out_svg = mode_out / f"{bundle_file.stem}.svg"
+                proc = _run_edraw(mode, bundle_file, out_edx, out_svg)
+                if proc.returncode != 0:
+                    err_msg = _trim_output(proc.stderr or proc.stdout, max_lines=6)
+                    errors.append(f"[{mode}] {bundle_file.name}: {err_msg or f'exit {proc.returncode}'}")
+                else:
+                    b_data = _load_json(bundle_file)
+                    n_pages = len(b_data["pages"]) if isinstance(b_data, dict) and isinstance(b_data.get("pages"), list) else 1
+                    per_mode[mode] += n_pages
+                    bundled_notes.append(f"{mode.upper()}={n_pages}p->1edx")
+                    after = _snapshot_files(mode_out)
+                    emitted.extend(_diff_emitted(ws_dir, before, after))
+            continue
+
+        # ER mode (and any other non-bundled mode): emit one .edx + .svg per spec
+        for spec_file in [p for p, _ in single_specs] + dir_bundles:
+            total_units += 1
+            mode_out.mkdir(parents=True, exist_ok=True)
+            before = _snapshot_files(mode_out)
+            out_edx = mode_out / f"{spec_file.stem}.edx"
+            out_svg = mode_out / f"{spec_file.stem}.svg"
+            proc = _run_edraw(mode, spec_file, out_edx, out_svg)
+            if proc.returncode != 0:
+                err_msg = _trim_output(proc.stderr or proc.stdout, max_lines=6)
+                errors.append(f"[{mode}] {spec_file.name}: {err_msg or f'exit {proc.returncode}'}")
+            else:
+                per_mode[mode] += 1
+                after = _snapshot_files(mode_out)
+                emitted.extend(_diff_emitted(ws_dir, before, after))
+
+    if total_units == 0:
+        return _stage_result("diagrams", "SKIPPED", "No TFD/DFD/ER JSON specs authored yet")
+
+    emitted = sorted(dict.fromkeys(emitted))
     counts_desc = ", ".join(f"{m.upper()}={c}" for m, c in per_mode.items() if c > 0)
+    bundle_suffix = f" [multi-tab: {', '.join(bundled_notes)}]" if bundled_notes else ""
     if errors:
         return _stage_result(
             "diagrams",
             "FAIL",
-            f"{len(errors)}/{len(specs_to_run)} spec(s) failed ({counts_desc or 'none ok'})",
+            f"{len(errors)}/{total_units} target(s) failed ({counts_desc or 'none ok'})",
             details={"emitted": emitted, "counts": per_mode},
             output="\n".join(errors),
         )
     return _stage_result(
         "diagrams",
         "PASS",
-        f"Built {len(specs_to_run)} spec(s) ({counts_desc}) -> {len(emitted)} file(s)",
+        f"Built {sum(per_mode.values())} page(s) ({counts_desc}){bundle_suffix} -> {len(emitted)} file(s)",
         details={"emitted": emitted, "counts": per_mode},
     )
 
@@ -524,11 +907,15 @@ def _build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
 
     out_dir = ws_dir / paths["tables_dir"]
     out_dir.mkdir(parents=True, exist_ok=True)
+    before = _snapshot_files(out_dir)
+
+    # Emit 5-sheet dd_tables.xlsx alongside .typ/.md whenever dd.json has content
+    fmt = "all" if has_dd else "both"
     cmd = [
         sys.executable,
         str(RENDER_SCRIPT),
         "--format",
-        "both",
+        fmt,
         "--out-dir",
         str(out_dir),
     ]
@@ -545,13 +932,14 @@ def _build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             f"render_tables.py exited {proc.returncode}",
             output=_trim_output(proc.stderr or proc.stdout),
         )
-    emitted = [str(p.relative_to(ws_dir)) for p in sorted(out_dir.iterdir()) if p.is_file()]
+    after = _snapshot_files(out_dir)
+    emitted = _diff_emitted(ws_dir, before, after)
     sources = [name for ok, name in ((has_dd, "dd.json"), (has_rel, "relations.json")) if ok]
     return _stage_result(
         "tables",
         "PASS",
-        f"Rendered {' + '.join(sources)} -> {len(emitted)} file(s) in {paths['tables_dir']}/",
-        details={"emitted": emitted},
+        f"Rendered {' + '.join(sources)} (format={fmt}) -> {len(emitted)} fresh file(s) in {paths['tables_dir']}/",
+        details={"format": fmt, "emitted": emitted},
     )
 
 
@@ -573,6 +961,7 @@ def _build_sql(
         return _stage_result("sql", "SKIPPED", f"No .sql files in {paths['sql_src_dir']}/")
 
     sql_dist = ws_dir / paths["sql_dist_dir"]
+    before = _snapshot_files(sql_dist, recursive=True)
     cmd = [
         sys.executable,
         str(ORACLE_PKG_SCRIPT),
@@ -600,15 +989,12 @@ def _build_sql(
             f"package_sql.py exited {proc.returncode} (encoding={encoding})",
             output=_trim_output(proc.stderr or proc.stdout),
         )
-    emitted = [
-        str(p.relative_to(ws_dir))
-        for p in sorted(sql_dist.rglob("*"))
-        if p.is_file()
-    ]
+    after = _snapshot_files(sql_dist, recursive=True)
+    emitted = _diff_emitted(ws_dir, before, after)
     return _stage_result(
         "sql",
         "PASS",
-        f"Packaged {len(sql_files)} src SQL file(s) -> {len(emitted)} dist file(s) (encoding={encoding})",
+        f"Packaged {len(sql_files)} src SQL file(s) -> {len(emitted)} fresh dist file(s) (encoding={encoding})",
         details={"encoding": encoding, "emitted": emitted},
     )
 
@@ -623,6 +1009,7 @@ def _build_ppt(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
 
     out_pptx = ws_dir / paths["ppt_out_file"]
     out_pptx.parent.mkdir(parents=True, exist_ok=True)
+    before = _snapshot_files(out_pptx.parent)
     cmd = [
         sys.executable,
         str(PPT_BUILD_SCRIPT),
@@ -639,11 +1026,58 @@ def _build_ppt(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             f"build_pptx.py exited {proc.returncode}",
             output=_trim_output(proc.stderr or proc.stdout),
         )
+    after = _snapshot_files(out_pptx.parent)
+    emitted = _diff_emitted(ws_dir, before, after)
+    if not emitted and out_pptx.is_file():
+        emitted = [str(out_pptx.relative_to(ws_dir))]
     return _stage_result(
         "ppt",
         "PASS",
         f"Built {paths['ppt_out_file']} from {paths['ppt_deck_file']}",
-        details={"emitted": [paths["ppt_out_file"]]},
+        details={"emitted": emitted},
+    )
+
+
+def _build_typst(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
+    typ_files = _list_top_typ_files(ws_dir / paths["report_dir"]) + _list_top_typ_files(ws_dir / paths["ppt_dir"])
+    if not typ_files:
+        return _stage_result("typst", "SKIPPED", f"No top-level .typ documents in {paths['report_dir']}/ or {paths['ppt_dir']}/")
+
+    typst_bin = _find_typst_bin()
+    if not typst_bin:
+        return _stage_result("typst", "SKIPPED", "typst CLI not found on PATH")
+
+    emitted: list[str] = []
+    errors: list[str] = []
+    compiled = 0
+
+    for typ_file in typ_files:
+        pdf_file = typ_file.with_suffix(".pdf")
+        before = _snapshot_files(typ_file.parent)
+        proc = _run_cmd([typst_bin, "compile", "--root", str(ws_dir), str(typ_file), str(pdf_file)])
+        if proc.returncode != 0:
+            err_msg = _trim_output(proc.stderr or proc.stdout, max_lines=6)
+            errors.append(f"{typ_file.relative_to(ws_dir)}: {err_msg or f'exit {proc.returncode}'}")
+        else:
+            compiled += 1
+            after = _snapshot_files(typ_file.parent)
+            changed = _diff_emitted(ws_dir, before, after)
+            emitted.extend(changed if changed else [str(pdf_file.relative_to(ws_dir))])
+
+    emitted = sorted(dict.fromkeys(emitted))
+    if errors:
+        return _stage_result(
+            "typst",
+            "FAIL",
+            f"{len(errors)}/{len(typ_files)} Typst doc(s) failed ({compiled} ok)",
+            details={"emitted": emitted},
+            output="\n".join(errors),
+        )
+    return _stage_result(
+        "typst",
+        "PASS",
+        f"Compiled {compiled} Typst doc(s) (--root .) -> {len(emitted)} PDF(s)",
+        details={"emitted": emitted},
     )
 
 
@@ -676,7 +1110,7 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     manifest = _load_manifest(ws_dir)
     paths = manifest["paths"]
-    selected = ("diagrams", "tables", "sql", "ppt") if args.only == "all" else (args.only,)
+    selected = ("diagrams", "tables", "sql", "ppt", "typst") if args.only == "all" else (args.only,)
 
     stages: list[dict[str, Any]] = []
     for name in selected:
@@ -697,6 +1131,8 @@ def cmd_build(args: argparse.Namespace) -> int:
             )
         elif name == "ppt":
             stages.append(_build_ppt(ws_dir, paths))
+        elif name == "typst":
+            stages.append(_build_typst(ws_dir, paths))
 
     ok = all(s["status"] != "FAIL" for s in stages)
     if args.json:
@@ -811,6 +1247,9 @@ def _check_oracle(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[str
         return _stage_result("oracle", "SKIPPED", "No .sql files in sql/dist/ or sql/src/")
 
     cmd = [sys.executable, str(ORACLE_VAL_SCRIPT), *[str(p) for p in targets], "--json"]
+    rel_path = ws_dir / paths["relations_file"]
+    if _relations_has_content(rel_path):
+        cmd.extend(["--relations", str(rel_path)])
     if strict:
         cmd.append("--strict")
 
@@ -859,21 +1298,22 @@ def _check_ppt(ws_dir: Path, paths: dict[str, str], ppt_cfg: dict[str, Any], str
 
     fail_on = "medium" if strict else "high"
     expected_minutes = str(ppt_cfg.get("expected_minutes", 5))
-    with tempfile.TemporaryDirectory(prefix="nwafu_ppt_audit_") as tmp:
-        json_out = Path(tmp) / "audit.json"
-        cmd = [
-            sys.executable,
-            str(PPT_AUDIT_SCRIPT),
-            str(pptx_file),
-            "--expected-minutes",
-            expected_minutes,
-            "--fail-on",
-            fail_on,
-            "--json",
-            str(json_out),
-        ]
-        proc = _run_cmd(cmd)
-        parsed = _load_json(json_out)
+    cmd = [
+        sys.executable,
+        str(PPT_AUDIT_SCRIPT),
+        str(pptx_file),
+        "--expected-minutes",
+        expected_minutes,
+        "--fail-on",
+        fail_on,
+        "--json",
+    ]
+    proc = _run_cmd(cmd)
+    parsed = None
+    try:
+        parsed = json.loads(proc.stdout)
+    except Exception:
+        pass
 
     if isinstance(parsed, dict) and isinstance(parsed.get("finding_counts"), dict):
         fc = parsed["finding_counts"]
@@ -973,7 +1413,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_build.add_argument(
         "--only",
-        choices=("diagrams", "tables", "sql", "ppt", "all"),
+        choices=("diagrams", "tables", "sql", "ppt", "typst", "all"),
         default="all",
         help="Build only a single stage or all ready stages (default: all).",
     )
