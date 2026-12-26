@@ -38,6 +38,8 @@ from core.builders import (  # noqa: E402
     SCAFFOLD_READMES,
     SKILL_ROOT,
     SQL_MANIFEST_NAME,
+    _load_prev_stage_manifest_strict,
+    _record_stage_manifest_from_result,
     build_diagrams,
     build_manifest_payload,
     build_ppt,
@@ -49,6 +51,7 @@ from core.builders import (  # noqa: E402
     commit_deliverables_and_manifest,
     course_defaults,
     detect_snapshot_conflict_stage,
+    finalize_deliverables_commit,
     is_inside,
     load_practicum_manifest_strict,
     merge_stage_into_existing_manifest,
@@ -69,10 +72,11 @@ from core.checks import (  # noqa: E402
     check_qa,
     check_release_completeness,
     compute_check_overall,
+    resolve_submission_mode,
 )
 from core.course_config import load_course_config  # noqa: E402
 from core.io_utils import decode_fs_text, ensure_utf8_stdio, write_text_utf8  # noqa: E402
-from core.status import Status, aggregate_status, coerce_status  # noqa: E402
+from core.status import Status, TransactionState, aggregate_status, coerce_status  # noqa: E402
 from core.workspace import WorkspaceBuildLock, WorkspaceLockError, new_build_id  # noqa: E402
 
 ensure_utf8_stdio()
@@ -171,6 +175,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         "title": title,
         "created_at": utc_now(),
         "sample_seeded": bool(args.with_sample),
+        "submission": {
+            "mode": "sample" if args.with_sample else "identified",
+            "student_name": None,
+            "student_id": None,
+            "class_name": None,
+            "instructor": None,
+        },
         "paths": dict(DEFAULT_PATHS),
         "oracle": {"service": service, "dmp_file": args.dmp_file},
         "ppt": {"expected_minutes": expected_minutes},
@@ -258,26 +269,25 @@ def _finish_build(
     manifest_written: bool,
     overall: str,
     ok: bool,
+    transaction_state: str | None = None,
 ) -> int:
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "ok": ok,
-                    "status": overall,
-                    "build_id": build_id,
-                    "workspace": str(ws_dir),
-                    "only": args.only,
-                    "encoding": encoding_mode,
-                    "build_manifest": BUILD_MANIFEST_NAME if manifest_written else None,
-                    "stages": stages,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        payload: dict[str, Any] = {
+            "ok": ok,
+            "status": overall,
+            "build_id": build_id,
+            "workspace": str(ws_dir),
+            "only": args.only,
+            "encoding": encoding_mode,
+            "build_manifest": BUILD_MANIFEST_NAME if manifest_written else None,
+            "transaction_state": transaction_state,
+            "stages": stages,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         _print_dashboard("Practicum Build", ws_dir, stages, overall=overall)
+        if transaction_state:
+            print(f"Transaction: {transaction_state}")
     return 0 if ok else 1
 
 
@@ -307,27 +317,24 @@ def cmd_build(args: argparse.Namespace) -> int:
         stages: list[dict[str, Any]] = []
         stage_map: dict[str, dict[str, Any]] = {}
         manifest_written = False
+        tx_state: str | None = None
+        sm_res = _load_prev_stage_manifest_strict(ws_dir)
+        if sm_res.status is Status.CORRUPT:
+            return _emit_error(args, f"Corrupt stage manifest: {sm_res.reason}", status=Status.CORRUPT.value)
         # P1-05 (T57/T58): Snapshot inputs right after acquiring lock; reject commit if mutated during build.
         before_snapshot = collect_src_hashes(ws_dir, paths, exclude_auto_synced=True)
 
         for name in selected:
             if name == "diagrams":
-                st = build_diagrams(ws_dir, paths, strict=args.strict)
+                st = build_diagrams(ws_dir, paths, strict=args.strict, stage_manifest=sm_res)
             elif name == "tables":
                 st = build_tables(ws_dir, paths)
             elif name == "sql":
-                st = build_sql(
-                    ws_dir,
-                    paths,
-                    manifest["oracle"],
-                    encoding=encoding_mode,
-                    strict=args.strict,
-                    force=args.force,
-                )
+                st = build_sql(ws_dir, paths, manifest["oracle"], encoding=encoding_mode, strict=args.strict, force=args.force, stage_manifest=sm_res)
             elif name == "ppt":
-                st = build_ppt(ws_dir, paths, ppt_cfg=manifest["ppt"])
+                st = build_ppt(ws_dir, paths, ppt_cfg=manifest["ppt"], stage_manifest=sm_res)
             elif name == "typst":
-                st = build_typst(ws_dir, paths, report_cfg=manifest["report"], ppt_cfg=manifest["ppt"])
+                st = build_typst(ws_dir, paths, report_cfg=manifest["report"], ppt_cfg=manifest["ppt"], stage_manifest=sm_res)
             elif name == "deliverables":
                 failed_prev = [
                     s["stage"]
@@ -335,11 +342,12 @@ def cmd_build(args: argparse.Namespace) -> int:
                     if s["status"] not in (Status.PASS.value, Status.SKIPPED.value)
                 ]
                 if args.only == "all" and failed_prev:
+                    tx_state = TransactionState.ABORTED.value
                     st = stage_result(
                         "deliverables",
                         Status.SKIPPED,
                         f"Preserved previous {paths['deliverables_dir']}/ because build stage(s) failed: {', '.join(failed_prev)}",
-                        details={"preserved_previous": True, "failed_stages": failed_prev},
+                        details={"preserved_previous": True, "failed_stages": failed_prev, "transaction_state": tx_state},
                     )
                 else:
                     if args.only == "deliverables":
@@ -347,74 +355,40 @@ def cmd_build(args: argparse.Namespace) -> int:
                         if not valid and preflight_err is not None:
                             stages.append(preflight_err)
                             return _finish_build(
-                                args,
-                                ws_dir,
-                                build_id=build_id,
-                                encoding_mode=encoding_mode,
-                                stages=stages,
-                                manifest_written=False,
-                                overall=preflight_err["status"],
-                                ok=False,
+                                args, ws_dir, build_id=build_id, encoding_mode=encoding_mode,
+                                stages=stages, manifest_written=False, overall=preflight_err["status"],
+                                ok=False, transaction_state=TransactionState.ABORTED.value,
                             )
 
                     eff_sql_enc = encoding_mode if ("sql" in stage_map and stage_map["sql"]["status"] == Status.PASS.value) else None
                     commit = stage_deliverables(
-                        ws_dir,
-                        paths,
-                        build_id=build_id,
+                        ws_dir, paths, build_id=build_id,
                         prior_stages=stage_map if args.only == "all" else None,
-                        encoding_mode=eff_sql_enc,
-                        dfd_required_levels=cfg.dfd_levels,
-                        oracle_cfg=manifest["oracle"],
-                        report_cfg=manifest["report"],
-                        ppt_cfg=manifest["ppt"],
+                        encoding_mode=eff_sql_enc, dfd_required_levels=cfg.dfd_levels,
+                        oracle_cfg=manifest["oracle"], report_cfg=manifest["report"], ppt_cfg=manifest["ppt"],
                     )
                     st = commit.stage
+                    if commit.transaction_state is not None:
+                        tx_state = commit.transaction_state.value
                     if st["status"] not in (Status.FAIL.value, Status.CONFLICT.value):
                         # P1-05: re-verify input snapshot before committing deliverables/manifest.
                         after_snapshot = collect_src_hashes(ws_dir, paths, exclude_auto_synced=True)
                         conflict_st = detect_snapshot_conflict_stage(before_snapshot, after_snapshot)
                         if conflict_st is not None:
                             cleanup_commit_staging(commit, ws_dir)
+                            tx_state = TransactionState.ABORTED.value
                             st = conflict_st
                         else:
-                            all_for_manifest = stages + [st]
-                            if args.only == "all":
-                                ok_commit, err_msg = commit_deliverables_and_manifest(
-                                    commit,
-                                    lambda: build_manifest_payload(
-                                        ws_dir,
-                                        paths,
-                                        manifest["oracle"],
-                                        build_id=build_id,
-                                        encoding_mode=encoding_mode,
-                                        stages=all_for_manifest,
-                                        config=cfg,
-                                    ),
-                                    ws_dir / BUILD_MANIFEST_NAME,
-                                )
-                                if ok_commit:
-                                    manifest_written = True
-                                else:
-                                    st = stage_result("deliverables", Status.FAIL, err_msg)
-                            else:
-                                # --only deliverables: commit swap + refresh deliverables entries in manifest
-                                try:
-                                    commit.perform_swap()
-                                    merged = merge_stage_into_existing_manifest(
-                                        ws_dir,
-                                        paths,
-                                        manifest["oracle"],
-                                        build_id=build_id,
-                                        stage=st,
-                                    )
-                                    manifest_written = merged is not None
-                                    commit.finalize_cleanup()
-                                except Exception as exc:
-                                    commit.rollback()
-                                    st = stage_result("deliverables", Status.FAIL, f"Deliverables commit failed: {exc}")
+                            st, manifest_written, tx_state = finalize_deliverables_commit(
+                                commit, ws_dir, paths, manifest["oracle"],
+                                build_id=build_id, encoding_mode=encoding_mode, only=args.only,
+                                prior_stages_list=stages, config=cfg,
+                            )
             else:
                 continue
+            if name != "deliverables" and st.get("status") == Status.PASS.value:
+                _record_stage_manifest_from_result(ws_dir, paths, st, build_id, encoding_mode=encoding_mode if name == "sql" else None)
+                sm_res = _load_prev_stage_manifest_strict(ws_dir)
             stages.append(st)
             stage_map[name] = st
 
@@ -463,6 +437,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             manifest_written=manifest_written,
             overall=overall,
             ok=ok,
+            transaction_state=tx_state,
         )
     finally:
         lock.release()
@@ -484,13 +459,19 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     profile = args.profile
     strict = bool(args.strict)
-    anonymous = bool(getattr(args, "anonymous", False) or manifest.get("anonymous_submission", False))
+    submission_mode = resolve_submission_mode(
+        cli_mode=getattr(args, "submission_mode", None),
+        anonymous_flag=bool(getattr(args, "anonymous", False)),
+        manifest_data=manifest,
+    )
+    anonymous = submission_mode == "anonymous"
     paths = manifest["paths"]
 
     qa_stage = check_qa(ws_dir, paths, strict=strict, profile=profile)
     oracle_stage = check_oracle(ws_dir, paths, strict=strict, profile=profile)
     ppt_stage = check_ppt(
-        ws_dir, paths, manifest["ppt"], strict=strict, profile=profile, anonymous=anonymous, config=cfg
+        ws_dir, paths, manifest["ppt"], strict=strict, profile=profile,
+        anonymous=anonymous, submission_mode=submission_mode, config=cfg,
     )
     freshness_stage = check_freshness(ws_dir, paths, config=cfg)
     integrity_stage = check_artifact_integrity_stage(ws_dir, paths, profile=profile, strict=strict)
@@ -498,7 +479,10 @@ def cmd_check(args: argparse.Namespace) -> int:
     stages = [qa_stage, oracle_stage, ppt_stage, freshness_stage, integrity_stage]
     if profile == "release":
         stages.append(
-            check_release_completeness(ws_dir, paths, manifest_res, qa_stage, anonymous=anonymous, config=cfg)
+            check_release_completeness(
+                ws_dir, paths, manifest_res, qa_stage,
+                anonymous=anonymous, submission_mode=submission_mode, config=cfg,
+            )
         )
 
     overall, ok = compute_check_overall(stages, profile=profile, strict=strict)
@@ -510,6 +494,7 @@ def cmd_check(args: argparse.Namespace) -> int:
                     "ok": ok,
                     "status": overall,
                     "profile": profile,
+                    "submission_mode": submission_mode,
                     "workspace": str(ws_dir),
                     "strict": strict,
                     "stages": stages,
@@ -565,6 +550,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--dir", required=True, help="Path to the student practicum workspace.")
     p_check.add_argument("--profile", choices=("draft", "release"), default="draft")
     p_check.add_argument("--strict", action="store_true", help="Treat warnings / medium findings / STALE as failures.")
+    p_check.add_argument(
+        "--submission-mode",
+        choices=("sample", "identified", "anonymous"),
+        default=None,
+        help="Identity check mode: sample (allow labeled sample identity), identified (strict), anonymous (suppress identity checks).",
+    )
     p_check.add_argument(
         "--anonymous",
         action="store_true",

@@ -682,6 +682,12 @@ class TestRegressionT45ToT68(unittest.TestCase):
                 "作者：{{学生姓名}}  学号：202XXXXXXX\n// 注释里的 教师姓名 应忽略\n",
                 encoding="utf-8",
             )
+            # P2-07 (T79): referenced sub-chapter must be included by main report.typ
+            main_typ = ws / "report" / "report.typ"
+            main_typ.write_text(
+                main_typ.read_text(encoding="utf-8") + '\n#include "chapters/cover.typ"\n',
+                encoding="utf-8",
+            )
             manifest, manifest_res = load_practicum_manifest_strict(ws)
             hits = scan_typst_unfilled_templates(ws, manifest["paths"])
             self.assertEqual(len(hits), 2, hits)
@@ -721,9 +727,10 @@ class TestRegressionT45ToT68(unittest.TestCase):
             self.assertEqual(ppt_st["status"], "PASS", ppt_st)
             self.assertEqual((rel_st.get("details") or {}).get("unfilled_fields"), [])
 
-            # 2. practicum.json anonymous_submission=true works identically without CLI flag
+            # 2. Legacy practicum.json anonymous_submission=true works when submission.mode is unset
             pm_fp = ws / "practicum.json"
             pm = json.loads(pm_fp.read_text(encoding="utf-8"))
+            pm.pop("submission", None)
             pm["anonymous_submission"] = True
             pm_fp.write_text(json.dumps(pm, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             r_cfg = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "release", "--json")

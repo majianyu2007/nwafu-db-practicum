@@ -27,7 +27,9 @@ from .lifecycle import (
     assess_replace_directory,
     assess_write,
     collect_manifest_entries,
+    collect_stage_manifest_entries,
     compute_course_config_sha256,
+    diff_directory_snapshots,
     discover_diagram_specs,
     discover_global_er_spec,
     extract_ppt_image_deps,
@@ -37,15 +39,20 @@ from .lifecycle import (
     resolve_delivery_artifacts,
     resolve_stage_delivery_decision,
     safe_remove_generated_for_stage,
+    snapshot_directory_hashes,
 )
 from .manifest import (
+    STAGE_MANIFEST_FILENAME,
     ManifestLoadResult,
     build_artifact_entry,
     load_manifest_strict,
+    load_stage_manifest_strict,
+    record_stage_artifacts,
     save_manifest_atomic,
     sha256_file,
+    stage_manifest_path,
 )
-from .status import Status
+from .status import Status, TransactionState
 from .workspace import (
     MANAGED_MARKER,
     WorkspaceSecurityError,
@@ -425,6 +432,32 @@ def load_practicum_manifest_strict(
     if not isinstance(anon_raw, bool):
         raise ValueError(f"Invalid {MANIFEST_NAME}: 'anonymous_submission' must be a boolean")
     data["anonymous_submission"] = anon_raw
+
+    raw_sub = data.get("submission")
+    if raw_sub is not None:
+        if not isinstance(raw_sub, dict):
+            raise ValueError(f"Invalid {MANIFEST_NAME}: 'submission' must be a JSON object")
+        allowed_sub_keys = {"mode", "student_name", "student_id", "class_name", "instructor"}
+        extra_sub_keys = sorted(set(raw_sub.keys()) - allowed_sub_keys)
+        if extra_sub_keys:
+            raise ValueError(
+                f"Invalid {MANIFEST_NAME}: unexpected 'submission' field(s): {', '.join(extra_sub_keys)}"
+            )
+        sub_mode = raw_sub.get("mode")
+        if sub_mode is not None:
+            if not isinstance(sub_mode, str) or sub_mode not in ("sample", "identified", "anonymous"):
+                raise ValueError(
+                    f"Invalid {MANIFEST_NAME}: 'submission.mode' must be 'sample', 'identified', or 'anonymous'"
+                )
+        norm_sub: dict[str, Any] = {}
+        if sub_mode is not None:
+            norm_sub["mode"] = sub_mode
+        for field_key in ("student_name", "student_id", "class_name", "instructor"):
+            val = raw_sub.get(field_key)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"Invalid {MANIFEST_NAME}: 'submission.{field_key}' must be a string or null")
+            norm_sub[field_key] = val
+        data["submission"] = norm_sub
     return data, res
 
 
@@ -517,6 +550,8 @@ def _check_write_conflicts(
     ws_root: Path,
     rel_targets: Iterable[str | Path],
     prev_manifest: ManifestLoadResult,
+    *,
+    stage_manifest: ManifestLoadResult | None = None,
 ) -> list[str]:
     """Return conflict messages for any target path rejected by ``assess_write`` (P0-01)."""
     conflicts: list[str] = []
@@ -526,7 +561,7 @@ def _check_write_conflicts(
         if not rel or rel in seen:
             continue
         seen.add(rel)
-        dec = assess_write(ws_root, rel, prev_manifest)
+        dec = assess_write(ws_root, rel, prev_manifest, stage_manifest=stage_manifest)
         if not dec.allowed:
             conflicts.append(dec.message)
     return conflicts
@@ -926,9 +961,11 @@ def sync_ppt_assets(
     paths: dict[str, str],
     *,
     prev_manifest: ManifestLoadResult | None = None,
+    stage_manifest: ManifestLoadResult | None = None,
 ) -> tuple[list[str], list[str], list[str], dict[str, str], list[str]]:
     ws_root = ws_dir.resolve()
     prev_res = prev_manifest if prev_manifest is not None else _load_prev_manifest_strict(ws_root)
+    sm_res = stage_manifest if stage_manifest is not None else _load_prev_stage_manifest_strict(ws_root)
     recorded = load_recorded_ppt_src_hashes(ws_root)
     all_mapped: list[str] = []
     updated: list[str] = []
@@ -943,7 +980,7 @@ def sync_ppt_assets(
         all_mapped.append(rel)
         src_map[rel] = src_rel
         if is_ppt_png_stale(src_svg, dst_png, rel, recorded):
-            dec = assess_write(ws_root, rel, prev_res)
+            dec = assess_write(ws_root, rel, prev_res, stage_manifest=sm_res)
             if not dec.allowed:
                 conflicts.append(dec.message)
             else:
@@ -964,9 +1001,11 @@ def sync_report_assets(
     paths: dict[str, str],
     *,
     prev_manifest: ManifestLoadResult | None = None,
+    stage_manifest: ManifestLoadResult | None = None,
 ) -> tuple[list[str], list[str], dict[str, str], list[str]]:
     ws_root = ws_dir.resolve()
     prev_res = prev_manifest if prev_manifest is not None else _load_prev_manifest_strict(ws_root)
+    sm_res = stage_manifest if stage_manifest is not None else _load_prev_stage_manifest_strict(ws_root)
     all_mapped: list[str] = []
     updated: list[str] = []
     conflicts: list[str] = []
@@ -978,7 +1017,7 @@ def sync_report_assets(
         all_mapped.append(rel)
         src_map[rel] = src_rel
         if sha256_file(src) != sha256_file(dst):
-            dec = assess_write(ws_root, rel, prev_res)
+            dec = assess_write(ws_root, rel, prev_res, stage_manifest=sm_res)
             if not dec.allowed:
                 conflicts.append(dec.message)
             else:
@@ -1032,6 +1071,80 @@ def _load_prev_manifest_strict(ws_root: Path) -> ManifestLoadResult:
     return load_manifest_strict(ws_root / BUILD_MANIFEST_NAME)
 
 
+def _load_prev_stage_manifest_strict(ws_root: Path) -> ManifestLoadResult:
+    """Strictly load previous ``.practicum-stage-manifest.json`` (CORRUPT blocks overwrite)."""
+    return load_stage_manifest_strict(stage_manifest_path(ws_root))
+
+
+def _stage_manifest_for_cleanup(
+    ws_root: Path,
+    paths: dict[str, str],
+    prev_res: ManifestLoadResult,
+    sm_res: ManifestLoadResult | None,
+) -> ManifestLoadResult | None:
+    """Allow stage-manifest cleanup ONLY when release manifest isn't corrupt/lost after delivery (T44)."""
+    if sm_res is None:
+        return None
+    if prev_res.status is Status.CORRUPT:
+        return None
+    if prev_res.status is Status.MISSING:
+        deliv_root = ws_root / paths["deliverables_dir"]
+        if deliv_root.exists():
+            return None
+    return sm_res
+
+
+def _record_stage_manifest_from_result(
+    ws_root: Path,
+    paths: dict[str, str],
+    stage_res: dict[str, Any],
+    build_id: str,
+    *,
+    encoding_mode: str | None = None,
+) -> Path | None:
+    """Persist a succeeded non-deliverables stage's outputs into ``.practicum-stage-manifest.json``."""
+    stage_name = str(stage_res.get("stage") or "").strip()
+    if not stage_name or stage_name == "deliverables":
+        return None
+    if stage_res.get("status") != Status.PASS.value:
+        return None
+    details = stage_res.get("details") or {}
+    emitted = details.get("emitted") or []
+    prov_map = details.get("provenance") if isinstance(details.get("provenance"), Mapping) else {}
+    deliv_dir = paths["deliverables_dir"]
+    artifacts: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for rel_str in emitted:
+        rel = normalize_rel_path(rel_str)
+        if not rel or rel in seen or is_inside_deliverables(rel, deliv_dir):
+            continue
+        fp = ws_root / rel
+        if not fp.is_file():
+            continue
+        seen.add(rel)
+        prov = prov_map.get(rel) if isinstance(prov_map, Mapping) else None
+        producer = str(prov.get("producer") or stage_name) if isinstance(prov, Mapping) else stage_name
+        inputs = prov.get("inputs") if isinstance(prov, Mapping) else None
+        origin = str(prov.get("origin") or "generated") if isinstance(prov, Mapping) else "generated"
+        enc = "utf-8"
+        if stage_name == "sql" or rel.lower().endswith((".sql", ".bat")):
+            enc = detect_sql_encoding_for_file(Path(rel), encoding_mode or "both")
+        entry = build_artifact_entry(
+            ws_root,
+            rel,
+            stage=stage_name,
+            encoding=enc,
+            producer=producer,
+            inputs=inputs,
+            origin=origin,
+        )
+        entry["build_id"] = build_id
+        artifacts.append(entry)
+    if not artifacts:
+        return None
+    return record_stage_artifacts(ws_root, stage_name, artifacts, build_id, encoding_mode=encoding_mode)
+
+
 def _prune_empty_subdirs(directory: Path, *, stop_at: Path) -> None:
     """Remove completely empty subdirectories inside ``directory`` without deleting ``directory`` itself."""
     if not directory.is_dir():
@@ -1055,15 +1168,22 @@ def _cleanup_orphans_for_stage(
     allowed_roots: list[str],
     candidate_filter: Any = None,
     primary_inputs_fn: Any = None,
+    stage_manifest: ManifestLoadResult | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Safely remove orphaned generated artifacts for a stage via ``lifecycle.py`` (P0-01 + P0-02).
 
     Returns ``(cleaned, conflicts, untracked)``.
     """
     prev_res = _load_prev_manifest_strict(ws_root)
-    if prev_res.status is not Status.PASS or prev_res.data is None:
+    sm_raw = stage_manifest if stage_manifest is not None else _load_prev_stage_manifest_strict(ws_root)
+    sm_res = _stage_manifest_for_cleanup(ws_root, paths, prev_res, sm_raw)
+    entries: dict[str, dict[str, Any]] = {}
+    if sm_res is not None and sm_res.status is Status.PASS and sm_res.data is not None:
+        entries.update(collect_stage_manifest_entries(sm_res.data))
+    if prev_res.status is Status.PASS and prev_res.data is not None:
+        entries.update(collect_manifest_entries(prev_res.data))
+    if not entries:
         return [], [], []
-    entries = collect_manifest_entries(prev_res.data)
     cleaned: list[str] = []
     conflicts: list[str] = []
     untracked: list[str] = []
@@ -1084,6 +1204,7 @@ def _cleanup_orphans_for_stage(
             deliverables_dir=deliv_dir,
             allowed_roots=allowed_roots,
             primary_inputs=p_inputs,
+            stage_manifest=sm_res,
         )
         if decision.allowed:
             cleaned.append(rel)
@@ -1102,6 +1223,8 @@ def _clean_mode_orphans(
     paths: dict[str, str],
     mode: str,
     mode_out: Path,
+    *,
+    stage_manifest: ManifestLoadResult | None = None,
 ) -> tuple[list[str], list[str]]:
     """Remove only P0-01 verified orphaned generated diagram outputs inside ``diagrams/<mode>/``."""
     _ = mode_out
@@ -1122,16 +1245,31 @@ def _clean_mode_orphans(
         allowed_roots=[mode_rel],
         candidate_filter=lambda rel, _e: rel.lower().endswith((".edx", ".svg")),
         primary_inputs_fn=_deleted_diagram_inputs,
+        stage_manifest=stage_manifest,
     )
     return cleaned, conflicts
 
 
-def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[str, Any]:
+def build_diagrams(
+    ws_dir: Path,
+    paths: dict[str, str],
+    strict: bool,
+    *,
+    stage_manifest: ManifestLoadResult | None = None,
+) -> dict[str, Any]:
     if not EDRAW_SCRIPT.is_file():
         return stage_result("diagrams", Status.SKIPPED, f"Tool missing: {EDRAW_SCRIPT.name}")
 
     ws_root = ws_dir.resolve()
     prev_res = _load_prev_manifest_strict(ws_root)
+    sm_res = stage_manifest if stage_manifest is not None else _load_prev_stage_manifest_strict(ws_root)
+    if sm_res.status is Status.CORRUPT:
+        return stage_result(
+            "diagrams",
+            Status.CORRUPT,
+            f"Corrupt {STAGE_MANIFEST_FILENAME}: {sm_res.reason}",
+            output=sm_res.reason,
+        )
     diag_specs = discover_diagram_specs(ws_root, paths)
     out_root = ws_root / paths["diagrams_dir"]
     emitted: list[str] = []
@@ -1188,7 +1326,7 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
                     for idx in range(1, len(bres.data["pages"]) + 1):
                         planned_targets.append(f"{mode_rel_prefix}/{sf.stem}_p{idx}.svg")
 
-    write_conflicts = _check_write_conflicts(ws_root, planned_targets, prev_res)
+    write_conflicts = _check_write_conflicts(ws_root, planned_targets, prev_res, stage_manifest=sm_res)
     if write_conflicts:
         return stage_result(
             "diagrams",
@@ -1252,7 +1390,7 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
                     ordered = sorted(single_specs, key=lambda item: natural_key(item[0].stem))
 
                 mode_out.mkdir(parents=True, exist_ok=True)
-                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
                 cleaned_all.extend(cl)
                 conflicts_all.extend(cf)
                 write_managed_marker(mode_out, f"diagrams-{mode}")
@@ -1291,7 +1429,7 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
                 if mode == "dfd":
                     dfd_levels = [dfd_page_level(spec_data)]
                 mode_out.mkdir(parents=True, exist_ok=True)
-                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
                 cleaned_all.extend(cl)
                 conflicts_all.extend(cf)
                 write_managed_marker(mode_out, f"diagrams-{mode}")
@@ -1329,7 +1467,7 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
 
             if explicit_bundles:
                 mode_out.mkdir(parents=True, exist_ok=True)
-                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
                 cleaned_all.extend(cl)
                 conflicts_all.extend(cf)
                 write_managed_marker(mode_out, f"diagrams-{mode}")
@@ -1362,7 +1500,7 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
                     emitted.extend(diffed)
                     fresh_mode_edx[mode].extend(p for p in diffed if p.lower().endswith(".edx"))
             if not explicit_bundles and mode_out.is_dir():
-                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+                cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
                 cleaned_all.extend(cl)
                 conflicts_all.extend(cf)
             continue
@@ -1371,7 +1509,7 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
         er_targets = list(ms.active_files)
         if er_targets:
             mode_out.mkdir(parents=True, exist_ok=True)
-            cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+            cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
             cleaned_all.extend(cl)
             conflicts_all.extend(cf)
             write_managed_marker(mode_out, f"diagrams-{mode}")
@@ -1394,7 +1532,7 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
                 emitted.extend(diffed)
                 fresh_mode_edx[mode].extend(p for p in diffed if p.lower().endswith(".edx"))
         if not er_targets and mode_out.is_dir():
-            cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out)
+            cl, cf = _clean_mode_orphans(ws_root, paths, mode, mode_out, stage_manifest=sm_res)
             cleaned_all.extend(cl)
             conflicts_all.extend(cf)
 
@@ -1446,7 +1584,12 @@ def build_diagrams(ws_dir: Path, paths: dict[str, str], strict: bool) -> dict[st
     )
 
 
-def build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
+def build_tables(
+    ws_dir: Path,
+    paths: dict[str, str],
+    *,
+    stage_manifest: ManifestLoadResult | None = None,
+) -> dict[str, Any]:
     if not RENDER_SCRIPT.is_file():
         return stage_result("tables", Status.SKIPPED, f"Tool missing: {RENDER_SCRIPT.name}")
 
@@ -1467,6 +1610,14 @@ def build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
     has_dd = dd_state == "READY"
     has_rel = rel_state == "READY"
     prev_res = _load_prev_manifest_strict(ws_root)
+    sm_res = stage_manifest if stage_manifest is not None else _load_prev_stage_manifest_strict(ws_root)
+    if sm_res.status is Status.CORRUPT:
+        return stage_result(
+            "tables",
+            Status.CORRUPT,
+            f"Corrupt {STAGE_MANIFEST_FILENAME}: {sm_res.reason}",
+            output=sm_res.reason,
+        )
 
     # P0-01: pre-check ALL planned table outputs before modifying or deleting anything.
     out_dir = ws_root / paths["tables_dir"]
@@ -1488,7 +1639,7 @@ def build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
             ]
         )
     if planned_table_targets:
-        tbl_conflicts = _check_write_conflicts(ws_root, planned_table_targets, prev_res)
+        tbl_conflicts = _check_write_conflicts(ws_root, planned_table_targets, prev_res, stage_manifest=sm_res)
         if tbl_conflicts:
             return stage_result(
                 "tables",
@@ -1503,6 +1654,7 @@ def build_tables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
         paths,
         stage_name="tables",
         allowed_roots=[paths["tables_dir"]],
+        stage_manifest=sm_res,
     )
 
     if not has_dd and not has_rel:
@@ -1612,11 +1764,20 @@ def build_sql(
     encoding: str,
     strict: bool,
     force: bool,
+    stage_manifest: ManifestLoadResult | None = None,
 ) -> dict[str, Any]:
     if not ORACLE_PKG_SCRIPT.is_file():
         return stage_result("sql", Status.SKIPPED, f"Tool missing: {ORACLE_PKG_SCRIPT.name}")
 
     ws_root = ws_dir.resolve()
+    sm_res = stage_manifest if stage_manifest is not None else _load_prev_stage_manifest_strict(ws_root)
+    if sm_res.status is Status.CORRUPT:
+        return stage_result(
+            "sql",
+            Status.CORRUPT,
+            f"Corrupt {STAGE_MANIFEST_FILENAME}: {sm_res.reason}",
+            output=sm_res.reason,
+        )
     sql_src = ws_root / paths["sql_src_dir"]
     sql_dist = ws_root / paths["sql_dist_dir"]
     oracle_origin = str(oracle_cfg.get("origin") or "generated").strip().lower()
@@ -1634,6 +1795,7 @@ def build_sql(
             paths,
             stage_name="sql",
             allowed_roots=[paths["sql_dist_dir"]],
+            stage_manifest=sm_res,
         )
         _prune_empty_subdirs(sql_dist, stop_at=sql_dist)
         details_skip: dict[str, Any] = {}
@@ -1659,6 +1821,14 @@ def build_sql(
     # P0-01: pre-check ALL planned SQL dist outputs (and any inactive variant dirs
     # that package_sql.py would delete) before invoking package_sql.py.
     prev_res = _load_prev_manifest_strict(ws_root)
+    sm_res = stage_manifest if stage_manifest is not None else _load_prev_stage_manifest_strict(ws_root)
+    if sm_res.status is Status.CORRUPT:
+        return stage_result(
+            "sql",
+            Status.CORRUPT,
+            f"Corrupt {STAGE_MANIFEST_FILENAME}: {sm_res.reason}",
+            output=sm_res.reason,
+        )
     sql_dist_rel = normalize_rel_path(paths["sql_dist_dir"]).rstrip("/")
     active_variants = ("UTF8", "GBK") if encoding == "both" else (("GBK",) if encoding == "gbk" else ("UTF8",))
     sql_bundle_names = (
@@ -1685,7 +1855,7 @@ def build_sql(
                         planned_sql_targets.append(
                             normalize_rel_path(sub_fp.relative_to(ws_root).as_posix())
                         )
-    sql_conflicts = _check_write_conflicts(ws_root, planned_sql_targets, prev_res)
+    sql_conflicts = _check_write_conflicts(ws_root, planned_sql_targets, prev_res, stage_manifest=sm_res)
     if sql_conflicts:
         return stage_result(
             "sql",
@@ -1757,6 +1927,8 @@ def _cleanup_stale_ppt_outputs(
     ws_root: Path,
     paths: dict[str, str],
     ppt_cfg: Mapping[str, Any],
+    *,
+    stage_manifest: ManifestLoadResult | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Safely remove previously tool-generated PPTX/PDF artifacts inside ``ppt/`` ONLY.
 
@@ -1774,14 +1946,20 @@ def _cleanup_stale_ppt_outputs(
     deck_rel = normalize_rel_path(paths["ppt_deck_file"])
     deliv_dir = paths["deliverables_dir"]
     prev_res = _load_prev_manifest_strict(ws_root)
+    sm_raw = stage_manifest if stage_manifest is not None else _load_prev_stage_manifest_strict(ws_root)
+    sm_res = _stage_manifest_for_cleanup(ws_root, paths, prev_res, sm_raw)
 
     cleaned: list[str] = []
     conflicts: list[str] = []
     untracked: list[str] = []
     checked_paths: set[str] = set()
 
+    entries: dict[str, dict[str, Any]] = {}
+    if sm_res is not None and sm_res.status is Status.PASS and sm_res.data is not None:
+        entries.update(collect_stage_manifest_entries(sm_res.data))
     if prev_res.status is Status.PASS and prev_res.data is not None:
-        entries = collect_manifest_entries(prev_res.data)
+        entries.update(collect_manifest_entries(prev_res.data))
+    if entries:
         for rel, entry in sorted(entries.items()):
             if is_inside_deliverables(rel, deliv_dir):
                 continue
@@ -1809,6 +1987,7 @@ def _cleanup_stale_ppt_outputs(
                 deliverables_dir=deliv_dir,
                 allowed_roots=[ppt_dir_rel],
                 primary_inputs=p_inputs,
+                stage_manifest=sm_res,
             )
             if decision.allowed:
                 cleaned.append(rel)
@@ -1821,7 +2000,9 @@ def _cleanup_stale_ppt_outputs(
     # (NEVER delete it without passing all 5 P0-01 conditions!).
     ppt_out_fp = ws_root / ppt_out_rel
     if ppt_out_fp.exists() and ppt_out_rel not in cleaned and ppt_out_rel not in checked_paths:
-        decision = assess_generated_removal(ws_root, ppt_out_rel, prev_res, primary_inputs=[deck_rel])
+        decision = assess_generated_removal(
+            ws_root, ppt_out_rel, prev_res, primary_inputs=[deck_rel], stage_manifest=sm_res
+        )
         if decision.code == "USER_MODIFIED":
             conflicts.append(decision.reason)
         else:
@@ -1835,12 +2016,21 @@ def build_ppt(
     paths: dict[str, str],
     *,
     ppt_cfg: Mapping[str, Any] | None = None,
+    stage_manifest: ManifestLoadResult | None = None,
 ) -> dict[str, Any]:
     ws_root = ws_dir.resolve()
     cfg = dict(ppt_cfg or {"origin": "generated"})
     prev_res = _load_prev_manifest_strict(ws_root)
+    sm_res = stage_manifest if stage_manifest is not None else _load_prev_stage_manifest_strict(ws_root)
+    if sm_res.status is Status.CORRUPT:
+        return stage_result(
+            "ppt",
+            Status.CORRUPT,
+            f"Corrupt {STAGE_MANIFEST_FILENAME}: {sm_res.reason}",
+            output=sm_res.reason,
+        )
     mapped_pngs, updated_pngs, sync_errors, png_src_map, sync_conflicts = sync_ppt_assets(
-        ws_root, paths, prev_manifest=prev_res
+        ws_root, paths, prev_manifest=prev_res, stage_manifest=sm_res
     )
     provenance: dict[str, dict[str, Any]] = {
         rel_png: {
@@ -1879,7 +2069,7 @@ def build_ppt(
         )
     if deck_state != "READY":
         cleaned, conflicts, untracked = (
-            _cleanup_stale_ppt_outputs(ws_root, paths, cfg)
+            _cleanup_stale_ppt_outputs(ws_root, paths, cfg, stage_manifest=sm_res)
             if deck_state == "MISSING"
             else ([], [], [])
         )
@@ -1924,7 +2114,7 @@ def build_ppt(
     out_pptx = ws_root / paths["ppt_out_file"]
     ppt_out_rel = normalize_rel_path(paths["ppt_out_file"])
     # P0-01: protect existing user-modified / untracked / imported pptx before overwriting.
-    ppt_conflicts = _check_write_conflicts(ws_root, [ppt_out_rel], prev_res)
+    ppt_conflicts = _check_write_conflicts(ws_root, [ppt_out_rel], prev_res, stage_manifest=sm_res)
     if ppt_conflicts:
         return stage_result(
             "ppt",
@@ -1936,7 +2126,16 @@ def build_ppt(
 
     out_pptx.parent.mkdir(parents=True, exist_ok=True)
     before = snapshot_files(out_pptx.parent)
-    cmd = [sys.executable, str(PPT_BUILD_SCRIPT), "--spec", str(deck_path), "--out", str(out_pptx)]
+    cmd = [
+        sys.executable,
+        str(PPT_BUILD_SCRIPT),
+        "--workspace",
+        str(ws_root),
+        "--spec",
+        str(deck_path),
+        "--out",
+        str(out_pptx),
+    ]
     proc = run_cmd(cmd)
     if proc.returncode != 0:
         return stage_result(
@@ -1987,6 +2186,7 @@ def _cleanup_stale_typst_outputs(
     *,
     report_cfg: Mapping[str, Any],
     ppt_cfg: Mapping[str, Any],
+    stage_manifest: ManifestLoadResult | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Safely remove previously Typst-generated PDFs inside ``report/`` or ``ppt/`` ONLY.
 
@@ -2002,10 +2202,15 @@ def _cleanup_stale_typst_outputs(
     deliv_dir = paths["deliverables_dir"]
 
     prev_res = _load_prev_manifest_strict(ws_root)
-    if prev_res.status is not Status.PASS or prev_res.data is None:
+    sm_raw = stage_manifest if stage_manifest is not None else _load_prev_stage_manifest_strict(ws_root)
+    sm_res = _stage_manifest_for_cleanup(ws_root, paths, prev_res, sm_raw)
+    entries: dict[str, dict[str, Any]] = {}
+    if sm_res is not None and sm_res.status is Status.PASS and sm_res.data is not None:
+        entries.update(collect_stage_manifest_entries(sm_res.data))
+    if prev_res.status is Status.PASS and prev_res.data is not None:
+        entries.update(collect_manifest_entries(prev_res.data))
+    if not entries:
         return [], [], []
-
-    entries = collect_manifest_entries(prev_res.data)
     cleaned: list[str] = []
     conflicts: list[str] = []
     untracked: list[str] = []
@@ -2038,6 +2243,7 @@ def _cleanup_stale_typst_outputs(
             deliverables_dir=deliv_dir,
             allowed_roots=[report_dir_rel, ppt_dir_rel],
             primary_inputs=typ_inputs,
+            stage_manifest=sm_res,
         )
         if decision.allowed:
             cleaned.append(rel)
@@ -2054,14 +2260,23 @@ def build_typst(
     *,
     report_cfg: Mapping[str, Any] | None = None,
     ppt_cfg: Mapping[str, Any] | None = None,
+    stage_manifest: ManifestLoadResult | None = None,
 ) -> dict[str, Any]:
     ws_root = ws_dir.resolve()
     r_cfg = dict(report_cfg or {"origin": "generated"})
     p_cfg = dict(ppt_cfg or {"origin": "generated"})
     prev_res = _load_prev_manifest_strict(ws_root)
+    sm_res = stage_manifest if stage_manifest is not None else _load_prev_stage_manifest_strict(ws_root)
+    if sm_res.status is Status.CORRUPT:
+        return stage_result(
+            "typst",
+            Status.CORRUPT,
+            f"Corrupt {STAGE_MANIFEST_FILENAME}: {sm_res.reason}",
+            output=sm_res.reason,
+        )
 
     mapped_assets, updated_assets, svg_src_map, svg_conflicts = sync_report_assets(
-        ws_root, paths, prev_manifest=prev_res
+        ws_root, paths, prev_manifest=prev_res, stage_manifest=sm_res
     )
     provenance: dict[str, dict[str, Any]] = {
         rel_svg: {
@@ -2089,7 +2304,7 @@ def build_typst(
             normalize_rel_path(tf.with_suffix(".pdf").resolve().relative_to(ws_root).as_posix())
             for tf in typ_files
         ]
-        pdf_conflicts = _check_write_conflicts(ws_root, planned_pdfs, prev_res)
+        pdf_conflicts = _check_write_conflicts(ws_root, planned_pdfs, prev_res, stage_manifest=sm_res)
         if pdf_conflicts:
             return stage_result(
                 "typst",
@@ -2104,6 +2319,7 @@ def build_typst(
         paths,
         report_cfg=r_cfg,
         ppt_cfg=p_cfg,
+        stage_manifest=sm_res,
     )
     notices = conflicts + untracked
 
@@ -2428,6 +2644,39 @@ def validate_deliverables_preflight(
 # ---------------------------------------------------------------------------
 # Transactional deliverables staging + atomic swap + manifest commit (#07)
 # ---------------------------------------------------------------------------
+class DeliverablesConflictError(RuntimeError):
+    """Raised when ``交付成品/`` changes during staging or the swap window (P0-01 / T69 / T70)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        diff: Mapping[str, list[str]] | None = None,
+        phase: str = "pre_swap",
+    ) -> None:
+        super().__init__(message)
+        self.diff: dict[str, list[str]] = {
+            "added": list((diff or {}).get("added") or []),
+            "removed": list((diff or {}).get("removed") or []),
+            "modified": list((diff or {}).get("modified") or []),
+        }
+        self.phase = phase
+        self.transaction_state = TransactionState.ABORTED
+
+
+class DeliverablesRollbackFailedError(RuntimeError):
+    """Raised when rolling back a failed deliverables swap itself fails."""
+
+    def __init__(self, message: str, *, backup_dir: Path | None = None) -> None:
+        super().__init__(message)
+        self.backup_dir = backup_dir
+        self.transaction_state = TransactionState.ROLLBACK_FAILED
+
+
+def _snapshot_has_diff(diff: Mapping[str, list[str]]) -> bool:
+    return bool(diff.get("added") or diff.get("removed") or diff.get("modified"))
+
+
 @dataclass
 class DeliverablesCommit:
     """Handle for a staged deliverables swap waiting to commit with build_manifest.json."""
@@ -2439,11 +2688,65 @@ class DeliverablesCommit:
     prev_dir: Path | None = None
     had_old: bool = False
     swapped: bool = False
+    deliv_before: dict[str, str] = field(default_factory=dict)
+    transaction_state: TransactionState | None = None
+    backup_retained: Path | None = None
     stage: dict[str, Any] = field(default_factory=dict)
+
+    def _safe_discard_staging(self) -> None:
+        if self.staging_dir is not None and self.staging_dir.exists():
+            try:
+                safe_rmtree(self.staging_dir, self.ws_root, preserve_unmanaged=True)
+            except Exception:
+                pass
+
+    def verify_backup_unchanged(self, *, phase: str = "post_swap") -> None:
+        """Verify ``backup_dir`` still matches ``deliv_before`` before manifest commit."""
+        if not self.had_old or self.prev_dir is None or not self.prev_dir.exists():
+            return
+        backup_snap = snapshot_directory_hashes(self.ws_root, self.prev_dir)
+        post_diff = diff_directory_snapshots(self.deliv_before, backup_snap)
+        if _snapshot_has_diff(post_diff):
+            self.rollback()
+            self.transaction_state = TransactionState.ABORTED
+            raise DeliverablesConflictError(
+                f"Deliverables directory '{self.deliv_rel}/' changed during {phase} window; rolled back to preserve user edits",
+                diff=post_diff,
+                phase=phase,
+            )
 
     def perform_swap(self) -> None:
         if self.staging_dir is None:
             return
+        # Pre-swap TOCTOU check (T69): abort without touching 交付成品/ if anything changed.
+        if self.deliv_root.exists() or self.deliv_root.is_symlink():
+            if not self.had_old:
+                self._safe_discard_staging()
+                self.transaction_state = TransactionState.ABORTED
+                raise DeliverablesConflictError(
+                    f"Deliverables directory '{self.deliv_rel}/' was created concurrently before swap; aborted",
+                    diff={"added": [self.deliv_rel], "removed": [], "modified": []},
+                    phase="pre_swap",
+                )
+            deliv_pre_swap = snapshot_directory_hashes(self.ws_root, self.deliv_root)
+            pre_diff = diff_directory_snapshots(self.deliv_before, deliv_pre_swap)
+            if _snapshot_has_diff(pre_diff):
+                self._safe_discard_staging()
+                self.transaction_state = TransactionState.ABORTED
+                raise DeliverablesConflictError(
+                    f"Deliverables directory '{self.deliv_rel}/' changed before swap; aborted without modifying deliverables",
+                    diff=pre_diff,
+                    phase="pre_swap",
+                )
+        elif self.had_old:
+            self._safe_discard_staging()
+            self.transaction_state = TransactionState.ABORTED
+            raise DeliverablesConflictError(
+                f"Deliverables directory '{self.deliv_rel}/' was removed concurrently before swap; aborted",
+                diff={"added": [], "removed": sorted(self.deliv_before.keys()), "modified": []},
+                phase="pre_swap",
+            )
+
         if self.had_old and self.deliv_root.exists():
             assert self.prev_dir is not None
             self.deliv_root.rename(self.prev_dir)
@@ -2453,16 +2756,34 @@ class DeliverablesCommit:
         except Exception:
             if self.had_old and self.prev_dir is not None and self.prev_dir.exists() and not self.deliv_root.exists():
                 self.prev_dir.rename(self.deliv_root)
+            self.transaction_state = TransactionState.ABORTED
             raise
 
+        # Post-swap TOCTOU check (T70): ensure backup matches deliv_before BEFORE manifest commit.
+        self.verify_backup_unchanged(phase="post_swap")
+
     def rollback(self) -> None:
-        if self.swapped and self.deliv_root.exists() and self.staging_dir is not None and not self.staging_dir.exists():
-            self.deliv_root.rename(self.staging_dir)
-            self.swapped = False
-        if self.had_old and self.prev_dir is not None and self.prev_dir.exists() and not self.deliv_root.exists():
-            self.prev_dir.rename(self.deliv_root)
-        if self.staging_dir is not None and self.staging_dir.exists():
-            safe_rmtree(self.staging_dir, self.ws_root, preserve_unmanaged=True)
+        errors: list[str] = []
+        try:
+            if self.swapped and self.deliv_root.exists() and self.staging_dir is not None and not self.staging_dir.exists():
+                self.deliv_root.rename(self.staging_dir)
+                self.swapped = False
+        except Exception as exc:
+            errors.append(f"move new deliverables back to staging failed: {exc}")
+        try:
+            if self.had_old and self.prev_dir is not None and self.prev_dir.exists() and not self.deliv_root.exists():
+                self.prev_dir.rename(self.deliv_root)
+        except Exception as exc:
+            errors.append(f"restore backup '{self.prev_dir}' to '{self.deliv_root}' failed: {exc}")
+        if errors:
+            self.transaction_state = TransactionState.ROLLBACK_FAILED
+            raise DeliverablesRollbackFailedError(
+                f"Deliverables rollback failed (backup at '{self.prev_dir}'): {'; '.join(errors)}",
+                backup_dir=self.prev_dir,
+            )
+        self._safe_discard_staging()
+        if self.transaction_state is None:
+            self.transaction_state = TransactionState.ABORTED
 
     def finalize_cleanup(self) -> None:
         if self.prev_dir is not None and self.prev_dir.exists():
@@ -2504,14 +2825,40 @@ def stage_deliverables(
 
     prev_manifest_res = _load_prev_manifest_strict(ws_root)
 
+    # P0-01 (T69/T70): Snapshot deliverables directory right before assessment and staging.
+    try:
+        deliv_before = snapshot_directory_hashes(ws_root, deliv_root)
+    except WorkspaceSecurityError as exc:
+        res = stage_result(
+            "deliverables",
+            Status.CONFLICT,
+            f"Refusing to snapshot unsafe deliverables directory '{deliv_rel}/': {exc}",
+            details={"preserved_previous": True, "transaction_state": TransactionState.ABORTED.value},
+        )
+        return DeliverablesCommit(
+            ws_root=ws_root,
+            deliv_root=deliv_root,
+            deliv_rel=deliv_rel,
+            transaction_state=TransactionState.ABORTED,
+            stage=res,
+        )
+
     # P0-02: Protect existing 交付成品/ against untracked extras, modified files, or missing manifest (T46/T47/T48).
     if deliv_root.is_dir() and any(deliv_root.iterdir()) and not has_managed_marker(deliv_root):
         res = stage_result(
             "deliverables",
             Status.CONFLICT,
             f"Refusing to overwrite unmanaged directory '{deliv_rel}/' without {MANAGED_MARKER}",
+            details={"preserved_previous": True, "transaction_state": TransactionState.ABORTED.value},
         )
-        return DeliverablesCommit(ws_root=ws_root, deliv_root=deliv_root, deliv_rel=deliv_rel, stage=res)
+        return DeliverablesCommit(
+            ws_root=ws_root,
+            deliv_root=deliv_root,
+            deliv_rel=deliv_rel,
+            deliv_before=deliv_before,
+            transaction_state=TransactionState.ABORTED,
+            stage=res,
+        )
 
     if deliv_root.exists():
         replace_dec = assess_replace_directory(ws_root, deliv_rel, prev_manifest_res)
@@ -2527,10 +2874,18 @@ def stage_deliverables(
                     "modified_files": list(replace_dec.modified_files),
                     "untracked_files": list(replace_dec.untracked_files),
                     "preserved_previous": True,
+                    "transaction_state": TransactionState.ABORTED.value,
                 },
                 output="\n".join(conflict_items[:20]),
             )
-            return DeliverablesCommit(ws_root=ws_root, deliv_root=deliv_root, deliv_rel=deliv_rel, stage=res)
+            return DeliverablesCommit(
+                ws_root=ws_root,
+                deliv_root=deliv_root,
+                deliv_rel=deliv_rel,
+                deliv_before=deliv_before,
+                transaction_state=TransactionState.ABORTED,
+                stage=res,
+            )
 
     # P1-03: If any prior stage in this build run is blocking (FAIL/STALE/etc.), never commit 交付成品/.
     if prior_stages is not None:
@@ -2779,6 +3134,7 @@ def stage_deliverables(
         staging_dir=staging_dir,
         prev_dir=prev_dir,
         had_old=deliv_root.exists(),
+        deliv_before=deliv_before,
     )
 
     try:
@@ -3070,28 +3426,177 @@ def commit_deliverables_and_manifest(
 ) -> tuple[bool, str]:
     """Atomically swap deliverables and commit ``build_manifest.json`` in one transaction.
 
-    When ``manifest_payload_or_builder`` is a callable, it is invoked AFTER
-    ``commit.perform_swap()`` so that ``交付成品/**`` SHA-256 digests are captured
-    from the final committed paths; any error triggers rollback of the swap.
+    Sets ``commit.transaction_state`` explicitly to one of:
+      - ``COMMITTED``: deliverables + manifest committed and backup removed.
+      - ``COMMITTED_WITH_BACKUP``: deliverables + manifest committed, backup retained due to unmanaged entries (T78).
+      - ``ABORTED``: pre-commit TOCTOU conflict or error; previous deliverables preserved/restored.
+      - ``ROLLBACK_FAILED``: rollback itself failed; operator intervention required.
     """
     try:
         commit.perform_swap()
+    except DeliverablesConflictError as exc:
+        commit.transaction_state = TransactionState.ABORTED
+        return False, str(exc)
+    except DeliverablesRollbackFailedError as exc:
+        commit.transaction_state = TransactionState.ROLLBACK_FAILED
+        return False, str(exc)
     except Exception as exc:
-        commit.rollback()
+        try:
+            commit.rollback()
+        except DeliverablesRollbackFailedError as rb_exc:
+            commit.transaction_state = TransactionState.ROLLBACK_FAILED
+            return False, f"Deliverables swap failed ({exc}); rollback failed: {rb_exc}"
+        commit.transaction_state = TransactionState.ABORTED
         return False, f"Deliverables swap failed: {exc}"
 
     try:
         payload = manifest_payload_or_builder() if callable(manifest_payload_or_builder) else manifest_payload_or_builder
+        commit.verify_backup_unchanged(phase="pre_manifest_commit")
         save_manifest_atomic(manifest_path, payload, validate=True)
+    except DeliverablesConflictError as exc:
+        commit.transaction_state = TransactionState.ABORTED
+        return False, str(exc)
+    except DeliverablesRollbackFailedError as exc:
+        commit.transaction_state = TransactionState.ROLLBACK_FAILED
+        return False, str(exc)
     except Exception as exc:
-        commit.rollback()
+        try:
+            commit.rollback()
+        except DeliverablesRollbackFailedError as rb_exc:
+            commit.transaction_state = TransactionState.ROLLBACK_FAILED
+            return False, f"Manifest commit failed ({exc}); rollback failed: {rb_exc}"
+        commit.transaction_state = TransactionState.ABORTED
         return False, f"Manifest commit failed (deliverables rolled back): {exc}"
 
     try:
         commit.finalize_cleanup()
     except WorkspaceSecurityError as exc:
-        return False, f"Committed deliverables and manifest, but refused to delete unmanaged backup entries: {exc}"
+        commit.transaction_state = TransactionState.COMMITTED_WITH_BACKUP
+        commit.backup_retained = commit.prev_dir
+        backup_label = (
+            normalize_rel_path(commit.prev_dir.resolve().relative_to(commit.ws_root).as_posix())
+            if commit.prev_dir is not None and is_inside(commit.prev_dir, commit.ws_root)
+            else str(commit.prev_dir)
+        )
+        return (
+            True,
+            f"Committed deliverables and manifest, but retained backup directory '{backup_label}' because unmanaged entries were preserved: {exc}",
+        )
+    commit.transaction_state = TransactionState.COMMITTED
     return True, ""
+
+
+def finalize_deliverables_commit(
+    commit: DeliverablesCommit,
+    ws_dir: Path,
+    paths: dict[str, str],
+    oracle_cfg: dict[str, str],
+    *,
+    build_id: str,
+    encoding_mode: str,
+    only: str,
+    prior_stages_list: list[dict[str, Any]],
+    config: CourseConfig | None = None,
+) -> tuple[dict[str, Any], bool, str | None]:
+    """Commit staged deliverables (for ``all`` or ``--only deliverables``).
+
+    Returns ``(updated_stage, manifest_written, transaction_state_value)``.
+    """
+    st = commit.stage
+    if only == "all":
+        ok_commit, commit_msg = commit_deliverables_and_manifest(
+            commit,
+            lambda: build_manifest_payload(
+                ws_dir,
+                paths,
+                oracle_cfg,
+                build_id=build_id,
+                encoding_mode=encoding_mode,
+                stages=prior_stages_list + [st],
+                config=config,
+            ),
+            ws_dir / BUILD_MANIFEST_NAME,
+        )
+        tx_val = commit.transaction_state.value if commit.transaction_state else None
+        if ok_commit:
+            det = dict(st.get("details") or {})
+            det["transaction_state"] = tx_val
+            if commit.backup_retained is not None:
+                det["backup_dir"] = str(commit.backup_retained)
+                return (
+                    stage_result("deliverables", Status.PASS, f"{st['summary']} [{tx_val}]", details=det, output=commit_msg),
+                    True,
+                    tx_val,
+                )
+            st["details"] = det
+            return st, True, tx_val
+        is_conflict = (
+            commit.transaction_state is TransactionState.ABORTED
+            and ("changed during" in commit_msg or "changed before" in commit_msg)
+        )
+        err_status = Status.CONFLICT if is_conflict else Status.FAIL
+        return (
+            stage_result(
+                "deliverables",
+                err_status,
+                commit_msg,
+                details={
+                    "transaction_state": tx_val,
+                    "preserved_previous": commit.transaction_state is TransactionState.ABORTED,
+                },
+            ),
+            False,
+            tx_val,
+        )
+
+    # --only deliverables
+    try:
+        commit.perform_swap()
+        merged = merge_stage_into_existing_manifest(
+            ws_dir, paths, oracle_cfg, build_id=build_id, stage=st
+        )
+        manifest_written = merged is not None
+        commit.verify_backup_unchanged(phase="pre_manifest_commit")
+        try:
+            commit.finalize_cleanup()
+            commit.transaction_state = TransactionState.COMMITTED
+            tx_val = TransactionState.COMMITTED.value
+            det = dict(st.get("details") or {})
+            det["transaction_state"] = tx_val
+            st["details"] = det
+            return st, manifest_written, tx_val
+        except WorkspaceSecurityError as cl_exc:
+            commit.transaction_state = TransactionState.COMMITTED_WITH_BACKUP
+            commit.backup_retained = commit.prev_dir
+            tx_val = TransactionState.COMMITTED_WITH_BACKUP.value
+            det = dict(st.get("details") or {}, transaction_state=tx_val, backup_dir=str(commit.prev_dir))
+            return (
+                stage_result("deliverables", Status.PASS, f"{st['summary']} [{tx_val}]", details=det, output=str(cl_exc)),
+                manifest_written,
+                tx_val,
+            )
+    except DeliverablesConflictError as exc:
+        tx_val = TransactionState.ABORTED.value
+        return (
+            stage_result("deliverables", Status.CONFLICT, str(exc), details={"transaction_state": tx_val, "diff": exc.diff, "preserved_previous": True}),
+            False,
+            tx_val,
+        )
+    except DeliverablesRollbackFailedError as exc:
+        tx_val = TransactionState.ROLLBACK_FAILED.value
+        return (
+            stage_result("deliverables", Status.FAIL, str(exc), details={"transaction_state": tx_val, "backup_dir": str(exc.backup_dir)}),
+            False,
+            tx_val,
+        )
+    except Exception as exc:
+        commit.rollback()
+        tx_val = commit.transaction_state.value if commit.transaction_state else TransactionState.ABORTED.value
+        return (
+            stage_result("deliverables", Status.FAIL, f"Deliverables commit failed: {exc}", details={"transaction_state": tx_val}),
+            False,
+            tx_val,
+        )
 
 
 def seed_sample_sql(sql_src_dir: Path, service: str, dmp_file: str) -> list[str]:
