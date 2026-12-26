@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Unit & integration test suite for the NWAFU Cross-Artifact Practicum QA Validator."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+QA_DIR = Path(__file__).resolve().parent
+EXAMPLES_DIR = QA_DIR / "examples"
+VALID_DIR = EXAMPLES_DIR / "valid_project"
+CLI = QA_DIR / "check_artifacts.py"
+
+if str(QA_DIR) not in sys.path:
+    sys.path.insert(0, str(QA_DIR))
+
+from check_artifacts import run_qa
+from schema_checker import attribute_closure, find_candidate_keys
+
+
+def _codes(report: dict, severity: str | None = None) -> set[str]:
+    return {
+        i["code"]
+        for i in report["issues"]
+        if severity is None or i["severity"] == severity
+    }
+
+
+class TestValidProject(unittest.TestCase):
+    def test_valid_relations_against_edraw_global_er(self) -> None:
+        edraw_er = QA_DIR.parent / "edraw" / "examples" / "sample_er_global.json"
+        if not edraw_er.is_file():
+            self.skipTest("scripts/edraw/examples/sample_er_global.json not present")
+        report = run_qa(
+            er_file=str(edraw_er),
+            relations_file=str(VALID_DIR / "relations.json"),
+        )
+        self.assertTrue(report["ok"], msg=report["issues"])
+        self.assertEqual(report["counts"]["errors"], 0)
+        self.assertEqual(report["counts"]["warnings"], 0)
+
+    def test_cli_multi_dfd_args_pass_strict(self) -> None:
+        dfd_files = sorted(str(p) for p in VALID_DIR.glob("dfd_*.json"))
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(CLI),
+                "--dfd", *dfd_files,
+                "--dd", str(VALID_DIR / "dd.json"),
+                "--er", str(VALID_DIR / "er_global.json"),
+                "--relations", str(VALID_DIR / "relations.json"),
+                "--strict",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+        self.assertIn("Summary: PASS (0 error(s), 0 warning(s)", proc.stdout)
+
+    def test_valid_project_dfd_dd_er_rel_zero_errors_zero_warnings(self) -> None:
+        dfd_files = sorted(str(p) for p in VALID_DIR.glob("dfd_*.json"))
+        report = run_qa(
+            dfd_files=dfd_files,
+            dd_file=str(VALID_DIR / "dd.json"),
+            er_file=str(VALID_DIR / "er_global.json"),
+            relations_file=str(VALID_DIR / "relations.json"),
+        )
+        self.assertEqual(report["counts"]["errors"], 0, msg=report["issues"])
+        self.assertEqual(report["counts"]["warnings"], 0, msg=report["issues"])
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["dfd"]["pages"], 5)
+        self.assertEqual(report["dfd"]["flows"], 21)
+        self.assertEqual(report["dfd"]["stores"], 4)
+        self.assertEqual(len(report["dfd"]["leaf_processes"]), 9)
+        for rel in report["relations"]:
+            self.assertIn(rel["normal_form"], ("3NF", "BCNF"))
+
+    def test_cli_valid_with_strict_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dfd_dir = Path(tmp) / "dfd"
+            dfd_dir.mkdir()
+            for p in VALID_DIR.glob("dfd_*.json"):
+                (dfd_dir / p.name).write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CLI),
+                    "--dfd-dir", str(dfd_dir),
+                    "--dd", str(VALID_DIR / "dd.json"),
+                    "--er", str(VALID_DIR / "er_global.json"),
+                    "--relations", str(VALID_DIR / "relations.json"),
+                    "--strict",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            data = json.loads(proc.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["counts"]["errors"], 0)
+            self.assertEqual(data["counts"]["warnings"], 0)
+
+
+class TestDfdRules(unittest.TestCase):
+    def test_parent_child_imbalance(self) -> None:
+        report = run_qa(dfd_files=[str(EXAMPLES_DIR / "invalid_dfd_imbalance.json")])
+        err_codes = _codes(report, "error")
+        self.assertFalse(report["ok"])
+        self.assertIn("DFD-R2-BAL-MISSING", err_codes)  # F2 missing in L1
+        self.assertIn("DFD-R2-BAL-EXTRA", err_codes)    # F9 extra in L1
+        self.assertIn("DFD-R2-BAL-DIR", err_codes)      # F4 flipped out->in
+        self.assertIn("DFD-R2-BAL-LABEL", err_codes)    # F3 renamed
+
+    def test_redlines_and_invalid_ids(self) -> None:
+        report = run_qa(dfd_files=[str(EXAMPLES_DIR / "invalid_dfd_redlines.json")])
+        err_codes = _codes(report, "error")
+        self.assertIn("DFD-ID-INVALID", err_codes)
+        self.assertIn("DFD-R1-NO-PROCESS", err_codes)
+        self.assertIn("DFD-R3-BLACKHOLE", err_codes)
+        self.assertIn("DFD-R3-MIRACLE", err_codes)
+
+    def test_guidelines_proc_count_and_uniform_depth(self) -> None:
+        spec = {
+            "pages": [
+                {
+                    "page_name": "L0",
+                    "externals": [{"id": "E1", "name": "顾客"}],
+                    "processes": [{"id": "P0", "name": "系统"}],
+                    "stores": [],
+                    "flows": [
+                        {"id": "F1", "from": "E1", "to": "P0", "label": "输入"},
+                        {"id": "F2", "from": "P0", "to": "E1", "label": "输出"},
+                    ],
+                },
+                {
+                    "page_name": "L1",
+                    "boundary": {"id": "P0"},
+                    "externals": [{"id": "E1", "name": "顾客"}],
+                    "processes": [
+                        {"id": "P1", "name": "模块1"},
+                        {"id": "P2", "name": "模块2"},
+                    ],
+                    "stores": [],
+                    "flows": [
+                        {"id": "F1", "from": "E1", "to": "P1", "label": "输入"},
+                        {"id": "F3", "from": "P1", "to": "P2", "label": "中间"},
+                        {"id": "F2", "from": "P2", "to": "E1", "label": "输出"},
+                    ],
+                },
+                {
+                    "page_name": "L2-P1",
+                    "boundary": {"id": "P1"},
+                    "externals": [{"id": "E1", "name": "顾客"}],
+                    "processes": [
+                        {"id": "P1.1", "name": "子1"},
+                        {"id": "P1.2", "name": "子2"},
+                    ],
+                    "stores": [],
+                    "flows": [
+                        {"id": "F1", "from": "E1", "to": "P1.1", "label": "输入"},
+                        {"id": "F4", "from": "P1.1", "to": "P1.2", "label": "传递"},
+                        {"id": "F3", "from": "P1.2", "to": "E1", "label": "中间"},
+                    ],
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "dfd.json"
+            p.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+            report = run_qa(dfd_files=[str(p)])
+            warn_codes = _codes(report, "warning")
+            self.assertIn("DFD-GUIDE-PROC-COUNT", warn_codes)
+            self.assertIn("DFD-GUIDE-UNIFORM-DEPTH", warn_codes)
+
+
+class TestDdAndCrossConsistency(unittest.TestCase):
+    def test_dd_mismatch_and_nonleaf_and_cycle(self) -> None:
+        dfd_files = sorted(str(p) for p in VALID_DIR.glob("dfd_*.json"))
+        report = run_qa(
+            dfd_files=dfd_files,
+            dd_file=str(EXAMPLES_DIR / "invalid_dd_mismatch.json"),
+        )
+        err_codes = _codes(report, "error")
+        self.assertFalse(report["ok"])
+        self.assertIn("DD-REF-UNKNOWN-ITEM", err_codes)     # DI-99 undefined
+        self.assertIn("DD-DS-CYCLE", err_codes)             # DS-1 <-> DS-2
+        self.assertIn("X-DFD-DD-FLOW-MISSING", err_codes)   # F2..F21 missing
+        self.assertIn("X-DFD-DD-FLOW-ORPHAN", err_codes)    # F99 orphan
+        self.assertIn("X-DFD-DD-PROC-NONLEAF", err_codes)   # P1 is parent!
+        self.assertIn("X-DFD-DD-PROC-MISSING", err_codes)   # P1.1..P3.3 missing
+        self.assertIn("X-DFD-DD-STORE-MISSING", err_codes)  # S2..S4 missing
+
+    def test_dd_missing_official_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "bad_dd.json"
+            p.write_text(json.dumps({"data_items": []}), encoding="utf-8")
+            report = run_qa(dd_file=str(p))
+            err_codes = _codes(report, "error")
+            self.assertIn("DD-TABLE-MISSING", err_codes)
+            self.assertIn("DD-TABLE-EMPTY", err_codes)
+
+
+class TestSchemaAnd3NF(unittest.TestCase):
+    def test_armstrong_closure_and_candidate_keys(self) -> None:
+        u = frozenset(["A", "B", "C", "D"])
+        fds = [
+            (frozenset(["A"]), frozenset(["B"])),
+            (frozenset(["B"]), frozenset(["C"])),
+        ]
+        self.assertEqual(attribute_closure(frozenset(["A"]), fds), frozenset(["A", "B", "C"]))
+
+        atomic_multi = [
+            (frozenset(["A", "B"]), "C"),
+            (frozenset(["C"]), "B"),
+        ]
+        keys, exhaustive = find_candidate_keys(frozenset(["A", "B", "C"]), atomic_multi)
+        self.assertTrue(exhaustive)
+        self.assertEqual(keys, [frozenset(["A", "B"]), frozenset(["A", "C"])])
+
+    def test_partial_dependency_2nf_violation(self) -> None:
+        report = run_qa(relations_file=str(EXAMPLES_DIR / "invalid_rel_2nf.json"))
+        self.assertFalse(report["ok"])
+        self.assertIn("REL-2NF-VIOLATION", _codes(report, "error"))
+        rel = report["relations"][0]
+        self.assertEqual(rel["normal_form"], "1NF")
+        self.assertTrue(rel["partial_deps"])
+
+    def test_transitive_dependency_3nf_violation(self) -> None:
+        report = run_qa(relations_file=str(EXAMPLES_DIR / "invalid_rel_3nf.json"))
+        self.assertFalse(report["ok"])
+        self.assertIn("REL-3NF-VIOLATION", _codes(report, "error"))
+        rel = report["relations"][0]
+        self.assertEqual(rel["normal_form"], "2NF")
+        self.assertTrue(rel["transitive_deps"])
+
+    def test_3nf_pass_when_rhs_is_prime_but_not_bcnf(self) -> None:
+        spec = {
+            "relations": [
+                {
+                    "name": "Teach",
+                    "attributes": ["StudentID", "Course", "Teacher"],
+                    "primary_key": ["StudentID", "Course"],
+                    "foreign_keys": [],
+                    "functional_dependencies": [
+                        {"lhs": ["StudentID", "Course"], "rhs": ["Teacher"]},
+                        {"lhs": ["Teacher"], "rhs": ["Course"]},
+                    ],
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rel_3nf_not_bcnf.json"
+            p.write_text(json.dumps(spec), encoding="utf-8")
+            report = run_qa(relations_file=str(p))
+            self.assertTrue(report["ok"], msg=report["issues"])
+            self.assertEqual(report["relations"][0]["normal_form"], "3NF")
+            self.assertEqual(len(report["relations"][0]["candidate_keys"]), 2)
+            self.assertIn("REL-BCNF-NOTE", _codes(report, "info"))
+
+    def test_er_missing_entity_mn_and_bad_fk(self) -> None:
+        er_spec = {
+            "entities": [
+                {"id": "student", "name": "学生"},
+                {"id": "course", "name": "课程"},
+            ],
+            "relationships": [
+                {
+                    "id": "sc",
+                    "name": "选课",
+                    "ends": [
+                        {"entity": "student", "card": "m"},
+                        {"entity": "course", "card": "n"},
+                    ],
+                }
+            ],
+        }
+        rel_spec = {
+            "relations": [
+                {
+                    "name": "Student",
+                    "source_er": ["student", "sc"],
+                    "attributes": ["StuID", "StuName"],
+                    "primary_key": ["StuID"],
+                    "foreign_keys": [
+                        {"columns": ["StuName"], "ref_table": "Ghost", "ref_columns": ["ID"]}
+                    ],
+                    "functional_dependencies": [
+                        {"lhs": ["StuID"], "rhs": ["StuName"]}
+                    ],
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            er_p = Path(tmp) / "er.json"
+            rel_p = Path(tmp) / "rel.json"
+            er_p.write_text(json.dumps(er_spec, ensure_ascii=False), encoding="utf-8")
+            rel_p.write_text(json.dumps(rel_spec, ensure_ascii=False), encoding="utf-8")
+            report = run_qa(er_file=str(er_p), relations_file=str(rel_p))
+            err_codes = _codes(report, "error")
+            self.assertIn("X-ER-REL-MISSING-ENTITY", err_codes)
+            self.assertIn("X-ER-REL-MN-MERGED", err_codes)
+            self.assertIn("REL-FK-UNKNOWN-TABLE", err_codes)
+
+    def test_cli_strict_exits_2_on_warnings_only(self) -> None:
+        rel_spec = {
+            "relations": [
+                {
+                    "name": "NoFdTable",
+                    "attributes": ["ID", "Name"],
+                    "primary_key": ["ID"],
+                    "foreign_keys": [],
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rel.json"
+            p.write_text(json.dumps(rel_spec), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(CLI), "--relations", str(p), "--strict"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

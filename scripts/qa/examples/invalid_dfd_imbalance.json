@@ -1,0 +1,43 @@
+{
+  "pages": [
+    {
+      "page_name": "0层DFD",
+      "externals": [
+        {"id": "E1", "name": "供应商"},
+        {"id": "E2", "name": "顾客"}
+      ],
+      "processes": [{"id": "P0", "name": "订单系统"}],
+      "stores": [],
+      "flows": [
+        {"id": "F1", "from": "E1", "to": "P0", "label": "供货清单"},
+        {"id": "F2", "from": "P0", "to": "E1", "label": "采购单"},
+        {"id": "F3", "from": "E2", "to": "P0", "label": "订购请求"},
+        {"id": "F4", "from": "P0", "to": "E2", "label": "发货单"}
+      ]
+    },
+    {
+      "page_name": "1层DFD",
+      "boundary": {"id": "P0", "label": "P0 订单系统"},
+      "externals": [
+        {"id": "E1", "name": "供应商"},
+        {"id": "E2", "name": "顾客"}
+      ],
+      "processes": [
+        {"id": "P1", "name": "采购"},
+        {"id": "P2", "name": "仓储"},
+        {"id": "P3", "name": "销售"}
+      ],
+      "stores": [{"id": "S1", "name": "库存"}],
+      "flows": [
+        {"id": "F1", "from": "E1", "to": "P1", "label": "供货清单"},
+        {"id": "F3", "from": "E2", "to": "P3", "label": "订单信息"},
+        {"id": "F4", "from": "E2", "to": "P3", "label": "发货单"},
+        {"id": "F5", "from": "P1", "to": "S1", "label": "入库"},
+        {"id": "F6", "from": "S1", "to": "P2", "label": "查库"},
+        {"id": "F7", "from": "P2", "to": "S1", "label": "修正"},
+        {"id": "F8", "from": "P3", "to": "S1", "label": "出库"},
+        {"id": "F9", "from": "P3", "to": "E2", "label": "额外小票"}
+      ]
+    }
+  ]
+}

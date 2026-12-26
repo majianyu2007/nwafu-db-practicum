@@ -1,0 +1,19 @@
+{
+  "title": "玩具进销存管理系统——顶层数据流程图（0层图）",
+  "page_name": "0层DFD",
+  "externals": [
+    {"id": "E1", "name": "供应商", "side": "left"},
+    {"id": "E2", "name": "顾客", "side": "right"}
+  ],
+  "processes": [
+    {"id": "P0", "name": "玩具进销存管理系统"}
+  ],
+  "stores": [],
+  "flows": [
+    {"id": "F1", "from": "P0", "to": "E1", "label": "采购订货单"},
+    {"id": "F2", "from": "E1", "to": "P0", "label": "送货单与发票"},
+    {"id": "F3", "from": "P0", "to": "E1", "label": "货款支付凭据"},
+    {"id": "F4", "from": "E2", "to": "P0", "label": "购货请求与货款"},
+    {"id": "F5", "from": "P0", "to": "E2", "label": "销售小票"}
+  ]
+}

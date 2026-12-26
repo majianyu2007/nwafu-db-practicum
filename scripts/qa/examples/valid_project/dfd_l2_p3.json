@@ -1,0 +1,26 @@
+{
+  "title": "销售管理细化（2层图-P3）",
+  "page_name": "2层DFD-P3",
+  "boundary": {"id": "P3", "label": "P3 销售管理"},
+  "externals": [
+    {"id": "E2", "name": "顾客", "side": "right"}
+  ],
+  "processes": [
+    {"id": "P3.1", "name": "选购校验"},
+    {"id": "P3.2", "name": "出库结算"},
+    {"id": "P3.3", "name": "销售记账"}
+  ],
+  "stores": [
+    {"id": "S1", "name": "库存账目", "inside_boundary": false},
+    {"id": "S4", "name": "销售记录", "inside_boundary": false}
+  ],
+  "flows": [
+    {"id": "F4", "from": "E2", "to": "P3.1", "label": "购货请求与货款"},
+    {"id": "F11", "from": "S1", "to": "P3.1", "label": "库存校验"},
+    {"id": "F20", "from": "P3.1", "to": "P3.2", "label": "有效订单"},
+    {"id": "F12", "from": "P3.2", "to": "S1", "label": "出库扣减"},
+    {"id": "F5", "from": "P3.2", "to": "E2", "label": "销售小票"},
+    {"id": "F21", "from": "P3.2", "to": "P3.3", "label": "已结订单"},
+    {"id": "F13", "from": "P3.3", "to": "S4", "label": "销售明细"}
+  ]
+}

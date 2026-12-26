@@ -1,0 +1,27 @@
+{
+  "title": "采购管理细化（2层图-P1）",
+  "page_name": "2层DFD-P1",
+  "boundary": {"id": "P1", "label": "P1 采购管理"},
+  "externals": [
+    {"id": "E1", "name": "供应商", "side": "left"}
+  ],
+  "processes": [
+    {"id": "P1.1", "name": "制定采购单"},
+    {"id": "P1.2", "name": "验收入库"},
+    {"id": "P1.3", "name": "采购结算"}
+  ],
+  "stores": [
+    {"id": "S1", "name": "库存账目", "inside_boundary": false},
+    {"id": "S2", "name": "采购记录", "inside_boundary": false},
+    {"id": "S3", "name": "报损记录", "inside_boundary": false}
+  ],
+  "flows": [
+    {"id": "F15", "from": "S3", "to": "P1.1", "label": "报损补货参考"},
+    {"id": "F1", "from": "P1.1", "to": "E1", "label": "采购订货单"},
+    {"id": "F2", "from": "E1", "to": "P1.2", "label": "送货单与发票"},
+    {"id": "F17", "from": "P1.2", "to": "P1.3", "label": "验收单"},
+    {"id": "F7", "from": "P1.2", "to": "S1", "label": "入库数量"},
+    {"id": "F6", "from": "P1.3", "to": "S2", "label": "采购明细"},
+    {"id": "F3", "from": "P1.3", "to": "E1", "label": "货款支付凭据"}
+  ]
+}

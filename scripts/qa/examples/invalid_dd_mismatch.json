@@ -1,0 +1,19 @@
+{
+  "data_items": [
+    {"id": "DI-1", "name": "ToyNo", "meaning": "玩具编号", "relation": "—", "type": "VARCHAR2", "length": 10, "range": "非空唯一"}
+  ],
+  "data_structures": [
+    {"id": "DS-1", "name": "CycleA", "meaning": "循环测试A", "composition": ["DS-2"]},
+    {"id": "DS-2", "name": "CycleB", "meaning": "循环测试B", "composition": ["DS-1"]}
+  ],
+  "data_flows": [
+    {"id": "F1", "name": "采购订货单", "description": "订货单", "source": "P1.1", "target": "E1", "composition": ["DI-1", "DI-99"], "volume": "10次/月", "peak_volume": "20次/月"},
+    {"id": "F99", "name": "孤立数据流", "description": "DFD中不存在", "source": "E1", "target": "P1.1", "composition": ["DI-1"], "volume": "1次/月", "peak_volume": "2次/月"}
+  ],
+  "processes": [
+    {"id": "P1", "name": "采购管理", "description": "非底层父处理违规", "inputs": ["F1"], "logic": "汇总", "outputs": ["F1"], "frequency": "30次/月"}
+  ],
+  "data_stores": [
+    {"id": "S1", "name": "库存账目", "description": "账目", "composition": ["DI-1"], "related_processes": ["P1"]}
+  ]
+}

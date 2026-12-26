@@ -1,0 +1,14 @@
+{
+  "relations": [
+    {
+      "name": "Enrollment",
+      "attributes": ["StudentID", "CourseID", "CourseName", "Grade"],
+      "primary_key": ["StudentID", "CourseID"],
+      "foreign_keys": [],
+      "functional_dependencies": [
+        {"lhs": ["StudentID", "CourseID"], "rhs": ["Grade"]},
+        {"lhs": ["CourseID"], "rhs": ["CourseName"]}
+      ]
+    }
+  ]
+}

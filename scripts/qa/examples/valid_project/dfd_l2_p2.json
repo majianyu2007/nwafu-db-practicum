@@ -1,0 +1,26 @@
+{
+  "title": "盘存与报损细化（2层图-P2）",
+  "page_name": "2层DFD-P2",
+  "boundary": {"id": "P2", "label": "P2 盘存与报损"},
+  "externals": [],
+  "processes": [
+    {"id": "P2.1", "name": "账实核对"},
+    {"id": "P2.2", "name": "库存修正"},
+    {"id": "P2.3", "name": "报损登记"}
+  ],
+  "stores": [
+    {"id": "S1", "name": "库存账目", "inside_boundary": false},
+    {"id": "S2", "name": "采购记录", "inside_boundary": false},
+    {"id": "S3", "name": "报损记录", "inside_boundary": false},
+    {"id": "S4", "name": "销售记录", "inside_boundary": false}
+  ],
+  "flows": [
+    {"id": "F8", "from": "S1", "to": "P2.1", "label": "当前库存清单"},
+    {"id": "F14", "from": "S2", "to": "P2.1", "label": "历史采购汇总"},
+    {"id": "F16", "from": "S4", "to": "P2.1", "label": "销售流水核对"},
+    {"id": "F18", "from": "P2.1", "to": "P2.2", "label": "盘盈盘亏结果"},
+    {"id": "F19", "from": "P2.1", "to": "P2.3", "label": "损坏商品清单"},
+    {"id": "F9", "from": "P2.2", "to": "S1", "label": "盘点修正量"},
+    {"id": "F10", "from": "P2.3", "to": "S3", "label": "报损记录单"}
+  ]
+}

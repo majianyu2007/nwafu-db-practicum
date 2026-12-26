@@ -1,0 +1,14 @@
+{
+  "relations": [
+    {
+      "name": "Student",
+      "attributes": ["StudentID", "StudentName", "DeptID", "DeptPhone"],
+      "primary_key": ["StudentID"],
+      "foreign_keys": [],
+      "functional_dependencies": [
+        {"lhs": ["StudentID"], "rhs": ["StudentName", "DeptID"]},
+        {"lhs": ["DeptID"], "rhs": ["DeptPhone"]}
+      ]
+    }
+  ]
+}

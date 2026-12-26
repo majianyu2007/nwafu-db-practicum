@@ -1,0 +1,19 @@
+{
+  "page_name": "违规DFD",
+  "externals": [
+    {"id": "E1", "name": "用户"},
+    {"id": "bad_ext", "name": "错误编号实体"}
+  ],
+  "processes": [
+    {"id": "P1", "name": "黑洞处理"},
+    {"id": "P2", "name": "无源处理"}
+  ],
+  "stores": [
+    {"id": "S1", "name": "日志"}
+  ],
+  "flows": [
+    {"id": "F1", "from": "E1", "to": "S1", "label": "直写存储违规"},
+    {"id": "F2", "from": "E1", "to": "P1", "label": "单向输入"},
+    {"id": "F3", "from": "P2", "to": "E1", "label": "凭空输出"}
+  ]
+}

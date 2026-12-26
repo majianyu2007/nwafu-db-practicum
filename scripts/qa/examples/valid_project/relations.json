@@ -1,0 +1,96 @@
+{
+  "relations": [
+    {
+      "name": "Supplier",
+      "source_er": "supplier",
+      "attributes": ["SupNo", "SupName", "SupPhone"],
+      "primary_key": ["SupNo"],
+      "foreign_keys": [],
+      "functional_dependencies": [
+        {"lhs": ["SupNo"], "rhs": ["SupName", "SupPhone"]}
+      ]
+    },
+    {
+      "name": "Purchase",
+      "source_er": ["purchase", "r_supply"],
+      "attributes": ["PurNo", "PurDate", "SupNo"],
+      "primary_key": ["PurNo"],
+      "foreign_keys": [
+        {"columns": ["SupNo"], "ref_table": "Supplier", "ref_columns": ["SupNo"]}
+      ],
+      "functional_dependencies": [
+        {"lhs": ["PurNo"], "rhs": ["PurDate", "SupNo"]}
+      ]
+    },
+    {
+      "name": "Toy",
+      "source_er": "toy",
+      "attributes": ["ToyNo", "ToyName", "StockQty", "SalePrice"],
+      "primary_key": ["ToyNo"],
+      "foreign_keys": [],
+      "functional_dependencies": [
+        {"lhs": ["ToyNo"], "rhs": ["ToyName", "StockQty", "SalePrice"]}
+      ]
+    },
+    {
+      "name": "PurchaseItem",
+      "source_er": "r_buy",
+      "attributes": ["PurNo", "ToyNo", "Qty", "UnitPrice"],
+      "primary_key": ["PurNo", "ToyNo"],
+      "foreign_keys": [
+        {"columns": ["PurNo"], "ref_table": "Purchase", "ref_columns": ["PurNo"]},
+        {"columns": ["ToyNo"], "ref_table": "Toy", "ref_columns": ["ToyNo"]}
+      ],
+      "functional_dependencies": [
+        {"lhs": ["PurNo", "ToyNo"], "rhs": ["Qty", "UnitPrice"]}
+      ]
+    },
+    {
+      "name": "Damage",
+      "source_er": ["damage", "r_loss"],
+      "attributes": ["DmgNo", "ToyNo", "DmgQty", "Reason", "DmgDate"],
+      "primary_key": ["DmgNo"],
+      "foreign_keys": [
+        {"columns": ["ToyNo"], "ref_table": "Toy", "ref_columns": ["ToyNo"]}
+      ],
+      "functional_dependencies": [
+        {"lhs": ["DmgNo"], "rhs": ["ToyNo", "DmgQty", "Reason", "DmgDate"]}
+      ]
+    },
+    {
+      "name": "Customer",
+      "source_er": "customer",
+      "attributes": ["CustNo", "CustName", "Phone"],
+      "primary_key": ["CustNo"],
+      "foreign_keys": [],
+      "functional_dependencies": [
+        {"lhs": ["CustNo"], "rhs": ["CustName", "Phone"]}
+      ]
+    },
+    {
+      "name": "Sale",
+      "source_er": ["sale", "r_order"],
+      "attributes": ["SaleNo", "SaleDate", "CustNo"],
+      "primary_key": ["SaleNo"],
+      "foreign_keys": [
+        {"columns": ["CustNo"], "ref_table": "Customer", "ref_columns": ["CustNo"]}
+      ],
+      "functional_dependencies": [
+        {"lhs": ["SaleNo"], "rhs": ["SaleDate", "CustNo"]}
+      ]
+    },
+    {
+      "name": "SaleItem",
+      "source_er": "r_sell_item",
+      "attributes": ["SaleNo", "ToyNo", "Qty", "UnitPrice"],
+      "primary_key": ["SaleNo", "ToyNo"],
+      "foreign_keys": [
+        {"columns": ["SaleNo"], "ref_table": "Sale", "ref_columns": ["SaleNo"]},
+        {"columns": ["ToyNo"], "ref_table": "Toy", "ref_columns": ["ToyNo"]}
+      ],
+      "functional_dependencies": [
+        {"lhs": ["SaleNo", "ToyNo"], "rhs": ["Qty", "UnitPrice"]}
+      ]
+    }
+  ]
+}
