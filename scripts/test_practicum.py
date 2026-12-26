@@ -148,9 +148,9 @@ class TestPracticumWorkspace(unittest.TestCase):
 
             # Verify spotless 交付成品/ submission folder
             deliv = ws / "交付成品"
-            self.assertTrue((deliv / "01-需求分析" / "三层数据流程图.edx").is_file())
-            self.assertTrue((deliv / "01-需求分析" / "数据字典.xlsx").is_file())
-            self.assertTrue((deliv / "01-需求分析" / "业务流程图.edx").is_file())
+            stage1_files = sorted(p.name for p in (deliv / "01-需求分析").iterdir() if p.is_file())
+            self.assertEqual(stage1_files, ["三层数据流程图.edx", "数据字典.xlsx"])
+            self.assertFalse((deliv / "01-需求分析" / "业务流程图.edx").exists())
             self.assertTrue((deliv / "02-概念设计" / "全局E-R图.edx").is_file())
             for name in ("01_schema.sql", "02_data.sql", "03_objects.sql", "04_verify.sql", "run_all.sql"):
                 self.assertTrue((deliv / "03-Oracle实施" / "UTF8" / name).is_file())

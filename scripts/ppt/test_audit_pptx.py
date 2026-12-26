@@ -204,13 +204,34 @@ def test_high_blockers_leaks_meta_buzzwords_fonts(tmp: Path) -> None:
     assert any("slide" in m and "SSOT" in m for m in msgs), msgs
 
 
+def test_meta_craft_brag_blocker(tmp: Path) -> None:
+    slide = make_slide_xml(
+        make_text_shape(500000, 400000, 9000000, 600000, "画图规范：采用双竖线减少跨线交叉，字典同源一致并导出五表 Excel", sz_pt=16.0)
+        + make_text_shape(500000, 1200000, 9000000, 600000, "同时提供双编码与 GBK 镜像，正文使用三线表排版", sz_pt=16.0)
+    )
+    note = make_notes_xml("这里用双竖线减少跨线交叉，并采用同源字典导出五表 Excel。", 1)
+    pptx = tmp / "meta_brag.pptx"
+    build_pptx(pptx, [slide], [note])
+
+    rc, data = run_audit(pptx, None, fail_on="high")
+    assert rc == 1, f"expected rc=1 for meta_craft_brag, got {rc}"
+    brags = [f for f in data["findings"] if f["code"] == "meta_craft_brag" and f["severity"] == "high"]
+    assert brags, data["findings"]
+    msgs = [f["message"] for f in brags]
+    for phrase in ("减少跨线交叉", "双竖线", "画图规范", "同源一致", "同源字典", "导出五表", "五表 Excel", "双编码", "GBK 镜像", "三线表排版"):
+        assert any(phrase in m for m in msgs), f"missing {phrase} in {msgs}"
+    assert any("in slide:" in m for m in msgs), msgs
+    assert any("in speaker_note:" in m for m in msgs), msgs
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="nwafu-ppt-audit-") as tmp_dir:
         tmp = Path(tmp_dir)
         test_clean_deck(tmp)
         test_defective_deck(tmp)
         test_high_blockers_leaks_meta_buzzwords_fonts(tmp)
-    print("OK: clean, defective, anti-leak, meta-junk, buzzword, and font-size audit self-tests passed.")
+        test_meta_craft_brag_blocker(tmp)
+    print("OK: clean, defective, anti-leak, meta-junk, meta-craft-brag, buzzword, and font-size audit self-tests passed.")
     return 0
 
 

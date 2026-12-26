@@ -8,6 +8,8 @@ Inspects slide XML and speaker notes (`ppt/notesSlides/notesSlide*.xml`) for:
       * Internal skill/script/artifact leaks (`.py`, `.json`, script names,
         `SSOT`, `Typst`, `qu-ai-wei`, `Skill`, `Agent`, ...)
       * Slide meta-junk (`建议用时`, `本页要点`, `待补截图`, `占位`, `微调间距`, `TODO`)
+      * Meta-craft bragging (`减少跨线交叉`, `双竖线`, `画图规范`, `同源一致`, `同源字典`,
+        `导出五表`, `五表 Excel`, `双编码`, `GBK 镜像`, `三线表排版`)
       * Corporate/AI buzzwords (`下沉库内`, `赋能`, `抓手`, `闭环`, `颗粒度`, `痛点 01..03`)
   - Back-row readability font-size checks:
       * Non-page-number body text `< 12 pt` -> `high` (`tiny_body_font`)
@@ -78,6 +80,20 @@ META_JUNK_PATTERNS = [
     ("占位", re.compile(r"占位")),
     ("微调间距", re.compile(r"微调间距")),
     ("TODO", re.compile(r"\bTODO\b", re.IGNORECASE)),
+]
+
+# Hard HIGH-severity blockers: bragging about drawing/export/formatting craft instead of DB domain
+META_CRAFT_BRAG_PATTERNS = [
+    ("减少跨线交叉", re.compile(r"减少跨线交叉")),
+    ("双竖线", re.compile(r"双竖线")),
+    ("画图规范", re.compile(r"画图规范")),
+    ("同源一致", re.compile(r"同源一致")),
+    ("同源字典", re.compile(r"同源字典")),
+    ("导出五表", re.compile(r"导出五表")),
+    ("五表 Excel", re.compile(r"五表\s*Excel", re.IGNORECASE)),
+    ("双编码", re.compile(r"双编码")),
+    ("GBK 镜像", re.compile(r"GBK\s*镜像", re.IGNORECASE)),
+    ("三线表排版", re.compile(r"三线表排版")),
 ]
 
 # Hard HIGH-severity blockers: corporate / AI-architect buzzwords
@@ -421,6 +437,7 @@ def _scan_pattern_group(
 def add_content_policy_findings(findings: list[Finding], slide_no: int, text: str, source: str) -> None:
     _scan_pattern_group(findings, slide_no, text, source, LEAK_PATTERNS, "high", "internal_artifact_leak", "Internal script/skill leak")
     _scan_pattern_group(findings, slide_no, text, source, META_JUNK_PATTERNS, "high", "slide_meta_junk", "Slide meta-junk")
+    _scan_pattern_group(findings, slide_no, text, source, META_CRAFT_BRAG_PATTERNS, "high", "meta_craft_brag", "Drawing/export meta-craft brag")
     _scan_pattern_group(findings, slide_no, text, source, BUZZWORD_PATTERNS, "high", "banned_buzzword", "Banned AI/architect buzzword")
     _scan_pattern_group(findings, slide_no, text, source, AI_PATTERNS, "medium", "ai_template_phrase", "AI/template phrase found")
 

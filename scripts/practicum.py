@@ -1143,16 +1143,13 @@ def _build_deliverables(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
         "04-论文与汇报": [],
     }
 
-    # 01-需求分析
+    # 01-需求分析（超星需求分析阶段成果提交仅需 2 个文件：三层数据流程图.edx + 数据字典.xlsx；TFD 保留在 diagrams/tfd/ 供课程论文插图）
     dfd_edx = _pick_first_edx(diagrams_dir / "dfd", ("dfd_all_tabs.edx", "dfd_bundle.edx"))
     if dfd_edx:
         plan["01-需求分析"].append((dfd_edx, "三层数据流程图.edx"))
     dd_xlsx = tables_dir / "dd_tables.xlsx"
     if dd_xlsx.is_file():
         plan["01-需求分析"].append((dd_xlsx, "数据字典.xlsx"))
-    tfd_edx = _pick_first_edx(diagrams_dir / "tfd", ("tfd_all_tabs.edx", "tfd_bundle.edx"))
-    if tfd_edx:
-        plan["01-需求分析"].append((tfd_edx, "业务流程图.edx"))
 
     # 02-概念设计
     er_dir = diagrams_dir / "er"

@@ -87,7 +87,8 @@ Bad vs Good 对照（S9/S11 场景）：
 
 适用于课程论文、答辩 PPT 页面与讲稿、以及所有超星提交物。
 
-### 6.1 严禁 Skill 内部信息泄漏
+### 6.1 严禁 Skill 内部信息泄漏与“制图/导出技巧”自夸
+- **P0 核心原则**：**只讲你的系统业务与数据库设计，绝不汇报“怎么画图/怎么导出/怎么排版”**；不要把双竖线重复存储、减少跨线交叉、画图规范、同源一致/同源字典、导出五表 Excel、双编码/GBK 镜像或三线表排版写成汇报卖点，而应讲实际业务流程、实体联系、范式与 SQL/触发器/视图。
 - **禁用清单**：内部脚本（`check_artifacts.py`、`validate_oracle_sql.py`、`package_sql.py`、`render_tables.py`、`generate_edraw.py`、`build_pptx.py`、`practicum.py`、`search_kb.py`）、中间数据文件（`dd.json`、`relations.json`、`deck.json`）、工具与元术语（`Typst`、`SSOT`、`qu-ai-wei`、`Skill`、`Agent`）、开发批注（`微调间距`、`待补截图`、`占位`）。
 - **改写口径**：用普通本科生工程语言说明工作方法，例如：
   - ❌ `已通过 check_artifacts.py --strict 与 relations.json 校验 3NF。`

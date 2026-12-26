@@ -1105,14 +1105,22 @@ class DeckBuilder:
         cap_h = 380000 if caption else 0
         box_h = BODY_H - cap_h - (80000 if caption else 0)
 
+        caption_y = BODY_Y + box_h + 80000
         if image_path:
             zip_name, iw, ih = self._register_image(str(image_path))
-            shapes.append(rect_shape(ids.next_id(), "ImgFrame", right_x, BODY_Y, right_w, box_h, fill_hex=t["card_bg"], line_hex=t["border"], line_pt=0.75))
-            pad = 100000
+            pad = 114300  # 9 pt crisp margin around actual fitted image bounds
             ix, iy, fw, fh = fit_aspect_box(right_x + pad, BODY_Y + pad, right_w - 2 * pad, box_h - 2 * pad, iw, ih)
+            shapes.append(
+                rect_shape(
+                    ids.next_id(), "ImgFrame",
+                    ix - pad, iy - pad, fw + 2 * pad, fh + 2 * pad,
+                    fill_hex=t["white"], line_hex=t["border"], line_pt=0.75,
+                )
+            )
             rel_id = f"rId{len(slide_img_rels) + 3}"
             slide_img_rels.append((rel_id, f"../media/{zip_name}"))
             shapes.append(pic_shape(ids.next_id(), f"Figure_{zip_name}", rel_id, ix, iy, fw, fh, descr=caption or Path(str(image_path)).name))
+            caption_y = iy + fh + pad + 90000
         elif isinstance(diagram, dict):
             self._render_diagram(shapes, ids, right_x, BODY_Y, right_w, box_h, diagram)
         elif isinstance(callout, dict):
@@ -1124,7 +1132,7 @@ class DeckBuilder:
                 align="ctr", line_spc_pct=112000,
                 end_size_pt=14.0, end_color=t["muted"],
             )
-            shapes.append(textbox(ids.next_id(), "FigureCaption", right_x, BODY_Y + box_h + 80000, right_w, cap_h, [cp], anchor="t"))
+            shapes.append(textbox(ids.next_id(), "FigureCaption", right_x, caption_y, right_w, cap_h, [cp], anchor="t"))
 
     def _render_diagram(
         self,

@@ -25,7 +25,7 @@
 │   ├── defense.pptx            # build_pptx.py 生成并审计的 16:9 PPTX
 │   └── slides.typ              # 可选 Typst 16:9 模板（仅 --with-sample 预设；build 编译为 .pdf）
 └── 交付成品/                   # 面向学生的纯净提交目录（build 自动刷新，零中间文件）
-    ├── 01-需求分析/            # 三层数据流程图.edx、数据字典.xlsx、业务流程图.edx
+    ├── 01-需求分析/            # 仅含超星提交要求的 2 个文件：三层数据流程图.edx、数据字典.xlsx（TFD 留存 diagrams/tfd/ 供论文插图）
     ├── 02-概念设计/            # 全局E-R图.edx、分E-R图_*.edx
     ├── 03-Oracle实施/          # UTF8/ 与 GBK/（分步 SQL、run_all.sql、.bat）
     └── 04-论文与汇报/          # 课程论文.pdf、答辩PPT.pptx、答辩PPT.pdf（可选）
