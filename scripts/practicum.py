@@ -68,7 +68,7 @@ from core.checks import (  # noqa: E402
     compute_check_overall,
 )
 from core.course_config import load_course_config  # noqa: E402
-from core.io_utils import ensure_utf8_stdio, write_text_utf8  # noqa: E402
+from core.io_utils import decode_fs_text, ensure_utf8_stdio, write_text_utf8  # noqa: E402
 from core.status import Status  # noqa: E402
 from core.workspace import WorkspaceBuildLock, WorkspaceLockError, new_build_id  # noqa: E402
 
@@ -162,9 +162,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     ):
         (out_dir / DEFAULT_PATHS[key]).mkdir(parents=True, exist_ok=True)
 
+    title = decode_fs_text(args.title)
     manifest = {
         "schema_version": MANIFEST_VERSION,
-        "title": args.title,
+        "title": title,
         "created_at": utc_now(),
         "sample_seeded": bool(args.with_sample),
         "paths": dict(DEFAULT_PATHS),
@@ -217,8 +218,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     cmd_entry = _format_runnable_self_cmd()
     payload = {
         "ok": True,
-        "workspace": str(out_dir),
-        "title": args.title,
+        "workspace": decode_fs_text(str(out_dir)),
+        "title": title,
         "with_sample": bool(args.with_sample),
         "manifest": MANIFEST_NAME,
         "files_written": copied_files + created_notes,

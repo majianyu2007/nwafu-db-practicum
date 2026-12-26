@@ -326,6 +326,29 @@ def parse_frontmatter(lines: list[str]) -> tuple[dict[str, str], int]:
     return {}, 0
 
 
+def _decode_fs_text(value: str) -> str:
+    """Recover clean UTF-8 text from POSIX surrogateescape strings (e.g. LC_ALL=C, PYTHONUTF8=0)."""
+    if not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in value):
+        return value
+    try:
+        return os.fsencode(value).decode("utf-8", errors="replace")
+    except (UnicodeError, ValueError):
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _resolve_fs_path(root: Path, rel: str) -> Path:
+    """Join relative UTF-8 path onto root safely even when fsencoding is ASCII."""
+    clean = rel.replace("\\", "/").lstrip("./")
+    if os.name != "nt":
+        try:
+            fs_enc = sys.getfilesystemencoding() or "utf-8"
+            if fs_enc.lower() in ("ascii", "ansi_x3.4-1968", "us-ascii"):
+                clean = os.fsdecode(clean.encode("utf-8"))
+        except (UnicodeError, ValueError):
+            pass
+    return root / clean
+
+
 def discover_sources(root: Path) -> list[tuple[Path, str, str, float]]:
     """Return list of (abs_path, rel_posix, tier, weight)."""
     refs = root / "references"
@@ -338,7 +361,7 @@ def discover_sources(root: Path) -> list[tuple[Path, str, str, float]]:
     def _add(p: Path, tier: str, weight: float) -> None:
         if not p.is_file() or p.suffix.lower() != ".md":
             return
-        rel = p.relative_to(root).as_posix()
+        rel = _decode_fs_text(p.relative_to(root).as_posix())
         if rel in SKIP_FILES or rel in seen:
             return
         seen.add(rel)
@@ -355,7 +378,7 @@ def discover_sources(root: Path) -> list[tuple[Path, str, str, float]]:
     # Tier p1: NWAFU course notes
     cn_readme = refs / "course-notes" / "README.md"
     _add(cn_readme, "p1", TIER_WEIGHTS["p1"])
-    cn_dir = refs / "course-notes" / "数据库原理与应用"
+    cn_dir = _resolve_fs_path(refs / "course-notes", "数据库原理与应用")
     if cn_dir.is_dir():
         for p in sorted(cn_dir.glob("*.md")):
             _add(p, "p1", TIER_WEIGHTS["p1"])
@@ -888,7 +911,7 @@ def build_index(root: Path, index_path: Path) -> dict[str, Any]:
 
     data = {
         "schema": SCHEMA_VERSION,
-        "root": str(root),
+        "root": _decode_fs_text(str(root)),
         "built_at": round(time.time(), 2),
         "build_ms": build_ms,
         "manifest": manifest,
@@ -929,7 +952,7 @@ def load_or_build_index(root: Path, index_path: Path, rebuild: bool = False) -> 
         try:
             t0 = time.perf_counter()
             data = json.loads(index_path.read_text(encoding="utf-8"))
-            if data.get("schema") == SCHEMA_VERSION and data.get("root") == str(root):
+            if data.get("schema") == SCHEMA_VERSION and data.get("root") == _decode_fs_text(str(root)):
                 current_manifest = build_manifest(discover_sources(root))
                 if data.get("manifest") == current_manifest:
                     data["_load_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1192,7 +1215,7 @@ def expand_chunk(data: dict[str, Any], root: Path, chunk_id: str, max_chars: int
             break
     if not target:
         return None
-    full_path = root / target["path"]
+    full_path = _resolve_fs_path(root, target["path"])
     raw_excerpt = ""
     if full_path.is_file():
         lines = full_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1232,9 +1255,9 @@ def read_line_range(root: Path, spec: str, max_chars: int = 3000) -> dict[str, A
     lend = int(m.group(3)) if m.group(3) else lstart
     if lstart < 1 or lend < lstart:
         raise ValueError(f"Invalid line range L{lstart}-L{lend}.")
-    target = (root / rel_raw).resolve()
+    target = _resolve_fs_path(root, rel_raw).resolve()
     try:
-        rel_safe = target.relative_to(root).as_posix()
+        rel_safe = _decode_fs_text(target.relative_to(root).as_posix())
     except ValueError as exc:
         raise ValueError(f"Refusing to read outside repo root: {rel_raw}") from exc
     if not target.is_file():
@@ -1320,6 +1343,10 @@ def main(argv: list[str] | None = None) -> int:
             except (AttributeError, OSError, ValueError):
                 pass
     args = parse_args(argv)
+    if args.query:
+        args.query = _decode_fs_text(args.query)
+    if args.read:
+        args.read = _decode_fs_text(args.read)
     root = resolve_root(args.root)
     index_path = resolve_index_path(args.index)
 

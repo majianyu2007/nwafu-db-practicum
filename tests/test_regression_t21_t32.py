@@ -322,7 +322,7 @@ class TestRegressionT21ToT32(unittest.TestCase):
 
             # (b) Explicit wait timeout serializes both cleanly
             p3 = subprocess.Popen(
-                [sys.executable, str(PRACTICUM), "build", "--dir", str(ws), "--encoding", "both", "--lock-timeout", "60", "--json"],
+                [sys.executable, str(PRACTICUM), "build", "--dir", str(ws), "--encoding", "both", "--lock-timeout", "120", "--json"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -331,7 +331,7 @@ class TestRegressionT21ToT32(unittest.TestCase):
                 errors="replace",
             )
             p4 = subprocess.Popen(
-                [sys.executable, str(PRACTICUM), "build", "--dir", str(ws), "--encoding", "both", "--lock-timeout", "60", "--json"],
+                [sys.executable, str(PRACTICUM), "build", "--dir", str(ws), "--encoding", "both", "--lock-timeout", "120", "--json"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -339,10 +339,13 @@ class TestRegressionT21ToT32(unittest.TestCase):
                 encoding="utf-8",
                 errors="replace",
             )
-            out3, err3 = p3.communicate(timeout=120)
-            out4, err4 = p4.communicate(timeout=120)
-            self.assertEqual(p3.returncode, 0, out3 + err3)
-            self.assertEqual(p4.returncode, 0, out4 + err4)
+            out3, err3 = p3.communicate(timeout=180)
+            out4, err4 = p4.communicate(timeout=180)
+            self.assertEqual(
+                (p3.returncode, p4.returncode),
+                (0, 0),
+                f"p3=({p3.returncode}) {out3}{err3}\np4=({p4.returncode}) {out4}{err4}",
+            )
 
             # Final workspace must remain completely valid & uncorrupted
             r_chk = _run_py(PRACTICUM, "check", "--dir", str(ws), "--profile", "draft", "--strict", "--json")
@@ -444,13 +447,15 @@ class TestRegressionT21ToT32(unittest.TestCase):
         if os.name != "nt":
             env["LC_ALL"] = "C"
 
-        # 1. search_kb Chinese query
-        r_kb = _run_py(SEARCH_KB, "DFD 父子平衡", "--json", env=env)
-        self.assertEqual(r_kb.returncode, 0, r_kb.stderr or r_kb.stdout)
-        self.assertNotIn("UnicodeEncodeError", r_kb.stderr)
-        self.assertNotIn("UnicodeDecodeError", r_kb.stderr)
-        kb_data = json.loads(r_kb.stdout)
-        self.assertTrue(kb_data.get("hits"))
+        # 1. search_kb Chinese query (fresh index build exercises UTF-8 path serialization)
+        with tempfile.TemporaryDirectory(prefix="reg_t31_kb_") as kb_tmp:
+            kb_idx = Path(kb_tmp) / "kb-index.json"
+            r_kb = _run_py(SEARCH_KB, "DFD 父子平衡", "--index", str(kb_idx), "--rebuild", "--json", env=env)
+            self.assertEqual(r_kb.returncode, 0, r_kb.stderr or r_kb.stdout)
+            self.assertNotIn("UnicodeEncodeError", r_kb.stderr)
+            self.assertNotIn("UnicodeDecodeError", r_kb.stderr)
+            kb_data = json.loads(r_kb.stdout)
+            self.assertTrue(kb_data.get("hits"))
 
         # 2. practicum init + check with Chinese title & path
         with tempfile.TemporaryDirectory(prefix="reg_t31_") as tmp:

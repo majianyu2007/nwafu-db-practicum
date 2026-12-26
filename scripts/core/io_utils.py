@@ -74,6 +74,16 @@ def write_text_utf8(
     return target
 
 
+def decode_fs_text(value: str) -> str:
+    """Recover clean UTF-8 text from POSIX surrogateescape strings (e.g. LC_ALL=C, PYTHONUTF8=0)."""
+    if not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in value):
+        return value
+    try:
+        return os.fsencode(value).decode("utf-8", errors="replace")
+    except (UnicodeError, ValueError):
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def utf8_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     """Build a process environment enforcing UTF-8 mode for Python child processes."""
     env = dict(os.environ)
