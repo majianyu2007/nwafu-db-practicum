@@ -5,8 +5,13 @@ Examples:
   python3 scripts/chaoxing/cli.py sync-cookies
   python3 scripts/chaoxing/cli.py whoami
   python3 scripts/chaoxing/cli.py courses --filter 数据库
-  python3 scripts/chaoxing/cli.py homeworks --course 数据库
-  python3 scripts/chaoxing/cli.py homework-detail --course 数据库 --work 实践 --json
+  python3 scripts/chaoxing/cli.py notices --course 软工2503
+  python3 scripts/chaoxing/cli.py chapters --course 软工2503
+  python3 scripts/chaoxing/cli.py materials --course 软工2503
+  python3 scripts/chaoxing/cli.py activities --course 25软工1-5班 --type sign
+  python3 scripts/chaoxing/cli.py homeworks --course 数据库原理
+  python3 scripts/chaoxing/cli.py homework-detail --course 数据库原理 --work 实验6 --json
+  python3 scripts/chaoxing/cli.py exams --course 数据库原理
   python3 scripts/chaoxing/cli.py download --objectid <id> --dir ./materials
 """
 
@@ -43,7 +48,10 @@ def _emit(data: Any, *, as_json: bool, out_path: str | None = None, human_text: 
         if as_json or dest.suffix.lower() == ".json":
             dest.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
-            dest.write_text(human_text if human_text is not None else json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            dest.write_text(
+                human_text if human_text is not None else json.dumps(data, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
         print(f"Saved output to {dest}")
         return
 
@@ -95,7 +103,7 @@ def cmd_import_cookies(args: argparse.Namespace) -> int:
     saved = save_cookies_json(cookies, Path(args.cookies))
     uid = next((c["value"] for c in cookies if c["name"] in ("_uid", "UID")), None)
     res = {"cookie_count": len(cookies), "uid": uid, "saved_to": str(saved)}
-    _emit(res, as_json=args.json, human_text=f"Imported {len(cookies)} cookie(s) -> {saved} (UID={uid or 'N/A'})")
+    _emit(res, as_json=args.json, out_path=args.out, human_text=f"Imported {len(cookies)} cookie(s) -> {saved} (UID={uid or 'N/A'})")
     return 0
 
 
@@ -109,14 +117,17 @@ def cmd_login(args: argparse.Namespace) -> int:
         )
     client = ChaoxingClient(cookies_path=Path(args.cookies))
     res = client.login_password(phone, password, save=True)
-    _emit(res, as_json=args.json, human_text=f"Login OK. UID={res['uid']} Saved={res['saved_to']}")
+    _emit(res, as_json=args.json, out_path=args.out, human_text=f"Login OK. UID={res['uid']} Saved={res['saved_to']}")
     return 0
 
 
 def cmd_whoami(args: argparse.Namespace) -> int:
     client = _client_with_cookies(args)
     info = client.get_account_info()
-    human = f"Logged in: UID={info['uid']}\n" + "\n".join(f"  {ln}" for ln in info["summary_lines"][:12])
+    human = (
+        f"Logged in: UID={info['uid']} | page={info['page_title']}\n"
+        f"  Name: {info['name'] or '(hidden)'} | School: {info['school'] or '(N/A)'}"
+    )
     _emit(info, as_json=args.json, out_path=args.out, human_text=human)
     return 0
 
@@ -127,7 +138,9 @@ def cmd_courses(args: argparse.Namespace) -> int:
     payload = [asdict(c) for c in courses]
     lines = [f"Found {len(courses)} course(s):"]
     for i, c in enumerate(courses, start=1):
-        lines.append(f"[{i}] {c.name}  (courseId={c.course_id}, classId={c.class_id})")
+        extra = " | ".join(x for x in (c.class_name, c.teacher) if x)
+        extra_s = f" [{extra}]" if extra else ""
+        lines.append(f"[{i}] {c.name}{extra_s} (courseId={c.course_id}, classId={c.class_id})")
     _emit(payload, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
     return 0
 
@@ -138,11 +151,44 @@ def cmd_course_info(args: argparse.Namespace) -> int:
     ctx = client.get_course_context(course.url)
     payload = {"course": asdict(course), "context": ctx}
     lines = [
-        f"Course: {course.name} (courseId={ctx['course_id']}, classId={ctx['class_id']})",
-        f"  cpi={ctx['cpi']} fid={ctx['fid']} bbsid={ctx['bbsid']}",
-        f"  workEnc={'present' if ctx['work_enc'] else 'missing'}  examEnc={'present' if ctx['exam_enc'] else 'missing'}",
+        f"Course: {course.name} [{course.class_name or course.class_id}] (courseId={ctx['course_id']}, classId={ctx['class_id']})",
+        f"  tokens: enc={'ok' if ctx['enc'] else 'missing'}, enc2={'ok' if ctx['enc2'] else 'missing'}, "
+        f"workEnc={'ok' if ctx['work_enc'] else 'missing'}, examEnc={'ok' if ctx['exam_enc'] else 'missing'}, "
+        f"openc={'ok' if ctx['openc'] else 'missing'}",
         f"  nav keys: {', '.join(sorted(ctx['nav_urls'].keys()))}",
     ]
+    _emit(payload, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
+    return 0
+
+
+def cmd_notices(args: argparse.Namespace) -> int:
+    client = _client_with_cookies(args)
+    course = client.resolve_course(args.course)
+    ctx = client.get_course_context(course.url)
+    res = client.get_notices(ctx)
+    payload = {"course": asdict(course), **res}
+    human = f"Course: {course.name} [{course.class_name or course.class_id}]\n\n{res['text']}"
+    _emit(payload, as_json=args.json, out_path=args.out, human_text=human)
+    return 0
+
+
+def cmd_chapters(args: argparse.Namespace) -> int:
+    client = _client_with_cookies(args)
+    course = client.resolve_course(args.course)
+    ctx = client.get_course_context(course.url)
+    res = client.list_chapters(ctx)
+    payload = {"course": asdict(course), **res}
+    progress = (
+        f"{res['completed_tasks']}/{res['total_tasks']}"
+        if res["completed_tasks"] is not None and res["total_tasks"] is not None
+        else "N/A"
+    )
+    lines = [f"Course: {course.name} [{course.class_name or course.class_id}] | Task Points: {progress}"]
+    for ch in res["chapters"]:
+        indent = "  " * max(0, ch["level"] - 1)
+        st = f" [{ch['status']}]" if ch["status"] else ""
+        cid_s = f" (id={ch['chapter_id']})" if ch["chapter_id"] else ""
+        lines.append(f"{indent}{ch['number']} {ch['title']}{st}{cid_s}".strip())
     _emit(payload, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
     return 0
 
@@ -155,7 +201,7 @@ def cmd_homeworks(args: argparse.Namespace) -> int:
     if args.todo_only:
         hws = [h for h in hws if not h.is_done]
     payload = {"course": asdict(course), "count": len(hws), "homeworks": [asdict(h) for h in hws]}
-    lines = [f"Course: {course.name} ({len(hws)} homework item(s)):"]
+    lines = [f"Course: {course.name} [{course.class_name or course.class_id}] ({len(hws)} homework item(s)):"]
     for i, h in enumerate(hws, start=1):
         tag = "[DONE]" if h.is_done else "[TODO]"
         dl = f" | {h.deadline}" if h.deadline else ""
@@ -208,12 +254,13 @@ def cmd_homework_detail(args: argparse.Namespace) -> int:
     if detail["questions"]:
         lines.append("\nQuestions:")
         for q in detail["questions"]:
-            lines.append(f"  Q{q['index']} [{q['qtype']}] {q['title']}")
+            lines.append(f"  Q{q['index']} [{q['qtype']}] {q['title'][:200]}")
             for opt in q["options"]:
                 lines.append(f"      {opt}")
             if q["student_answer"] or q["correct_answer"] or q["score"]:
+                ans_prev = q["student_answer"].replace("\n", " ")[:120]
                 lines.append(
-                    f"      my={q['student_answer'] or '-'} | right={q['correct_answer'] or '-'} | score={q['score'] or '-'}"
+                    f"      my={ans_prev or '-'} | right={q['correct_answer'] or '-'} | score={q['score'] or '-'}"
                 )
     else:
         lines.append("\nPrompt Text Preview:")
@@ -228,10 +275,11 @@ def cmd_exams(args: argparse.Namespace) -> int:
     course = client.resolve_course(args.course)
     ctx = client.get_course_context(course.url)
     exams = client.list_exams(ctx)
-    payload = {"course": asdict(course), "count": len(exams), "exams": exams}
-    lines = [f"Course: {course.name} ({len(exams)} exam(s)):"]
+    payload = {"course": asdict(course), "count": len(exams), "exams": [asdict(e) for e in exams]}
+    lines = [f"Course: {course.name} [{course.class_name or course.class_id}] ({len(exams)} exam(s)):"]
     for i, e in enumerate(exams, start=1):
-        lines.append(f"  {i}. {e['label']}")
+        tag = "[DONE]" if e.is_done else "[TODO]"
+        lines.append(f"  {i}. {tag} {e.name} ({e.status}) [examId={e.exam_id or '-'}]")
     _emit(payload, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
     return 0
 
@@ -240,13 +288,53 @@ def cmd_materials(args: argparse.Namespace) -> int:
     client = _client_with_cookies(args)
     course = client.resolve_course(args.course)
     ctx = client.get_course_context(course.url)
-    res = client.list_materials(ctx)
+    res = client.list_materials(ctx, folder_id=args.folder)
     payload = {"course": asdict(course), **res}
-    lines = [f"Course: {course.name} ({res['attachment_count']} material link(s)):"]
-    for a in res["attachments"]:
-        lines.append(f"  - {a['name']} | objectId={a['object_id'] or '-'} | url={a['url'] or '-'}")
-    if not res["attachments"]:
-        lines.append(f"  Note: {res['note']}")
+    folder_note = f" folder={args.folder}" if args.folder else ""
+    lines = [f"Course: {course.name} [{course.class_name or course.class_id}]{folder_note} ({res['item_count']} item(s)):"]
+    for i, it in enumerate(res["items"], start=1):
+        kind = "[DIR] " if it["is_folder"] else f"[{it['item_type'].upper() or 'FILE'}]"
+        lines.append(
+            f"  {i}. {kind} {it['name']} | size={it['size'] or '-'} | by={it['creator'] or '-'} "
+            f"| {it['created_at'] or '-'} | dataId={it['data_id']} | objectId={it['object_id'] or '-'}"
+        )
+    _emit(payload, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
+    return 0
+
+
+def cmd_activities(args: argparse.Namespace) -> int:
+    client = _client_with_cookies(args)
+    course = client.resolve_course(args.course)
+    ctx = client.get_course_context(course.url)
+    items = client.list_activities(ctx, kind=args.type)
+    payload = {
+        "course": asdict(course),
+        "filter": args.type,
+        "count": len(items),
+        "activities": [asdict(x) for x in items],
+    }
+    lines = [f"Course: {course.name} [{course.class_name or course.class_id}] ({len(items)} activity item(s), type={args.type}):"]
+    for i, a in enumerate(items, start=1):
+        ust = f" userStatus={a.user_status}" if a.user_status is not None else ""
+        title_line = a.name.splitlines()[0] if a.name else "(无标题)"
+        lines.append(
+            f"  {i}. [{a.type_label}] {title_line} ({a.status_label}{ust}) | {a.start_time or '-'} [id={a.active_id}]"
+        )
+    _emit(payload, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
+    return 0
+
+
+def cmd_ai_workbench(args: argparse.Namespace) -> int:
+    client = _client_with_cookies(args)
+    course = client.resolve_course(args.course)
+    ctx = client.get_course_context(course.url)
+    res = client.get_ai_workbench(ctx)
+    payload = {"course": asdict(course), **res}
+    lines = [
+        f"Course: {course.name} [{course.class_name or course.class_id}] AI Workbench",
+        f"  Tabs: {len(res['tabs'])}",
+        f"  AI Practice Assistant URL: {res['ai_practice_assistant_url'] or '(none)'}",
+    ]
     _emit(payload, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
     return 0
 
@@ -264,14 +352,34 @@ def cmd_download(args: argparse.Namespace) -> int:
         raise ChaoxingError("Provide --url or a valid --objectid.")
     saved = client.download_file(download_url, Path(args.dir), filename=filename)
     res = {"saved_to": str(saved), "bytes": saved.stat().st_size, "url": download_url}
-    _emit(res, as_json=args.json, human_text=f"Downloaded {res['bytes']} bytes -> {saved}")
+    _emit(res, as_json=args.json, out_path=args.out, human_text=f"Downloaded {res['bytes']} bytes -> {saved}")
     return 0
 
 
+def _make_common_parent() -> argparse.ArgumentParser:
+    """Shared options accepted both before and after subcommands."""
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--cookies",
+        default=argparse.SUPPRESS,
+        help=f"Path to Chaoxing cookies JSON (default: {DEFAULT_COOKIES_PATH})",
+    )
+    common.add_argument(
+        "--delay",
+        type=float,
+        default=argparse.SUPPRESS,
+        help="Minimum seconds between HTTP requests (default: 1.0)",
+    )
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON")
+    common.add_argument("--out", default=argparse.SUPPRESS, help="Write output to file (UTF-8)")
+    return common
+
+
 def build_parser() -> argparse.ArgumentParser:
+    common = _make_common_parent()
     parser = argparse.ArgumentParser(
         prog="chaoxing-cli",
-        description="Read-only Chaoxing (超星学习通) helper CLI aligned with LIXIYAN01/chaoxing-api.",
+        description="Read-only Chaoxing (超星学习通) helper CLI calibrated for NWAFU.",
     )
     parser.add_argument(
         "--cookies",
@@ -284,12 +392,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="Minimum seconds between HTTP requests (default: 1.0)",
     )
-    parser.add_argument("--json", action="store_true", help="Output JSON")
-    parser.add_argument("--out", help="Write output to file (UTF-8)")
+    parser.add_argument("--json", action="store_true", default=False, help="Output JSON")
+    parser.add_argument("--out", default=None, help="Write output to file (UTF-8)")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_sync = sub.add_parser("sync-cookies", help="Sync .chaoxing.com cookies from managed browser CDP")
+    p_sync = sub.add_parser("sync-cookies", parents=[common], help="Sync .chaoxing.com cookies from managed browser CDP")
     p_sync.add_argument(
         "--cdp-url",
         default=None,
@@ -297,49 +405,67 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sync.set_defaults(func=cmd_sync_cookies)
 
-    p_imp = sub.add_parser("import-cookies", help="Import cookies from JSON, Netscape file, or Cookie header")
+    p_imp = sub.add_parser("import-cookies", parents=[common], help="Import cookies from JSON, Netscape file, or Cookie header")
     p_imp.add_argument("--from-file", help="Path to JSON or Netscape cookies.txt (use '-' for stdin)")
     p_imp.add_argument("--format", choices=["json", "netscape"], default="json")
     p_imp.add_argument("--cookie-header", help="Raw `Cookie: k=v; ...` header string")
     p_imp.set_defaults(func=cmd_import_cookies)
 
-    p_login = sub.add_parser("login", help="Fallback AES-CBC login using CHAOXING_PHONE & CHAOXING_PASSWORD")
+    p_login = sub.add_parser("login", parents=[common], help="Fallback AES-CBC login using CHAOXING_PHONE & CHAOXING_PASSWORD")
     p_login.set_defaults(func=cmd_login)
 
-    p_who = sub.add_parser("whoami", help="Verify active Chaoxing session & account info")
+    p_who = sub.add_parser("whoami", parents=[common], help="Verify active Chaoxing session & account info")
     p_who.set_defaults(func=cmd_whoami)
 
-    p_courses = sub.add_parser("courses", help="List courses (active & ended)")
-    p_courses.add_argument("--filter", help="Filter by course name substring or courseId")
+    p_courses = sub.add_parser("courses", parents=[common], help="List courses (active & ended, with class & teacher)")
+    p_courses.add_argument("--filter", help="Filter by course name, class name, teacher, courseId, or classId")
     p_courses.set_defaults(func=cmd_courses)
 
-    p_cinfo = sub.add_parser("course-info", help="Inspect course hidden fields (workEnc, examEnc, etc.)")
-    p_cinfo.add_argument("--course", required=True, help="Course name substring or courseId")
+    p_cinfo = sub.add_parser("course-info", parents=[common], help="Inspect course hidden tokens & navigation tabs")
+    p_cinfo.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")
     p_cinfo.set_defaults(func=cmd_course_info)
 
-    p_hw = sub.add_parser("homeworks", help="List homework/practicum assignments and deadlines for a course")
-    p_hw.add_argument("--course", required=True, help="Course name substring or courseId")
+    p_not = sub.add_parser("notices", parents=[common], help="Read course notices & grading criteria (课程须知/考核标准)")
+    p_not.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")
+    p_not.set_defaults(func=cmd_notices)
+
+    p_ch = sub.add_parser("chapters", parents=[common], help="List chapter tree & task-point completion progress (章节/任务点)")
+    p_ch.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")
+    p_ch.set_defaults(func=cmd_chapters)
+
+    p_hw = sub.add_parser("homeworks", parents=[common], help="List homework/practicum assignments and deadlines (作业)")
+    p_hw.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")
     p_hw.add_argument("--todo-only", action="store_true", help="Only show incomplete assignments")
     p_hw.set_defaults(func=cmd_homeworks)
 
-    p_hwd = sub.add_parser("homework-detail", help="Fetch task requirements, questions, and attachments")
+    p_hwd = sub.add_parser("homework-detail", parents=[common], help="Fetch task requirements, questions, and attachments")
     p_hwd.add_argument("--url", help="Direct detail URL from `homeworks` output")
-    p_hwd.add_argument("--course", help="Course name substring or courseId (used with --work)")
+    p_hwd.add_argument("--course", help="Course name, class name, classId, or courseId (used with --work)")
     p_hwd.add_argument("--work", help="Homework name substring or workId")
     p_hwd.add_argument("--save-html", help="Optionally save raw detail HTML to a file")
     p_hwd.add_argument("--no-resolve-attachments", action="store_true", help="Skip resolving ananas objectids")
     p_hwd.set_defaults(func=cmd_homework_detail)
 
-    p_ex = sub.add_parser("exams", help="List exams for a course")
-    p_ex.add_argument("--course", required=True, help="Course name substring or courseId")
+    p_ex = sub.add_parser("exams", parents=[common], help="List exams/quizzes for a course (考试)")
+    p_ex.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")
     p_ex.set_defaults(func=cmd_exams)
 
-    p_mat = sub.add_parser("materials", help="Attempt to list course materials (资料)")
-    p_mat.add_argument("--course", required=True, help="Course name substring or courseId")
+    p_mat = sub.add_parser("materials", parents=[common], help="List course materials & folders (资料)")
+    p_mat.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")
+    p_mat.add_argument("--folder", help="Optional folder dataId to traverse into a subfolder")
     p_mat.set_defaults(func=cmd_materials)
 
-    p_dl = sub.add_parser("download", help="Download a Chaoxing attachment by URL or ananas objectid")
-    p_dl.add_argument("--url", help="Direct download URL")
+    p_act = sub.add_parser("activities", parents=[common], help="Read-only class activities, attendance/sign-in history & AI实践 (任务)")
+    p_act.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")
+    p_act.add_argument("--type", choices=["all", "sign", "ai"], default="all", help="Filter activity kind (default: all)")
+    p_act.set_defaults(func=cmd_activities)
+
+    p_ai = sub.add_parser("ai-workbench", parents=[common], help="Read-only inspection of course AI workbench (AI助教)")
+    p_ai.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")
+    p_ai.set_defaults(func=cmd_ai_workbench)
+
+    p_dl = sub.add_parser("download", parents=[common], help="Download a Chaoxing attachment by URL or ananas objectid")
+    p_dl.add_argument("--url", help="Direct download URL (e.g. coursedata/downloadData)")
     p_dl.add_argument("--objectid", help="Chaoxing ananas objectid")
     p_dl.add_argument("--dir", default="./materials", help="Destination directory (default: ./materials)")
     p_dl.add_argument("--filename", help="Optional override filename")

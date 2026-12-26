@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """Zero-dependency Python client for Chaoxing (超星学习通) read-only workflows.
 
-Endpoints, hidden-field rules, and HTML DOM parsing are aligned with
-https://github.com/LIXIYAN01/chaoxing-api (MIT License), adapted for:
-- Managed-browser CDP cookie reuse (recommended for NWAFU SSO/CAPTCHA safety)
+Live-calibrated against NWAFU Chaoxing (mooc2-ans / mooc1 / mobilelearn /
+passport2) with upstream baseline from https://github.com/LIXIYAN01/chaoxing-api
+(MIT License):
+- Managed-browser CDP cookie reuse (recommended for SSO/QR/CAPTCHA safety)
 - HTTPS-first requests so Chrome `Secure` cookies are sent reliably
-- Practicum report task text & attachment extraction (including `ananas`
-  `objectid` resolution and authenticated file downloads)
+- Full mooc2-ans dynamic token propagation (`enc`, `enc2`, `stuenc`, `workEnc`,
+  `examEnc`, `openc`, `t`, `cpi`, `userId`, `cfid`, `bbsid`)
+- Read-only parsers for courses (with teacher/class disambiguation), notices,
+  chapters/task-points, materials (with subfolder traversal & UTF-8 download),
+  homeworks & subjective/objective detail, exams, mobilelearn activities
+  (attendance/sign-in history & AI实践), and AI workbench
 - Pure Python 3.10+ standard library (zero pip dependencies)
 """
 
 from __future__ import annotations
 
 import base64
+import datetime
 import html as html_lib
 import http.cookiejar
 import json
@@ -49,6 +55,41 @@ CHAOXING_LOGIN_INDICATORS = (
     "passport2.chaoxing.com/mlogin",
 )
 
+# Live-verified activeType codes from mobilelearn.chaoxing.com/page/active/stuActiveList
+ACTIVE_TYPE_LABELS: dict[int, str] = {
+    2: "签到",
+    4: "抢答",
+    5: "主题讨论",
+    11: "选人",
+    14: "问卷",
+    17: "直播",
+    19: "作业",
+    23: "评分",
+    35: "分组/个人任务",
+    42: "随堂练习",
+    43: "投票",
+    45: "通知",
+    46: "群聊",
+    47: "计时器",
+    48: "课程章节",
+    49: "白板",
+    50: "主题讨论",
+    51: "同步课堂",
+    56: "泛雅课堂",
+    57: "PPT文档",
+    58: "教案",
+    60: "教案",
+    61: "WORD文档",
+    62: "PDF文档",
+    63: "阅读任务",
+    68: "互动练习",
+    74: "签退",
+    75: "思政资源库",
+    77: "AI实践",
+    80: "抽签",
+    82: "分组讨论",
+}
+
 
 class ChaoxingError(RuntimeError):
     """Base error for Chaoxing client operations."""
@@ -65,6 +106,7 @@ class Course:
     name: str
     url: str
     teacher: str = ""
+    class_name: str = ""
 
 
 @dataclass
@@ -102,13 +144,59 @@ class AttachmentItem:
     size: int | None = None
 
 
+@dataclass
+class MaterialItem:
+    name: str
+    item_type: str
+    is_folder: bool
+    data_id: str
+    object_id: str = ""
+    size: str = ""
+    creator: str = ""
+    created_at: str = ""
+    download_url: str = ""
+
+
+@dataclass
+class ChapterItem:
+    chapter_id: str
+    number: str
+    title: str
+    level: int
+    status: str = ""
+
+
+@dataclass
+class ExamItem:
+    name: str
+    status: str
+    is_done: bool
+    exam_id: str = ""
+    answer_id: str = ""
+    detail_url: str = ""
+    onclick: str = ""
+
+
+@dataclass
+class ActivityItem:
+    active_id: str
+    active_type: int
+    type_label: str
+    name: str
+    status: int
+    status_label: str
+    user_status: int | None = None
+    start_time: str = ""
+    url: str = ""
+
+
 class _PlainTextExtractor(HTMLParser):
     """Strip HTML tags cleanly while preserving paragraph/line breaks."""
 
     _SKIP_TAGS = {"script", "style", "noscript", "svg"}
     _BLOCK_TAGS = {
         "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
-        "section", "article", "blockquote", "pre", "hr",
+        "section", "article", "blockquote", "pre", "hr", "dd", "dt",
     }
 
     def __init__(self) -> None:
@@ -162,6 +250,28 @@ def upgrade_chaoxing_https(url: str) -> str:
     if parsed.scheme == "http" and (parsed.hostname or "").endswith("chaoxing.com"):
         return urllib.parse.urlunparse(parsed._replace(scheme="https"))
     return url
+
+
+def _fix_header_filename(raw_name: str) -> str:
+    """Fix UTF-8 bytes mis-decoded as latin-1 in Content-Disposition headers."""
+    try:
+        fixed = raw_name.encode("latin-1").decode("utf-8")
+        if fixed:
+            return fixed
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    return raw_name
+
+
+def _format_epoch_ms(ms: Any) -> str:
+    try:
+        val = int(ms)
+        if val <= 0:
+            return ""
+        dt = datetime.datetime.fromtimestamp(val / 1000.0)
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OSError):
+        return ""
 
 
 def _aes_cbc_encrypt_base64(plaintext: str) -> str:
@@ -219,31 +329,94 @@ def extract_hidden_inputs(page_html: str) -> dict[str, str]:
 def extract_nav_urls(page_html: str) -> dict[str, str]:
     """Extract course sidebar navigation `data-url` mappings by title/dataname."""
     nav: dict[str, str] = {}
-    for tag in re.findall(r"<(?:a|li|div)\b[^>]*data-url\s*=\s*[\"'][^\"']+[\"'][^>]*>", page_html, re.IGNORECASE):
+    # Match <li dataname="...">...<a title="..." data-url="...">
+    for li_m in re.finditer(
+        r'<li\b([^>]*)>([\s\S]*?)</li>', page_html, re.IGNORECASE
+    ):
+        li_attrs, li_body = li_m.group(1), li_m.group(2)
+        url_m = re.search(r'data-url\s*=\s*["\']([^"\']+)["\']', li_body, re.IGNORECASE)
+        if not url_m:
+            continue
+        url = html_lib.unescape(url_m.group(1))
+        title_m = re.search(r'title\s*=\s*["\']([^"\']+)["\']', li_body, re.IGNORECASE)
+        dname_m = re.search(r'dataname\s*=\s*["\']([^"\']+)["\']', li_attrs, re.IGNORECASE)
+        if title_m:
+            nav[html_lib.unescape(title_m.group(1))] = url
+        if dname_m:
+            nav[html_lib.unescape(dname_m.group(1))] = url
+
+    # Fallback for standalone <a data-url="...">
+    for tag in re.findall(r"<(?:a|div)\b[^>]*data-url\s*=\s*[\"'][^\"']+[\"'][^>]*>", page_html, re.IGNORECASE):
         url_m = re.search(r'data-url\s*=\s*["\']([^"\']+)["\']', tag, re.IGNORECASE)
         if not url_m:
             continue
         url = html_lib.unescape(url_m.group(1))
         title_m = re.search(r'title\s*=\s*["\']([^"\']+)["\']', tag, re.IGNORECASE)
-        dname_m = re.search(r'dataname\s*=\s*["\']([^"\']+)["\']', tag, re.IGNORECASE)
-        if title_m:
+        if title_m and html_lib.unescape(title_m.group(1)) not in nav:
             nav[html_lib.unescape(title_m.group(1))] = url
-        if dname_m:
-            nav[html_lib.unescape(dname_m.group(1))] = url
     return nav
 
 
 def parse_course_list_html(page_html: str) -> list[Course]:
-    """Parse courses from `mooc2-ans.chaoxing.com/visit/courses/list` HTML.
+    """Parse courses (with teacher & class_name) from `mooc2-ans` course list HTML.
 
-    Uses paired matching (per upstream chaoxing-api fix bbec913) so course
-    names never shift against unrelated `title="..."` attributes, and
-    deduplicates by `(course_id, class_id)`.
+    Splits by `<li class="course clearfix ...">` cards when present so duplicate
+    courses across multiple classes (e.g. attendance class vs section class) keep
+    distinct `class_id` and `class_name` values, then falls back to paired regex.
     """
     courses: list[Course] = []
     seen: set[tuple[str, str]] = set()
 
-    # Primary paired pattern: <a href="...stucoursemiddle...">...<span title="Course Name">
+    # 1) Card-based parser (live mooc2-ans layout)
+    cards = re.split(r'(?=<li\b[^>]*class="[^"]*\bcourse\b[^"]*")', page_html, flags=re.IGNORECASE)
+    for card in cards[1:]:
+        link_m = re.search(r'href="(https?://[^"]*stucoursemiddle[^"]+)"', card, re.IGNORECASE)
+        if not link_m:
+            continue
+        link = html_lib.unescape(link_m.group(1))
+        cid_m = re.search(r"courseid=(\d+)", link, re.IGNORECASE)
+        clid_m = re.search(r"clazzid=(\d+)", link, re.IGNORECASE)
+        cid = cid_m.group(1) if cid_m else ""
+        clid = clid_m.group(1) if clid_m else ""
+        key = (cid, clid)
+        if cid and key in seen:
+            continue
+
+        name_m = re.search(r'<span[^>]*class="[^"]*course-name[^"]*"[^>]*title="([^"]+)"', card, re.IGNORECASE)
+        if not name_m:
+            name_m = re.search(
+                r'<a[^>]*href="https?://[^"]*stucoursemiddle[^"]+"[^>]*>.*?<span[^>]*title="([^"]+)"',
+                card,
+                re.IGNORECASE | re.DOTALL,
+            )
+        name = html_lib.unescape(name_m.group(1)).strip() if name_m else ""
+        if not name:
+            continue
+
+        teacher_m = re.search(r'<p[^>]*class="[^"]*color3[^"]*"[^>]*>(.*?)</p>', card, re.IGNORECASE | re.DOTALL)
+        teacher = html_to_text(teacher_m.group(1)) if teacher_m else ""
+
+        cls_m = re.search(r'<p[^>]*class="[^"]*overHidden1[^"]*"[^>]*>(.*?)</p>', card, re.IGNORECASE | re.DOTALL)
+        class_name = html_to_text(cls_m.group(1)) if cls_m else ""
+        class_name = re.sub(r"^班级[：:]\s*", "", class_name).strip()
+
+        if cid:
+            seen.add(key)
+        courses.append(
+            Course(
+                course_id=cid,
+                class_id=clid,
+                name=name,
+                url=upgrade_chaoxing_https(link),
+                teacher=teacher,
+                class_name=class_name,
+            )
+        )
+
+    if courses:
+        return courses
+
+    # 2) Paired regex fallback for simplified/legacy layouts
     paired_re = re.compile(
         r'<a[^>]*href="(https?://[^"]*stucoursemiddle[^"]+)"[^>]*>.*?'
         r'<span[^>]*title="([^"]+)"[^>]*>',
@@ -262,26 +435,6 @@ def parse_course_list_html(page_html: str) -> list[Course]:
         if cid:
             seen.add(key)
         courses.append(Course(course_id=cid, class_id=clid, name=name, url=upgrade_chaoxing_https(link)))
-
-    # Secondary fallback if Chaoxing renders <a href="...stucoursemiddle..." title="...">
-    if not courses:
-        alt_re = re.compile(
-            r'<a[^>]*href="(https?://[^"]*stucoursemiddle[^"]+)"[^>]*title="([^"]+)"',
-            re.IGNORECASE,
-        )
-        for raw_link, raw_name in alt_re.findall(page_html):
-            link = html_lib.unescape(raw_link)
-            name = html_lib.unescape(raw_name).strip()
-            cid_m = re.search(r"courseid=(\d+)", link, re.IGNORECASE)
-            clid_m = re.search(r"clazzid=(\d+)", link, re.IGNORECASE)
-            cid = cid_m.group(1) if cid_m else ""
-            clid = clid_m.group(1) if clid_m else ""
-            key = (cid, clid)
-            if cid and key in seen:
-                continue
-            if cid:
-                seen.add(key)
-            courses.append(Course(course_id=cid, class_id=clid, name=name, url=upgrade_chaoxing_https(link)))
 
     return courses
 
@@ -318,7 +471,6 @@ def parse_homework_list_html(hw_html: str) -> list[HomeworkItem]:
             if p_status:
                 status = html_to_text(p_status.group(1))
 
-        # Extract deadline / remaining time text if present in the <li> block
         deadline = ""
         time_m = re.search(
             r'<(?:div|span|p)[^>]*class="[^"]*(?:time|notOver|overTime|endTime)[^"]*"[^>]*>(.*?)</(?:div|span|p)>',
@@ -353,7 +505,7 @@ def parse_homework_list_html(hw_html: str) -> list[HomeworkItem]:
 
 
 def parse_questions_html(detail_html: str) -> list[QuestionItem]:
-    """Parse `div.questionLi` question blocks from a homework detail page."""
+    """Parse `div.questionLi` blocks (both objective MCQ and subjective essay/SQL)."""
     blocks = re.findall(
         r'<div[^>]*class="[^"]*questionLi[^"]*"[^>]*>([\s\S]*?)(?=<div[^>]*class="[^"]*questionLi[^"]*"|$)',
         detail_html,
@@ -375,7 +527,6 @@ def parse_questions_html(detail_html: str) -> list[QuestionItem]:
         )
         title = html_to_text(title_m.group(1)) if title_m else ""
         if not title:
-            # Open-ended / unsubmitted practicum question fallback (h3.mark_name)
             h3_m = re.search(r'<h3[^>]*class="[^"]*mark_name[^"]*"[^>]*>(.*?)</h3>', block, re.DOTALL)
             if h3_m:
                 title = html_to_text(h3_m.group(1))
@@ -389,19 +540,20 @@ def parse_questions_html(detail_html: str) -> list[QuestionItem]:
             )
         ]
 
+        # Objective uses <span class="...stuAnswerContent...">; subjective uses <dd class="...stuAnswerContent...">
         stu_m = re.search(
-            r'<span[^>]*class="[^"]*stuAnswerContent[^"]*"[^>]*>(.*?)</span>',
+            r'<(span|dd|div)[^>]*class="[^"]*stuAnswerContent[^"]*"[^>]*>([\s\S]*?)</\1>',
             block,
-            re.DOTALL,
+            re.IGNORECASE,
         )
-        student_answer = html_to_text(stu_m.group(1)) if stu_m else ""
+        student_answer = html_to_text(stu_m.group(2)) if stu_m else ""
 
         right_m = re.search(
-            r'<span[^>]*class="[^"]*rightAnswerContent[^"]*"[^>]*>(.*?)</span>',
+            r'<(span|dd|div)[^>]*class="[^"]*rightAnswerContent[^"]*"[^>]*>([\s\S]*?)</\1>',
             block,
-            re.DOTALL,
+            re.IGNORECASE,
         )
-        correct_answer = html_to_text(right_m.group(1)) if right_m else ""
+        correct_answer = html_to_text(right_m.group(2)) if right_m else ""
 
         hidden_full = re.findall(
             r'正确答案[^<]*</i><span[^>]*class="[^"]*element-invisible-hidden[^"]*"[^>]*>(.*?)</span>',
@@ -442,6 +594,200 @@ def parse_questions_html(detail_html: str) -> list[QuestionItem]:
                 )
             )
     return questions
+
+
+def parse_materials_html(mat_html: str) -> list[MaterialItem]:
+    """Parse live `mooc2-ans/coursedata/stu-datalist` `<ul class="dataBody_td">` rows."""
+    items: list[MaterialItem] = []
+    row_re = re.compile(
+        r'<ul\b([^>]*class="[^"]*dataBody_td[^"]*"[^>]*)>([\s\S]*?)</ul>\s*(?=<ul\b[^>]*dataBody_td|</div>)',
+        re.IGNORECASE,
+    )
+    # Use split because each row can contain nested <ul> for action dropdowns
+    chunks = re.split(r'(?=<ul\b[^>]*class="[^"]*dataBody_td[^"]*")', mat_html, flags=re.IGNORECASE)
+    for chunk in chunks[1:]:
+        open_m = re.match(r"<ul\b([^>]*)>", chunk, re.IGNORECASE)
+        if not open_m:
+            continue
+        attrs = open_m.group(1)
+
+        def _attr(key: str) -> str:
+            m = re.search(rf'\b{key}\s*=\s*["\']([^"\']*)["\']', attrs, re.IGNORECASE)
+            return html_lib.unescape(m.group(1)).strip() if m else ""
+
+        name = _attr("dataName")
+        item_type = _attr("type")
+        data_id = _attr("id") or _attr("order")
+        object_id = _attr("objectId")
+        if not name and not data_id:
+            continue
+
+        size_m = re.search(r'<li[^>]*class="[^"]*dataBody_size_stu[^"]*"[^>]*>(.*?)</li>', chunk, re.S | re.I)
+        creator_m = re.search(r'<li[^>]*class="[^"]*dataBody_creater_stu[^"]*"[^>]*>(.*?)</li>', chunk, re.S | re.I)
+        time_m = re.search(r'<li[^>]*class="[^"]*dataBody_time_stu[^"]*"[^>]*>(.*?)</li>', chunk, re.S | re.I)
+        dl_m = re.search(r"href=['\"](https?://[^'\"]*coursedata/downloadData[^'\"]+)['\"]", chunk, re.I)
+
+        items.append(
+            MaterialItem(
+                name=name,
+                item_type=item_type,
+                is_folder=(item_type.lower() == "afolder"),
+                data_id=data_id,
+                object_id=object_id,
+                size=html_to_text(size_m.group(1)) if size_m else "",
+                creator=html_to_text(creator_m.group(1)) if creator_m else "",
+                created_at=html_to_text(time_m.group(1)) if time_m else "",
+                download_url=upgrade_chaoxing_https(html_lib.unescape(dl_m.group(1))) if dl_m else "",
+            )
+        )
+    return items
+
+
+def parse_chapters_html(chap_html: str) -> dict[str, Any]:
+    """Parse live `mooc2-ans/mycourse/studentcourse` chapter tree and task-point counts."""
+    summary_m = re.search(r"已完成任务点\s*[:：]\s*(?:<[^>]+>)*(\d+)(?:</[^>]+>)*\s*/\s*(\d+)", chap_html)
+    completed_tasks = int(summary_m.group(1)) if summary_m else None
+    total_tasks = int(summary_m.group(2)) if summary_m else None
+
+    chapters: list[ChapterItem] = []
+    chunks = re.split(r'(?=<div\b[^>]*class="[^"]*\bchapter_item\b[^"]*")', chap_html, flags=re.IGNORECASE)
+    for chunk in chunks[1:]:
+        open_m = re.match(r"<div\b([^>]*)>", chunk, re.IGNORECASE)
+        attrs = open_m.group(1) if open_m else ""
+        id_m = re.search(r'\bid\s*=\s*"cur(\d+)"', attrs, re.IGNORECASE)
+        cid = id_m.group(1) if id_m else ""
+
+        # Top-level unit has <div class="catalog_num"> and <span title="...">
+        if not cid:
+            num_m = re.search(r'<div[^>]*class="[^"]*catalog_num[^"]*"[^>]*>(.*?)</div>', chunk, re.S | re.I)
+            title_m = re.search(r'<a[^>]*class="[^"]*clicktitle[^"]*"[^>]*>(.*?)</a>', chunk, re.S | re.I)
+            if title_m:
+                chapters.append(
+                    ChapterItem(
+                        chapter_id="",
+                        number=html_to_text(num_m.group(1)) if num_m else "",
+                        title=html_to_text(title_m.group(1)),
+                        level=1,
+                        status="",
+                    )
+                )
+            continue
+
+        # Sub-section has <span class="catalog_sbar">1.1</span> and title attr / clicktitle
+        sbar_m = re.search(r'<span[^>]*class="[^"]*catalog_sbar[^"]*"[^>]*>(.*?)</span>', chunk, re.S | re.I)
+        num = html_to_text(sbar_m.group(1)) if sbar_m else ""
+        title_attr_m = re.search(r'\btitle\s*=\s*"([^"]+)"', attrs, re.IGNORECASE)
+        if title_attr_m:
+            title = html_lib.unescape(title_attr_m.group(1)).strip()
+        else:
+            t_m = re.search(r'<a[^>]*class="[^"]*clicktitle[^"]*"[^>]*>(.*?)</a>', chunk, re.S | re.I)
+            title = html_to_text(t_m.group(1)) if t_m else ""
+            if num and title.startswith(num):
+                title = title[len(num) :].strip()
+
+        level = num.count(".") + 1 if num else 2
+        task_m = re.search(r'<div[^>]*class="[^"]*catalog_task[^"]*"[^>]*>([\s\S]*?)</div>\s*</div>', chunk, re.I)
+        status = html_to_text(task_m.group(1)) if task_m else ""
+        if not status:
+            if "icon_yiwanc" in chunk:
+                status = "已完成"
+            elif "catalog_points_er" in chunk:
+                status = "待完成"
+
+        chapters.append(
+            ChapterItem(
+                chapter_id=cid,
+                number=num,
+                title=title,
+                level=level,
+                status=status,
+            )
+        )
+
+    return {
+        "completed_tasks": completed_tasks,
+        "total_tasks": total_tasks,
+        "chapter_count": len(chapters),
+        "chapters": [asdict(ch) for ch in chapters],
+    }
+
+
+def parse_exam_list_html(exam_html: str) -> list[ExamItem]:
+    """Parse live `exam-ans/mooc2/exam/exam-list` items."""
+    exams: list[ExamItem] = []
+    for attrs, body in re.findall(r"<li\b([^>]*)>([\s\S]*?)</li>", exam_html, re.IGNORECASE):
+        name_m = re.search(r'<p[^>]*class="[^"]*overHidden2[^"]*"[^>]*>(.*?)</p>', body, re.S | re.I)
+        status_m = re.search(r'<p[^>]*class="[^"]*status[^"]*"[^>]*>(.*?)</p>', body, re.S | re.I)
+        aria_m = re.search(r'aria-label\s*=\s*"([^"]*)"', attrs, re.IGNORECASE)
+        data_m = re.search(r'\bdata\s*=\s*"([^"]*)"', attrs, re.IGNORECASE)
+
+        if not (name_m or aria_m or data_m):
+            continue
+
+        name = html_to_text(name_m.group(1)) if name_m else ""
+        status = html_to_text(status_m.group(1)) if status_m else ""
+        if not name and aria_m:
+            parts = [p.strip() for p in html_lib.unescape(aria_m.group(1)).split(";")]
+            name = parts[0] if parts else ""
+            if not status and len(parts) > 1:
+                status = parts[1]
+        if not name:
+            continue
+
+        onclick_m = re.search(r'onclick\s*=\s*"([^"]+)"', body, re.IGNORECASE)
+        onclick = html_lib.unescape(onclick_m.group(1)).strip() if onclick_m else ""
+        exam_id = ""
+        answer_id = ""
+        view_m = re.search(r"(?:viewExamAnswer|takeExam|toExam)\s*\(\s*'(\d+)'(?:\s*,\s*'(\d+)')?", onclick)
+        if view_m:
+            exam_id = view_m.group(1) or ""
+            answer_id = view_m.group(2) or ""
+        if not exam_id:
+            rel_m = re.search(r"relationId=(\d+)", body)
+            if rel_m:
+                exam_id = rel_m.group(1)
+
+        detail_url = upgrade_chaoxing_https(html_lib.unescape(data_m.group(1))) if data_m else ""
+        exams.append(
+            ExamItem(
+                name=name,
+                status=status or "未知",
+                is_done=any(k in status for k in ("已完成", "已提交", "待批阅")),
+                exam_id=exam_id,
+                answer_id=answer_id,
+                detail_url=detail_url,
+                onclick=onclick,
+            )
+        )
+    return exams
+
+
+def parse_activities_json(payload: dict[str, Any]) -> list[ActivityItem]:
+    """Parse `mobilelearn.chaoxing.com/v2/apis/active/student/activelist` JSON."""
+    data = payload.get("data")
+    raw_list = data.get("activeList", []) if isinstance(data, dict) else []
+    status_map = {0: "未开始", 1: "进行中", 2: "已结束"}
+    items: list[ActivityItem] = []
+    for raw in raw_list:
+        if not isinstance(raw, dict):
+            continue
+        atype = int(raw.get("activeType") or 0)
+        st = int(raw.get("status") or 0)
+        user_st = raw.get("userStatus")
+        items.append(
+            ActivityItem(
+                active_id=str(raw.get("id") or ""),
+                active_type=atype,
+                type_label=ACTIVE_TYPE_LABELS.get(atype, f"活动({atype})"),
+                name=str(raw.get("nameOne") or raw.get("title") or "").strip(),
+                status=st,
+                status_label=status_map.get(st, str(st)),
+                user_status=int(user_st) if user_st is not None else None,
+                start_time=_format_epoch_ms(raw.get("startTime")),
+                url=upgrade_chaoxing_https(str(raw.get("url") or "")),
+            )
+        )
+    return items
 
 
 def extract_attachments_from_html(page_html: str) -> list[AttachmentItem]:
@@ -497,6 +843,7 @@ def extract_attachments_from_html(page_html: str) -> list[AttachmentItem]:
             "download" in attrs.lower()
             or "ananas.chaoxing.com" in href.lower()
             or "clouddisk" in href.lower()
+            or "downloaddata" in href.lower()
             or "downloadfile" in href.lower()
             or bool(doc_ext_re.search(href))
         )
@@ -508,7 +855,7 @@ def extract_attachments_from_html(page_html: str) -> list[AttachmentItem]:
 
 
 class ChaoxingClient:
-    """HTTP session client for Chaoxing using Python stdlib only."""
+    """Read-only HTTP session client for Chaoxing using Python stdlib only."""
 
     def __init__(
         self,
@@ -658,17 +1005,21 @@ class ChaoxingClient:
         return {"status": True, "uid": self.uid, "saved_to": saved_to}
 
     def get_account_info(self) -> dict[str, Any]:
-        """Verify session against `passport2.chaoxing.com/mooc/account`."""
+        """Verify live session via `passport2.chaoxing.com/mooc/accountManage`."""
         final_url, page_html = self.request_text(
-            "https://passport2.chaoxing.com/mooc/account", throttle=False
+            "https://passport2.chaoxing.com/mooc/accountManage", throttle=False
         )
-        text = html_to_text(page_html)
-        lines = [ln for ln in text.splitlines() if ln.strip()]
+        title_m = re.search(r"<title[^>]*>(.*?)</title>", page_html, re.IGNORECASE | re.DOTALL)
+        title = html_to_text(title_m.group(1)) if title_m else ""
+        name_m = re.search(r'id="messageName"[^>]*>(.*?)<', page_html, re.IGNORECASE | re.DOTALL)
+        school_m = re.search(r'id="inputunitname"[^>]*value="([^"]*)"', page_html, re.IGNORECASE)
         return {
             "logged_in": True,
             "uid": self.uid,
+            "page_title": title,
+            "name": html_to_text(name_m.group(1)) if name_m else "",
+            "school": html_lib.unescape(school_m.group(1)).strip() if school_m else "",
             "final_url": final_url,
-            "summary_lines": lines[:20],
         }
 
     def list_courses(self, filter_text: str | None = None) -> list[Course]:
@@ -681,26 +1032,46 @@ class ChaoxingClient:
             needle = filter_text.strip().lower()
             courses = [
                 c for c in courses
-                if needle in c.name.lower() or needle == c.course_id or needle == c.class_id
+                if needle in c.name.lower()
+                or needle in c.class_name.lower()
+                or needle in c.teacher.lower()
+                or needle == c.course_id
+                or needle == c.class_id
             ]
         return courses
 
     def resolve_course(self, query: str) -> Course:
-        """Find a single course by exact courseId or substring match on name."""
+        """Find a single course by exact classId/courseId, or name/class substring."""
         courses = self.list_courses()
         q = query.strip()
+        # Exact classId first (disambiguates multi-class courses sharing courseId)
         for c in courses:
-            if c.course_id == q or c.class_id == q:
+            if c.class_id == q:
                 return c
+        # Exact courseId
+        cid_matches = [c for c in courses if c.course_id == q]
+        if len(cid_matches) == 1:
+            return cid_matches[0]
+        if len(cid_matches) > 1:
+            return cid_matches[0]
+
         q_low = q.lower()
-        exact = [c for c in courses if c.name.lower() == q_low]
-        if exact:
-            return exact[0]
-        partial = [c for c in courses if q_low in c.name.lower()]
+        # Exact match on class_name or course name
+        for c in courses:
+            if c.class_name.lower() == q_low or c.name.lower() == q_low:
+                return c
+        # Substring match across "name class_name teacher"
+        partial = [
+            c for c in courses
+            if q_low in f"{c.name} {c.class_name} {c.teacher}".lower()
+        ]
         if partial:
             return partial[0]
-        available = ", ".join(f"{c.name}({c.course_id})" for c in courses[:10])
-        raise ChaoxingError(f"No course matching '{query}'. Sample available: {available}")
+        available = ", ".join(
+            f"{c.name}[{c.class_name or c.class_id}](courseId={c.course_id},classId={c.class_id})"
+            for c in courses[:10]
+        )
+        raise ChaoxingError(f"No course matching '{query}'. Available: {available}")
 
     def get_course_context(self, course_url: str) -> dict[str, Any]:
         """Load course homepage and extract fresh dynamic `enc` tokens & nav URLs."""
@@ -713,16 +1084,68 @@ class ChaoxingClient:
             "course_id": hidden.get("courseid") or hidden.get("courseId") or "",
             "class_id": hidden.get("clazzid") or hidden.get("classId") or "",
             "cpi": hidden.get("cpi") or "",
+            "t": hidden.get("t") or str(int(time.time() * 1000)),
             "enc": hidden.get("enc") or "",
+            "enc2": hidden.get("enc2") or "",
             "work_enc": hidden.get("workEnc") or hidden.get("enc") or "",
             "exam_enc": hidden.get("examEnc") or hidden.get("enc") or "",
             "openc": hidden.get("openc") or "",
+            "oldenc": hidden.get("oldenc") or "",
             "fid": hidden.get("fid") or "",
+            "cfid": hidden.get("cfid") or "",
             "bbsid": hidden.get("bbsid") or "",
+            "show_ai_enc": hidden.get("showAIEnc") or "",
             "user_id": hidden.get("userId") or self.uid or "",
             "hidden_fields": hidden,
             "nav_urls": nav,
         }
+
+    def _mooc2_base_query(self, course_ctx: dict[str, Any]) -> str:
+        """Build the standard mooc2-ans query string used by `course-stu.js`."""
+        params = {
+            "courseid": course_ctx["course_id"],
+            "clazzid": course_ctx["class_id"],
+            "cpi": course_ctx["cpi"],
+            "ut": "s",
+            "t": course_ctx.get("t") or str(int(time.time() * 1000)),
+            "userId": course_ctx.get("user_id") or "",
+            "enc2": course_ctx.get("enc2") or "",
+            "stuenc": course_ctx.get("enc") or "",
+        }
+        return urllib.parse.urlencode(params)
+
+    def get_notices(self, course_ctx: dict[str, Any]) -> dict[str, Any]:
+        """Fetch course notices & grading criteria (`coursenotices`)."""
+        url = (
+            "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/coursenotices?"
+            + urllib.parse.urlencode(
+                {
+                    "courseId": course_ctx["course_id"],
+                    "clazzId": course_ctx["class_id"],
+                    "cpi": course_ctx["cpi"],
+                }
+            )
+        )
+        final_url, html_text = self.request_text(
+            url,
+            headers={
+                "Referer": course_ctx["url"],
+                "X-Requested-With": "XMLHttpRequest",
+            },
+        )
+        return {
+            "url": final_url,
+            "text": html_to_text(html_text),
+            "html_length": len(html_text),
+        }
+
+    def list_chapters(self, course_ctx: dict[str, Any]) -> dict[str, Any]:
+        """Fetch course chapter tree & task-point completion status (`studentcourse`)."""
+        url = f"https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse?{self._mooc2_base_query(course_ctx)}"
+        final_url, html_text = self.request_text(url, headers={"Referer": course_ctx["url"]})
+        parsed = parse_chapters_html(html_text)
+        parsed["url"] = final_url
+        return parsed
 
     def list_homeworks(self, course_ctx: dict[str, Any]) -> list[HomeworkItem]:
         """Fetch homework list HTML using a freshly extracted course context."""
@@ -740,7 +1163,18 @@ class ChaoxingClient:
         base_work_url = upgrade_chaoxing_https(base_work_url)
 
         sep = "&" if "?" in base_work_url else "?"
-        hw_url = f"{base_work_url}{sep}courseId={cid}&classId={clid}&enc={wenc}"
+        params = urllib.parse.urlencode(
+            {
+                "courseId": cid,
+                "classId": clid,
+                "cpi": course_ctx.get("cpi") or "",
+                "ut": "s",
+                "t": course_ctx.get("t") or "",
+                "stuenc": course_ctx.get("enc") or "",
+                "enc": wenc,
+            }
+        )
+        hw_url = f"{base_work_url}{sep}{params}"
         _, hw_html = self.request_text(
             hw_url,
             headers={
@@ -771,12 +1205,12 @@ class ChaoxingClient:
                         att.url = upgrade_chaoxing_https(str(meta.get("download") or ""))
                         if meta.get("filename"):
                             att.name = str(meta["filename"])
-                        if meta.get("size") is not None:
-                            att.size = int(meta["size"])
+                        size_val = meta.get("length") if meta.get("length") is not None else meta.get("size")
+                        if size_val is not None:
+                            att.size = int(size_val)
                     except Exception:
                         pass
 
-        # Extract main prompt/body text for open practicum tasks
         prompt_text = html_to_text(detail_html)
         return {
             "url": final_url,
@@ -789,7 +1223,7 @@ class ChaoxingClient:
         }
 
     def resolve_ananas_object(self, object_id: str) -> dict[str, Any]:
-        """Resolve a Chaoxing `ananas` objectid into filename & download URL."""
+        """Resolve a Chaoxing `ananas` objectid into filename, length & download URL."""
         url = f"https://mooc1.chaoxing.com/ananas/status/{urllib.parse.quote(object_id)}"
         _, text = self.request_text(
             url,
@@ -810,7 +1244,7 @@ class ChaoxingClient:
         filename: str | None = None,
         referer: str = "https://mooc1.chaoxing.com/",
     ) -> Path:
-        """Download an attachment using current Chaoxing cookies."""
+        """Download an attachment using current Chaoxing cookies (UTF-8 filename safe)."""
         target_dir = Path(dest_dir).expanduser()
         target_dir.mkdir(parents=True, exist_ok=True)
         final_url, content, resp_headers = self.request_bytes(
@@ -826,24 +1260,26 @@ class ChaoxingClient:
             if m_utf8:
                 chosen_name = urllib.parse.unquote(m_utf8.group(1))
             elif m_plain:
-                chosen_name = m_plain.group(1)
+                chosen_name = _fix_header_filename(m_plain.group(1).strip())
         if not chosen_name:
-            chosen_name = Path(urllib.parse.urlparse(final_url).path).name or "chaoxing-attachment.bin"
+            chosen_name = urllib.parse.unquote(Path(urllib.parse.urlparse(final_url).path).name) or "chaoxing-attachment.bin"
 
-        # Sanitize filename to prevent path traversal
         safe_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", Path(chosen_name).name).strip() or "attachment.bin"
         out_path = target_dir / safe_name
         out_path.write_bytes(content)
         return out_path
 
-    def list_exams(self, course_ctx: dict[str, Any]) -> list[dict[str, str]]:
-        """Fetch course exam list via `examEnc`."""
+    def list_exams(self, course_ctx: dict[str, Any]) -> list[ExamItem]:
+        """Fetch course exam list using live `course-stu.js` parameters."""
         cid = course_ctx["course_id"]
         clid = course_ctx["class_id"]
         eenc = course_ctx["exam_enc"]
         if not (cid and clid and eenc):
             raise ChaoxingError("Missing course parameters for exam list.")
-        url = f"https://mooc1.chaoxing.com/exam-ans/mooc2/exam/exam-list?courseId={cid}&classId={clid}&enc={eenc}"
+        url = (
+            f"https://mooc1.chaoxing.com/exam-ans/mooc2/exam/exam-list?"
+            f"{self._mooc2_base_query(course_ctx)}&enc={eenc}&openc={course_ctx.get('openc', '')}"
+        )
         _, html_text = self.request_text(
             url,
             headers={
@@ -851,46 +1287,101 @@ class ChaoxingClient:
                 "X-Requested-With": "XMLHttpRequest",
             },
         )
-        exams: list[dict[str, str]] = []
-        for attrs, body in re.findall(r"<li\b([^>]*)>(.*?)</li>", html_text, re.IGNORECASE | re.DOTALL):
-            aria_m = re.search(r'aria-label\s*=\s*"([^"]*)"', attrs, re.IGNORECASE)
-            data_m = re.search(r'\bdata\s*=\s*"([^"]*)"', attrs, re.IGNORECASE)
-            if not aria_m and not data_m:
-                continue
-            label = html_lib.unescape(aria_m.group(1)).strip() if aria_m else html_to_text(body)
-            exams.append(
-                {
-                    "label": label,
-                    "detail_url": upgrade_chaoxing_https(html_lib.unescape(data_m.group(1))) if data_m else "",
-                    "text": html_to_text(body),
-                }
-            )
-        return exams
+        return parse_exam_list_html(html_text)
 
-    def list_materials(self, course_ctx: dict[str, Any]) -> dict[str, Any]:
-        """Attempt to fetch course materials (`zl` / stu-datalist) and extract attachments.
-
-        Note: Chaoxing's materials tab is partially JS-driven; if this returns
-        empty results, inspect the materials tab in the managed browser.
-        """
-        cid = course_ctx["course_id"]
-        clid = course_ctx["class_id"]
-        cpi = course_ctx["cpi"]
-        enc = course_ctx["enc"]
-        ts = int(time.time() * 1000)
-        url = (
-            f"https://mooc2-ans.chaoxing.com/mooc2-ans/coursedata/stu-datalist"
-            f"?courseid={cid}&clazzid={clid}&cpi={cpi}&ut=s&enc={enc}&t={ts}"
-        )
+    def list_materials(
+        self,
+        course_ctx: dict[str, Any],
+        *,
+        folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch course materials (`stu-datalist`), supporting subfolder traversal via `folder_id`."""
+        url = f"https://mooc2-ans.chaoxing.com/mooc2-ans/coursedata/stu-datalist?{self._mooc2_base_query(course_ctx)}"
+        if folder_id:
+            url += f"&dataId={urllib.parse.quote(str(folder_id))}&type=1"
         final_url, html_text = self.request_text(url, headers={"Referer": course_ctx["url"]})
-        attachments = extract_attachments_from_html(html_text)
+        items = parse_materials_html(html_text)
         return {
             "url": final_url,
-            "attachment_count": len(attachments),
-            "attachments": [asdict(a) for a in attachments],
-            "text_preview": html_to_text(html_text)[:3000],
-            "note": (
-                "If materials are missing, this course's 资料 tab may load via JS; "
-                "open the course in the managed browser to view/download."
-            ),
+            "folder_id": folder_id or "",
+            "item_count": len(items),
+            "items": [asdict(it) for it in items],
+        }
+
+    def list_activities(
+        self,
+        course_ctx: dict[str, Any],
+        *,
+        kind: str = "all",
+    ) -> list[ActivityItem]:
+        """Fetch read-only mobilelearn activities (attendance/sign-in, AI实践, quizzes)."""
+        url = (
+            "https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist?"
+            + urllib.parse.urlencode(
+                {
+                    "fid": "0",
+                    "courseId": course_ctx["course_id"],
+                    "classId": course_ctx["class_id"],
+                    "showNotStartedActive": "0",
+                }
+            )
+        )
+        _, raw_text = self.request_text(
+            url,
+            headers={
+                "Referer": "https://mobilelearn.chaoxing.com/",
+                "X-Requested-With": "XMLHttpRequest",
+            },
+        )
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise ChaoxingError(f"Non-JSON response from mobilelearn activelist: {raw_text[:200]}") from exc
+        items = parse_activities_json(payload)
+        if kind == "sign":
+            items = [x for x in items if x.active_type in (2, 74)]
+        elif kind == "ai":
+            items = [x for x in items if x.active_type == 77 or "ai" in x.name.lower()]
+        return items
+
+    def get_ai_workbench(self, course_ctx: dict[str, Any]) -> dict[str, Any]:
+        """Inspect AI workbench (`AI助教` / `stuAiWorkBenchAgent`, strictly read-only)."""
+        nav = course_ctx.get("nav_urls", {})
+        wb_url = nav.get("AI助教") or nav.get("ai_workbench") or (
+            "https://mooc1.chaoxing.com/course-ans/ai/getStuAiWorkBench?"
+            + urllib.parse.urlencode(
+                {
+                    "courseId": course_ctx["course_id"],
+                    "clazzId": course_ctx["class_id"],
+                    "cpi": course_ctx["cpi"],
+                    "ut": "s",
+                }
+            )
+        )
+        sep = "&" if "?" in wb_url else "?"
+        wb_url = f"{upgrade_chaoxing_https(wb_url)}{sep}t={course_ctx.get('t', '')}&stuenc={course_ctx.get('enc', '')}"
+        final_url, wb_html = self.request_text(wb_url, headers={"Referer": course_ctx["url"]})
+        tabs = [
+            {"iframe_id": m[0], "url": upgrade_chaoxing_https(html_lib.unescape(m[1]))}
+            for m in re.findall(r'iframeId="([^"]+)"[^>]*hrefStr="([^"]+)"', wb_html)
+        ]
+
+        ai_practice_url = ""
+        agent_summary = ""
+        agent_tab = next((t for t in tabs if "stuAiWorkBenchAgent" in t["url"]), None)
+        if agent_tab:
+            _, agent_html = self.request_text(agent_tab["url"], headers={"Referer": final_url})
+            agent_summary = html_to_text(agent_html)
+            m_prac = re.search(
+                r'(https?://mooc2-ans\.chaoxing\.com/mooc2-ans/qbank-ai/aiPracticeAssistant[^"\']+)',
+                agent_html,
+            )
+            if m_prac:
+                ai_practice_url = upgrade_chaoxing_https(html_lib.unescape(m_prac.group(1)))
+
+        return {
+            "url": final_url,
+            "tabs": tabs,
+            "ai_practice_assistant_url": ai_practice_url,
+            "agent_text_preview": agent_summary[:1500],
         }
