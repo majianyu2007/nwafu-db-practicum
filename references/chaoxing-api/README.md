@@ -47,7 +47,7 @@
 | 活动/签到 | `GET https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist` | `fid=0&courseId=<id>&classId=<id>&showNotStartedActive=0`；XHR 头 | `data.activeList[]`：`activeType` `2`=签到、`74`=签退、`77`=AI实践、`42`=练习、`19`=作业、`35`=任务、`43`=投票 |
 | 任务引擎入口 | `GET https://mobilelearn.chaoxing.com/v2/apis/active/getData` | `DB_STRATEGY=DEFAULT&courseId=<cid>&classId=<clid>` | 闯关作业与 AI 实践入口；用 `cli.py tasks` 读取 |
 | 任务引擎详情 | `GET https://task.chaoxing.com/api/v1/middlePageApi/jumpStudyPlanList` → `POST /userStudyTask/getTaskSpeedOfProgress`、`POST /userStudyPlan/getGroupData`、`POST /userStudyPlan/getPlanDataByGroupId`、`GET /userStudyPlan/getUserStandard` | `taskId=<id>&moocClassId=<clid>` → `encryTaskUserId=<enc>` | 动态遍历分组、锁态、解锁条件、完成率与达标项 |
-| AI 实践信息 | `GET mooc2-ans/ai-evaluate/v2/answer/answer-data-json`、`load-data`；`GET /ai-ans/ai-evaluate/v2/scene-chat/models` | `courseid`、`clazzid`、`cpi`、`publishRelationUuid` | 返回标题、时间窗、`reachStandard`、`remainAnswerCount`/`answerCountLimit`、`notAllowPaste`、角色与历史 |
+| AI 实践信息 | `GET mooc2-ans/ai-evaluate/v2/answer/answer-data-json`、`load-data`；`GET /ai-ans/ai-evaluate/v2/scene-chat/models` | `courseid`、`clazzid`、`cpi`、`publishRelationUuid` | 返回标题、时间窗、`reachStandard`、`answerCount`/`remainAnswerCount`（已发起/剩余）、`scoreCount`/`remainScoreCount`（已评分/剩余，启动页展示值）、`notAllowPaste`、未提交草稿（`recordStatus=0`、`recordUuid`、`answerUuid`、`messages[]`）与 `answerRecords` |
 
 ## 4. AI 助教工作台结构
 
@@ -77,8 +77,9 @@
 - **DOM**：`textarea.input-textarea`（`notAllowPaste=1` 时 Co-Pilot 走 CDP `Input.insertText`）、`button.send-button`、`.message-list .message-row`（`.message-bubble--ai`/`.message-bubble__markdown`、`.message-bubble--user`、`.message-bubble__loading`）；`button.finish-button` **绝不自动点击**。
 - **HTTP 接口（Cookie + `aiEnc`）**：
   - 只读：`GET /mooc2-ans/ai-evaluate/v2/answer/answer-data-json`、`load-data`、`GET /ai-ans/ai-evaluate/v2/scene-chat/models`。
-  - 初始化：`POST /mooc2-ans/ai-evaluate/v2/answer/init`（form：`courseid`、`clazzid`、`cpi`、`publishRelationUuid`、`scene`）→ `data.recordUuid`。
-  - 单轮对话（SSE）：`POST /ai-ans/ai-evaluate/v2/scene-chat?<query>`（query：`courseId`、`clazzId`、`cpi`、`aiEnc`、`recordUuid`、`isPreview=0`、`isUseJson=true`、可选 `modelId`；form：`userMessage`、可选 `attachment` JSON `[objectId,...]`）。
+  - 初始化：`POST /mooc2-ans/ai-evaluate/v2/answer/init`（form：`courseid`、`clazzid`、`cpi`、`publishRelationUuid`、`scene`）→ `{"data":{"recordUuid":"...","answerUuid":"...","picPreviewPrefix":"..."},"status":true}`；`dialogue-init --reuse-active` 可在 `recordStatus=0` 时直接复用未提交草稿而不新增消耗。
+  - 单轮对话（SSE）：`POST /ai-ans/ai-evaluate/v2/scene-chat?<query>`（query：`courseId`、`clazzId`、`cpi`、`aiEnc`、`recordUuid`、`isPreview=0`、`isUseJson=true`、可选 `modelId`；form：`userMessage`、可选 `attachment` JSON `[objectId,...]`）。实际流帧为 `data:{"type":"text","content":"..."}`（`data:` 后无空格，首尾各带一帧 `content:""`，无 `[DONE]` 哨兵）。
+  - 草稿恢复：未提交会话由 `load-data` 返回 `recordStatus=0`、`recordUuid`、`answerUuid` 与完整 `messages[]`（每项含 `role`/`messageId`/`content`）；启动页点击 `button.start-button` 会跳转 `/situationalDialogue/chat` 并恢复该草稿，不重复调用 `/answer/init`。
   - 结束评分（**仅人类确认后**）：`POST /mooc2-ans/ai-evaluate/v2/answer/submit`（form：`courseid`、`clazzid`、`cpi`、`recordUuid`）→ `EventSource` 订阅 `GET /ai-ans/ai-evaluate/v2/evaluate/stream?courseId=...&clazzId=...&cpi=...&aiEnc=...&recordUuid=...&isPreview=0&useJsonScheme=true`（事件：`message`/`status`/`step`/`file`）。
 
 ## 6. 分工与排障

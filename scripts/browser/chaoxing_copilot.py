@@ -1311,7 +1311,9 @@ def _dialogue_insert_text_via_cdp(ws_url: str, text: str) -> dict[str, Any]:
     """Focus `textarea.input-textarea`, clear existing text, and type via CDP `Input.insertText`.
 
     Works cleanly even when `notAllowPaste=1` blocks DOM paste events, without
-    tampering with page event listeners or installing userscripts.
+    tampering with page event listeners or installing userscripts. Uses
+    `execCommand('delete')` (plus native-setter fallback) because raw CDP
+    `Backspace` key events are ignored on macOS Chrome without editing commands.
     """
     with cdp_client.CDPSession(ws_url, timeout=15.0) as cdp:
         focus_res = cdp.call(
@@ -1321,8 +1323,18 @@ def _dialogue_insert_text_via_cdp(ws_url: str, text: str) -> dict[str, Any]:
                   const ta = document.querySelector('textarea.input-textarea');
                   if (!ta) return { ok: false, error: 'textarea.input-textarea not found (click 开始对话 first?).' };
                   ta.focus();
-                  ta.select();
-                  return { ok: true, prev_len: (ta.value || '').length };
+                  const prevLen = (ta.value || '').length;
+                  if (prevLen > 0) {
+                    ta.select();
+                    try { document.execCommand('delete', false); } catch (_) {}
+                    if ((ta.value || '').length > 0) {
+                      const desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+                      if (desc && desc.set) desc.set.call(ta, '');
+                      else ta.value = '';
+                      ta.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                  }
+                  return { ok: true, prev_len: prevLen, cleared_len: (ta.value || '').length };
                 })()""",
                 "returnByValue": True,
             },
@@ -1330,26 +1342,26 @@ def _dialogue_insert_text_via_cdp(ws_url: str, text: str) -> dict[str, Any]:
         fv = focus_res.get("result", {}).get("value") or {}
         if not fv.get("ok"):
             return fv
-        if fv.get("prev_len", 0) > 0:
-            cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
-            cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8})
-        cdp.call("Input.insertText", {"text": text})
+        if text:
+            cdp.call("Input.insertText", {"text": text})
+        # Allow Vue reactive disabled binding on button.send-button to flush.
         verify_res = cdp.call(
             "Runtime.evaluate",
             {
-                "expression": """(() => {
+                "expression": """new Promise(resolve => setTimeout(() => {
                   const ta = document.querySelector('textarea.input-textarea');
                   const btn = document.querySelector('button.send-button');
-                  return {
+                  resolve({
                     ok: true,
                     input_selector: 'textarea.input-textarea',
                     value_length: ta ? (ta.value || '').length : 0,
                     value_preview: ta ? (ta.value || '').slice(0, 120) : '',
                     has_send_button: Boolean(btn),
                     send_enabled: Boolean(btn && !btn.disabled),
-                  };
-                })()""",
+                  });
+                }, 60))""",
                 "returnByValue": True,
+                "awaitPromise": True,
             },
         )
         return verify_res.get("result", {}).get("value") or {"ok": False, "error": "Failed to verify inserted text."}
@@ -1409,7 +1421,16 @@ def cmd_dialogue_info(args: argparse.Namespace) -> int:
 
             c = ChaoxingClient()
             c.load_cookies_from_file()
-            payload["metadata"] = c.get_ai_practice_info(url)
+            meta = c.get_ai_practice_info(url)
+            payload["metadata"] = meta
+            payload["active_record_uuid"] = meta.get("record_uuid") or ""
+            payload["record_status"] = meta.get("record_status")
+            payload["started_quota"] = (
+                f"used={meta.get('answer_count')}, remain={meta.get('remain_answer_count')}"
+            )
+            payload["scored_quota"] = (
+                f"used={meta.get('score_count')}, remain={meta.get('remain_score_count')}"
+            )
         except Exception as exc:
             payload["metadata_error"] = str(exc)
     print(json.dumps(payload, ensure_ascii=False, indent=2))

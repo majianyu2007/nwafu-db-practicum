@@ -1950,6 +1950,7 @@ class ChaoxingClient:
             "url": norm_url,
             "course_id": course_id,
             "class_id": class_id,
+            "cpi": cpi_eff,
             "publish_relation_uuid": pub_uuid,
             "title": str(load_data.get("title") or "").strip(),
             "start_time": str(load_data.get("startTime") or ""),
@@ -1969,16 +1970,44 @@ class ChaoxingClient:
             "remain_answer_count": load_data.get("remainAnswerCount"),
             "remain_score_count": load_data.get("remainScoreCount"),
             "answer_count_limit": load_data.get("answerCountLimit"),
+            "scene_chat_call_time_limit": load_data.get("sceneChatCallTimeLimit"),
             "image_enabled": bool(load_data.get("sceneChatImageEnabled")),
             "model_mode": model_mode,
+            "record_uuid": str(load_data.get("recordUuid") or ""),
+            "answer_uuid": str(load_data.get("answerUuid") or ""),
+            "record_status": load_data.get("recordStatus"),
+            "message_count": len(load_data.get("messages") or [])
+            if isinstance(load_data.get("messages"), list)
+            else 0,
+            "messages": load_data.get("messages")
+            if isinstance(load_data.get("messages"), list)
+            else [],
             "answer_records": load_data.get("answerRecords") or [],
             "ai_enc": ai_enc,
         }
 
-    def dialogue_init(self, url: str) -> dict[str, Any]:
-        """Start a new `situationalDialogue` session (POST `/answer/init`, consumes 1 attempt)."""
+    def dialogue_init(self, url: str, *, reuse_active: bool = False) -> dict[str, Any]:
+        """Start a new `situationalDialogue` session (POST `/answer/init`, consumes 1 attempt).
+
+        When ``reuse_active=True`` and ``load-data`` reports an unfinished draft
+        (``recordStatus == 0`` with non-empty ``recordUuid``), returns the active
+        session without calling ``/answer/init``.
+        """
         params = _parse_situational_url_params(url)
         info = self.get_ai_practice_info(params["url"])
+        if reuse_active and info.get("record_uuid") and info.get("record_status") == 0:
+            return {
+                "ok": True,
+                "reused_active": True,
+                "record_uuid": info["record_uuid"],
+                "answer_uuid": info.get("answer_uuid") or "",
+                "title": info.get("title"),
+                "remain_answer_count": info.get("remain_answer_count"),
+                "remain_score_count": info.get("remain_score_count"),
+                "message_count": info.get("message_count", 0),
+                "ai_enc_present": bool(info.get("ai_enc")),
+                "prologue": info.get("prologue"),
+            }
         cpi_eff = params["cpi"] or str(info.get("cpi") or "")
         body = urllib.parse.urlencode(
             {
@@ -2000,11 +2029,22 @@ class ChaoxingClient:
         record_uuid = str(data.get("recordUuid") or "")
         if not record_uuid:
             raise ChaoxingError(f"dialogue_init returned no recordUuid: {resp}")
+        remain_after = info.get("remain_answer_count")
+        try:
+            refreshed = self.get_ai_practice_info(params["url"])
+            if refreshed.get("remain_answer_count") is not None:
+                remain_after = refreshed.get("remain_answer_count")
+        except ChaoxingError:
+            pass
         return {
             "ok": True,
+            "reused_active": False,
             "record_uuid": record_uuid,
+            "answer_uuid": str(data.get("answerUuid") or ""),
+            "pic_preview_prefix": str(data.get("picPreviewPrefix") or ""),
             "title": info.get("title"),
-            "remain_answer_count": info.get("remain_answer_count"),
+            "remain_answer_count_before": info.get("remain_answer_count"),
+            "remain_answer_count": remain_after,
             "ai_enc_present": bool(info.get("ai_enc")),
             "prologue": info.get("prologue"),
             "response": resp,
@@ -2020,15 +2060,18 @@ class ChaoxingClient:
         model_id: str | None = None,
     ) -> dict[str, Any]:
         """Send one turn to `POST /ai-ans/ai-evaluate/v2/scene-chat` and parse SSE reply."""
+        if not text or not text.strip():
+            raise ChaoxingError("dialogue_send requires non-empty message text.")
         params = _parse_situational_url_params(url)
         info = self.get_ai_practice_info(params["url"])
         ai_enc = str(info.get("ai_enc") or "")
         if not ai_enc:
             raise ChaoxingError("Could not obtain aiEnc from load-data.")
+        cpi_eff = params["cpi"] or str(info.get("cpi") or "")
         query_dict: dict[str, str] = {
             "courseId": params["course_id"],
             "clazzId": params["class_id"] or "0",
-            "cpi": params["cpi"],
+            "cpi": cpi_eff,
             "aiEnc": ai_enc,
             "recordUuid": record_uuid,
             "isPreview": "0",
@@ -2059,6 +2102,7 @@ class ChaoxingClient:
         ai_enc = str(info.get("ai_enc") or "")
         if not ai_enc:
             raise ChaoxingError("Could not obtain aiEnc from load-data.")
+        cpi_eff = params["cpi"] or str(info.get("cpi") or "")
         submit_resp = self._request_json_get_or_post(
             "https://mooc2-ans.chaoxing.com/mooc2-ans/ai-evaluate/v2/answer/submit",
             method="POST",
@@ -2067,7 +2111,7 @@ class ChaoxingClient:
                 {
                     "courseid": params["course_id"],
                     "clazzid": params["class_id"],
-                    "cpi": params["cpi"],
+                    "cpi": cpi_eff,
                     "recordUuid": record_uuid,
                 }
             ).encode("utf-8"),
@@ -2077,7 +2121,7 @@ class ChaoxingClient:
             {
                 "courseId": params["course_id"],
                 "clazzId": params["class_id"] or "0",
-                "cpi": params["cpi"],
+                "cpi": cpi_eff,
                 "aiEnc": ai_enc,
                 "recordUuid": record_uuid,
                 "isPreview": "0",

@@ -38,7 +38,7 @@ python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type
 python3 scripts/chaoxing/cli.py ai-workbench --course <classId或班级名>
 
 # 6. 纯 HTTP AI 实践情景对话 & 未提交作业暂存（缺 --ack-risk 退出码 2，绝不代交最终作业）
-python3 scripts/chaoxing/cli.py dialogue-init --url "<situationalDialogue_url>" --ack-risk --json
+python3 scripts/chaoxing/cli.py dialogue-init --url "<situationalDialogue_url>" [--reuse-active] --ack-risk --json
 python3 scripts/chaoxing/cli.py dialogue-send --url "<situationalDialogue_url>" --record-uuid "<uuid>" --text "<单轮发言>" --ack-risk --json
 python3 scripts/chaoxing/cli.py dialogue-submit --url "<situationalDialogue_url>" --record-uuid "<uuid>" --confirm-submit --ack-risk --json
 python3 scripts/chaoxing/cli.py dowork-inspect --url "<dowork_url>" [--json]

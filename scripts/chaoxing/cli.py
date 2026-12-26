@@ -385,12 +385,17 @@ def cmd_ai_practice_info(args: argparse.Namespace) -> int:
     lines = [
         f"AI实践: {info['title']} ({info['start_time']} ~ {info['end_time']})",
         f"  Pass Standard: {info['reach_standard']}分 (strict={info['score_strict_level'] or '-'}) | notAllowPaste={info['not_allow_paste']}",
-        f"  Quota: used={info['answer_count']} / limit={info['answer_count_limit']} (remain={info['remain_answer_count']})",
+        f"  Quota: started={info['answer_count']} (remain={info['remain_answer_count']}) | "
+        f"scored={info['score_count']} (remain={info['remain_score_count']}) | limit={info['answer_count_limit']}",
         f"  Roles: student={info['user_character']} | AI={info['ai_character']} | model={info['model_mode'] or '-'}",
         f"  Requirement: {info['requirement'][:260]}",
         f"  Prologue: {info['prologue'][:200]}",
-        f"  Existing Records: {len(info['answer_records'])}",
+        f"  Scored Records: {len(info['answer_records'])}",
     ]
+    if info.get("record_uuid") and info.get("record_status") == 0:
+        lines.append(
+            f"  Active Draft: recordUuid={info['record_uuid']} (status=0, messages={info.get('message_count', 0)})"
+        )
     _emit(info, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
     return 0
 
@@ -415,8 +420,14 @@ def cmd_dialogue_init(args: argparse.Namespace) -> int:
         return 2
     print(DIALOGUE_RISK_NOTICE, file=sys.stderr)
     client = _client_with_cookies(args)
-    res = client.dialogue_init(args.url)
-    _emit(res, as_json=args.json, out_path=args.out, human_text=f"Initialized recordUuid={res['record_uuid']} (remain={res.get('remain_answer_count')})")
+    res = client.dialogue_init(args.url, reuse_active=args.reuse_active)
+    tag = "Reused active" if res.get("reused_active") else "Initialized"
+    _emit(
+        res,
+        as_json=args.json,
+        out_path=args.out,
+        human_text=f"{tag} recordUuid={res['record_uuid']} (remain_started={res.get('remain_answer_count')})",
+    )
     return 0
 
 
@@ -633,6 +644,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_di = sub.add_parser("dialogue-init", parents=[common], help="[Gated HTTP] Start situationalDialogue session (consumes 1 attempt)")
     p_di.add_argument("--url", required=True, help="situationalDialogue URL")
+    p_di.add_argument("--reuse-active", action="store_true", help="Reuse existing unfinished draft (recordStatus=0) without consuming a new attempt")
     p_di.add_argument("--ack-risk", action="store_true", help="Acknowledge quota/record risks")
     p_di.set_defaults(func=cmd_dialogue_init)
 

@@ -74,6 +74,8 @@ python3 scripts/browser/chaoxing_copilot.py dialogue-wait-reply --match situatio
 python3 scripts/browser/chaoxing_copilot.py dialogue-send --match situationalDialogue --text "<单轮发言>" --auto-send --ack-risk --wait-reply
 ```
 
+`dialogue-prefill` 先经 `execCommand('delete')`（回退原生 setter）清空输入，再调用 CDP `Input.insertText` 写入，兼容 `notAllowPaste=1` 与多行换行并触发 Vue 校验启用 `button.send-button`；启动页展示的“已练习/剩余练习次数”对应 `scoreCount`/`remainScoreCount`，`dialogue-info` 同时输出 `started_quota`（`answerCount`/`remainAnswerCount`）与 `active_record_uuid`。
+
 `work-attach` 读取实时 Cookie 与 `#uploadEnc`/`#uploadTimeStamp`/`#userId` 直传（上限 500MB，禁止 `.html`/`.gif`），仅插入编辑器并停在保存/提交前。
 
 ## 4. 三层降级协议

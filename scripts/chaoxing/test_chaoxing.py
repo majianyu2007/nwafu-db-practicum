@@ -16,6 +16,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from client import (  # noqa: E402
+    ChaoxingClient,
     build_insert_attach_html,
     format_human_size,
     multipart_encode,
@@ -118,6 +119,94 @@ class ChaoxingPureHttpTests(unittest.TestCase):
         self.assertEqual(q["answertype"], "4")
         self.assertEqual(len(q["attachments"]), 1)
         self.assertEqual(q["attachments"][0]["filename"], "dfd.edx")
+
+    def test_parse_scene_chat_sse_live_framing(self) -> None:
+        raw = (
+            'data:{"type":"text","content":""}\n\n'
+            'data:{"type":"text","content":"第一段，"}\n\n'
+            'data:{"type":"text","content":"第二段。\\n\\n### 小结"}\n\n'
+            'data:{"type":"text","content":""}\n\n'
+        )
+        res = parse_scene_chat_sse(raw)
+        self.assertEqual(res["reply"], "第一段，第二段。\n\n### 小结")
+        self.assertEqual(res["event_count"], 4)
+        self.assertEqual(res["search_events"], [])
+
+    def test_ai_practice_info_and_dialogue_init_reuse(self) -> None:
+        url = (
+            "https://mooc2-ans.chaoxing.com/mooc2-ans-vue/situationalDialogue"
+            "?courseid=1001&clazzid=2002&publishRelationUuid=pub-uuid-demo"
+        )
+        client = ChaoxingClient()
+        calls: list[str] = []
+        state = {"answer_count": 0, "remain": 100, "record_uuid": "", "status": None}
+
+        def fake_json(req_url: str, *, method: str = "GET", referer: str, data=None, extra_headers=None):
+            calls.append(f"{method} {req_url.split('?')[0]}")
+            if "answer-data-json" in req_url:
+                return {"data": {"cpi": "3003", "aiEnc": "enc-demo"}}
+            if "load-data" in req_url:
+                return {
+                    "data": {
+                        "title": "示例AI实践",
+                        "scene": "示例场景",
+                        "aiEnc": "enc-demo",
+                        "answerCount": state["answer_count"],
+                        "scoreCount": 0,
+                        "remainAnswerCount": state["remain"],
+                        "remainScoreCount": 100,
+                        "answerCountLimit": 100,
+                        "sceneChatCallTimeLimit": 10,
+                        "recordUuid": state["record_uuid"],
+                        "answerUuid": "ans-uuid-demo" if state["record_uuid"] else "",
+                        "recordStatus": state["status"],
+                        "messages": (
+                            [{"role": "assistant", "messageId": "m1", "content": "你好"}]
+                            if state["record_uuid"]
+                            else []
+                        ),
+                        "answerRecords": [],
+                        "publishSetting": {"reachStandard": 60.0, "scoreType": 2, "notAllowPaste": 1},
+                    }
+                }
+            if "scene-chat/models" in req_url:
+                return {"data": {"mode": "platform"}}
+            if "answer/init" in req_url:
+                state["answer_count"] += 1
+                state["remain"] -= 1
+                state["record_uuid"] = "rec-uuid-demo"
+                state["status"] = 0
+                return {
+                    "status": True,
+                    "data": {
+                        "recordUuid": "rec-uuid-demo",
+                        "answerUuid": "ans-uuid-demo",
+                        "picPreviewPrefix": "https://p.ananas.chaoxing.com/star4/",
+                    },
+                }
+            raise AssertionError(f"Unexpected call: {method} {req_url}")
+
+        client._request_json_get_or_post = fake_json  # type: ignore[method-assign]
+        init_res = client.dialogue_init(url)
+        self.assertFalse(init_res["reused_active"])
+        self.assertEqual(init_res["record_uuid"], "rec-uuid-demo")
+        self.assertEqual(init_res["answer_uuid"], "ans-uuid-demo")
+        self.assertEqual(init_res["remain_answer_count_before"], 100)
+        self.assertEqual(init_res["remain_answer_count"], 99)
+
+        calls.clear()
+        reused = client.dialogue_init(url, reuse_active=True)
+        self.assertTrue(reused["reused_active"])
+        self.assertEqual(reused["record_uuid"], "rec-uuid-demo")
+        self.assertEqual(reused["message_count"], 1)
+        self.assertFalse(any("answer/init" in c for c in calls))
+
+        info = client.get_ai_practice_info(url)
+        self.assertEqual(info["cpi"], "3003")
+        self.assertEqual(info["record_uuid"], "rec-uuid-demo")
+        self.assertEqual(info["record_status"], 0)
+        self.assertEqual(info["message_count"], 1)
+        self.assertEqual(info["scene_chat_call_time_limit"], 10)
 
     def test_cli_safety_gates_return_2(self) -> None:
         cli = str(SCRIPT_DIR / "cli.py")
