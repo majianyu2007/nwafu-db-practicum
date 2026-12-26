@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""SSOT Table Renderer for NWAFU Database Practicum (Typst & Markdown).
+"""SSOT Table Renderer for NWAFU Database Practicum (Typst, Markdown & Excel .xlsx).
 
 Pure Python 3 stdlib CLI that renders QA-verified JSON specifications
 (`dd.json` and `relations.json`) directly into:
   - Academic three-line Typst tables (`.typ`), breakable with repeating headers
   - Clean, aligned GitHub-Flavored Markdown tables (`.md`)
+  - 5-sheet OOXML Excel workbook (`dd_tables.xlsx`) matching the live NWAFU
+    Stage 1 Chaoxing submission format (`数据项`, `数据结构`, `数据流`, `数据存储`, `数据处理`)
 
 Zero-drift SSOT:
   - Reuses the exact 5 official NWAFU Data Dictionary schemas & column headers
@@ -16,6 +18,8 @@ Zero-drift SSOT:
 
 Usage:
   python3 scripts/render/render_tables.py --dd dd.json --relations relations.json --format both --out-dir out/
+  python3 scripts/render/render_tables.py --dd dd.json --format xlsx --out-dir out/
+  python3 scripts/render/render_tables.py --dd dd.json --relations relations.json --format all --out-dir out/
   python3 scripts/render/render_tables.py --dd dd.json --format typst --standalone-typst --out-dir out/
   python3 scripts/render/render_tables.py --relations relations.json --format md --out-dir out/
 """
@@ -24,8 +28,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
+import unicodedata
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -543,8 +551,555 @@ def render_dd_typst(
 
 
 # ---------------------------------------------------------------------------
-# Logical/Physical Schema & 3NF Summary renderers
+# Zero-dependency OOXML Excel (.xlsx) 5-sheet Data Dictionary exporter
+# (Live NWAFU Chaoxing Stage 1 sheet names & `数据项` column layout)
 # ---------------------------------------------------------------------------
+
+_XML_INVALID_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+_DD_DEF_BY_KEY: dict[str, dict[str, Any]] = {spec["key"]: spec for spec in DD_TABLE_DEFS}
+
+_XLSX_SHEET_SPECS: list[dict[str, Any]] = [
+    {
+        "key": "data_items",
+        "sheet_name": "数据项",
+        "headers": ["编号", "数据项名", "数据项含义", "数据类型", "长度", "取值范围", "约束规则"],
+        "aligns": ("center", "left", "left", "center", "center", "left", "left"),
+        "min_widths": (10, 14, 18, 12, 8, 14, 16),
+    },
+    {
+        "key": "data_structures",
+        "sheet_name": "数据结构",
+        "headers": list(_DD_DEF_BY_KEY["data_structures"]["headers"]),
+        "aligns": tuple(_DD_DEF_BY_KEY["data_structures"]["md_align"]),
+        "min_widths": (13, 16, 22, 28),
+    },
+    {
+        "key": "data_flows",
+        "sheet_name": "数据流",
+        "headers": list(_DD_DEF_BY_KEY["data_flows"]["headers"]),
+        "aligns": tuple(_DD_DEF_BY_KEY["data_flows"]["md_align"]),
+        "min_widths": (12, 16, 22, 12, 12, 24, 12, 12),
+    },
+    {
+        "key": "data_stores",
+        "sheet_name": "数据存储",
+        "headers": list(_DD_DEF_BY_KEY["data_stores"]["headers"]),
+        "aligns": tuple(_DD_DEF_BY_KEY["data_stores"]["md_align"]),
+        "min_widths": (13, 16, 24, 26, 20),
+    },
+    {
+        "key": "processes",
+        "sheet_name": "数据处理",
+        "headers": list(_DD_DEF_BY_KEY["processes"]["headers"]),
+        "aligns": tuple(_DD_DEF_BY_KEY["processes"]["md_align"]),
+        "min_widths": (13, 16, 22, 14, 28, 14, 12),
+    },
+]
+
+
+def _sanitize_xml_text(text: Any) -> str:
+    """Remove XML 1.0 illegal control characters while preserving tabs and newlines."""
+    s = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    return _XML_INVALID_CTRL_RE.sub("", s)
+
+
+def _excel_col_letter(index_1based: int) -> str:
+    """Convert a 1-based column index to Excel letters (1 -> A, 27 -> AA)."""
+    letters: list[str] = []
+    n = index_1based
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters.append(chr(65 + rem))
+    return "".join(reversed(letters))
+
+
+def _display_width(text: str) -> float:
+    """Estimate Excel character-column width, counting CJK full-width chars as ~2.0."""
+    width = 0.0
+    for ch in text:
+        if ch == "\t":
+            width += 4.0
+        elif unicodedata.east_asian_width(ch) in ("F", "W"):
+            width += 2.05
+        else:
+            width += 1.0
+    return width
+
+
+def _resolve_di_constraints(row: dict[str, Any]) -> str:
+    """Build the official `约束规则` column value from optional DD fields gracefully."""
+    tokens: list[str] = []
+
+    for explicit_key in ("约束规则", "constraints", "constraint"):
+        val = row.get(explicit_key)
+        if isinstance(val, list):
+            for item in val:
+                tok = _clean_text(item, empty="")
+                if tok and tok not in ("—", "-"):
+                    tokens.append(tok)
+        elif val is not None:
+            tok = _clean_text(val, empty="")
+            if tok and tok not in ("—", "-"):
+                tokens.append(tok)
+
+    if row.get("primary_key") is True:
+        tokens.append("主键")
+    if row.get("nullable") is False:
+        tokens.append("非空")
+    if row.get("unique") is True:
+        tokens.append("唯一")
+
+    rel = _clean_text(row.get("relation"), empty="")
+    if rel and rel not in ("—", "-"):
+        tokens.append(f"关系：{rel}")
+
+    if not tokens:
+        rng = _clean_text(row.get("range"), empty="")
+        if "非空" in rng:
+            tokens.append("非空")
+        if "唯一" in rng:
+            tokens.append("唯一")
+
+    return "、".join(dict.fromkeys(tokens)) if tokens else "—"
+
+
+def _extract_xlsx_sheet_rows(
+    dd: dict[str, Any],
+    spec: dict[str, Any],
+    *,
+    ref_index: dict[str, str],
+    expand_refs: bool,
+) -> list[list[str]]:
+    raw_rows = dd.get(spec["key"], []) or []
+    rows: list[list[str]] = []
+    if spec["key"] == "data_items":
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                continue
+            rows.append(
+                [
+                    _clean_text(row.get("id")),
+                    _clean_text(row.get("name")),
+                    _clean_text(row.get("meaning")),
+                    _clean_text(row.get("type")),
+                    _clean_text(row.get("length")),
+                    _clean_text(row.get("range")),
+                    _resolve_di_constraints(row),
+                ]
+            )
+    else:
+        fields = _DD_DEF_BY_KEY[spec["key"]]["fields"]
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                continue
+            rows.append(
+                [_dd_cell_value(row, field, ref_index, expand_refs) for field in fields]
+            )
+    if not rows:
+        rows.append(["—" for _ in spec["headers"]])
+    return rows
+
+
+def _xml_bytes(root: ET.Element) -> bytes:
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _build_xlsx_content_types(sheet_count: int) -> bytes:
+    root = ET.Element(
+        "Types",
+        {"xmlns": "http://schemas.openxmlformats.org/package/2006/content-types"},
+    )
+    ET.SubElement(
+        root,
+        "Default",
+        {
+            "Extension": "rels",
+            "ContentType": "application/vnd.openxmlformats-package.relationships+xml",
+        },
+    )
+    ET.SubElement(root, "Default", {"Extension": "xml", "ContentType": "application/xml"})
+    ET.SubElement(
+        root,
+        "Override",
+        {
+            "PartName": "/xl/workbook.xml",
+            "ContentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        },
+    )
+    ET.SubElement(
+        root,
+        "Override",
+        {
+            "PartName": "/xl/styles.xml",
+            "ContentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml",
+        },
+    )
+    for i in range(1, sheet_count + 1):
+        ET.SubElement(
+            root,
+            "Override",
+            {
+                "PartName": f"/xl/worksheets/sheet{i}.xml",
+                "ContentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+            },
+        )
+    return _xml_bytes(root)
+
+
+def _build_xlsx_root_rels() -> bytes:
+    root = ET.Element(
+        "Relationships",
+        {"xmlns": "http://schemas.openxmlformats.org/package/2006/relationships"},
+    )
+    ET.SubElement(
+        root,
+        "Relationship",
+        {
+            "Id": "rId1",
+            "Type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+            "Target": "xl/workbook.xml",
+        },
+    )
+    return _xml_bytes(root)
+
+
+def _build_xlsx_workbook(sheet_names: list[str]) -> bytes:
+    root = ET.Element(
+        "workbook",
+        {
+            "xmlns": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+            "xmlns:r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        },
+    )
+    sheets = ET.SubElement(root, "sheets")
+    for idx, name in enumerate(sheet_names, start=1):
+        ET.SubElement(
+            sheets,
+            "sheet",
+            {
+                "name": _sanitize_xml_text(name),
+                "sheetId": str(idx),
+                "r:id": f"rId{idx}",
+            },
+        )
+    return _xml_bytes(root)
+
+
+def _build_xlsx_workbook_rels(sheet_count: int) -> bytes:
+    root = ET.Element(
+        "Relationships",
+        {"xmlns": "http://schemas.openxmlformats.org/package/2006/relationships"},
+    )
+    for idx in range(1, sheet_count + 1):
+        ET.SubElement(
+            root,
+            "Relationship",
+            {
+                "Id": f"rId{idx}",
+                "Type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+                "Target": f"worksheets/sheet{idx}.xml",
+            },
+        )
+    ET.SubElement(
+        root,
+        "Relationship",
+        {
+            "Id": f"rId{sheet_count + 1}",
+            "Type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+            "Target": "styles.xml",
+        },
+    )
+    return _xml_bytes(root)
+
+
+def _build_xlsx_styles() -> bytes:
+    """Create minimal OOXML styles: bold sage-green header, thin slate borders, CJK-friendly wrap.
+
+    cellXfs indices:
+      0 = default (required by OOXML)
+      1 = header cell (bold, #E2EFE8 fill, stronger bottom border, center, wrap)
+      2 = body left (thin border, wrap)
+      3 = body center (thin border, wrap)
+      4 = body left zebra (#F7FAF8 fill, thin border, wrap)
+      5 = body center zebra (#F7FAF8 fill, thin border, wrap)
+    """
+    root = ET.Element(
+        "styleSheet",
+        {"xmlns": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"},
+    )
+
+    fonts = ET.SubElement(root, "fonts", {"count": "2"})
+    f0 = ET.SubElement(fonts, "font")
+    ET.SubElement(f0, "sz", {"val": "10"})
+    ET.SubElement(f0, "color", {"rgb": "FF1F2937"})
+    ET.SubElement(f0, "name", {"val": "Microsoft YaHei"})
+    f1 = ET.SubElement(fonts, "font")
+    ET.SubElement(f1, "b")
+    ET.SubElement(f1, "sz", {"val": "10.5"})
+    ET.SubElement(f1, "color", {"rgb": "FF1E3A2F"})
+    ET.SubElement(f1, "name", {"val": "Microsoft YaHei"})
+
+    fills = ET.SubElement(root, "fills", {"count": "4"})
+    # Fills 0 (none) and 1 (gray125) are mandatory per ECMA-376.
+    fill0 = ET.SubElement(fills, "fill")
+    ET.SubElement(fill0, "patternFill", {"patternType": "none"})
+    fill1 = ET.SubElement(fills, "fill")
+    ET.SubElement(fill1, "patternFill", {"patternType": "gray125"})
+    fill2 = ET.SubElement(fills, "fill")
+    pf2 = ET.SubElement(fill2, "patternFill", {"patternType": "solid"})
+    ET.SubElement(pf2, "fgColor", {"rgb": "FFE2EFE8"})
+    ET.SubElement(pf2, "bgColor", {"indexed": "64"})
+    fill3 = ET.SubElement(fills, "fill")
+    pf3 = ET.SubElement(fill3, "patternFill", {"patternType": "solid"})
+    ET.SubElement(pf3, "fgColor", {"rgb": "FFF7FAF8"})
+    ET.SubElement(pf3, "bgColor", {"indexed": "64"})
+
+    borders = ET.SubElement(root, "borders", {"count": "3"})
+    b0 = ET.SubElement(borders, "border")
+    for side in ("left", "right", "top", "bottom", "diagonal"):
+        ET.SubElement(b0, side)
+    b1 = ET.SubElement(borders, "border")
+    for side in ("left", "right", "top", "bottom"):
+        s = ET.SubElement(b1, side, {"style": "thin"})
+        ET.SubElement(s, "color", {"rgb": "FFCBD5E1"})
+    ET.SubElement(b1, "diagonal")
+    b2 = ET.SubElement(borders, "border")
+    for side in ("left", "right", "top"):
+        s = ET.SubElement(b2, side, {"style": "thin"})
+        ET.SubElement(s, "color", {"rgb": "FF94A3B8"})
+    sb = ET.SubElement(b2, "bottom", {"style": "medium"})
+    ET.SubElement(sb, "color", {"rgb": "FF2F6B4F"})
+    ET.SubElement(b2, "diagonal")
+
+    cell_style_xfs = ET.SubElement(root, "cellStyleXfs", {"count": "1"})
+    ET.SubElement(
+        cell_style_xfs,
+        "xf",
+        {"numFmtId": "0", "fontId": "0", "fillId": "0", "borderId": "0"},
+    )
+
+    cell_xfs = ET.SubElement(root, "cellXfs", {"count": "6"})
+    ET.SubElement(
+        cell_xfs,
+        "xf",
+        {"numFmtId": "0", "fontId": "0", "fillId": "0", "borderId": "0", "xfId": "0"},
+    )
+    xf_hdr = ET.SubElement(
+        cell_xfs,
+        "xf",
+        {
+            "numFmtId": "0",
+            "fontId": "1",
+            "fillId": "2",
+            "borderId": "2",
+            "xfId": "0",
+            "applyFont": "1",
+            "applyFill": "1",
+            "applyBorder": "1",
+            "applyAlignment": "1",
+        },
+    )
+    ET.SubElement(
+        xf_hdr,
+        "alignment",
+        {"horizontal": "center", "vertical": "center", "wrapText": "1"},
+    )
+
+    body_defs = (
+        ("0", "left"),
+        ("0", "center"),
+        ("3", "left"),
+        ("3", "center"),
+    )
+    for fill_id, horiz in body_defs:
+        attrs = {
+            "numFmtId": "0",
+            "fontId": "0",
+            "fillId": fill_id,
+            "borderId": "1",
+            "xfId": "0",
+            "applyFont": "1",
+            "applyBorder": "1",
+            "applyAlignment": "1",
+        }
+        if fill_id != "0":
+            attrs["applyFill"] = "1"
+        xf = ET.SubElement(cell_xfs, "xf", attrs)
+        ET.SubElement(
+            xf,
+            "alignment",
+            {"horizontal": horiz, "vertical": "center", "wrapText": "1"},
+        )
+
+    cell_styles = ET.SubElement(root, "cellStyles", {"count": "1"})
+    ET.SubElement(cell_styles, "cellStyle", {"name": "Normal", "xfId": "0", "builtinId": "0"})
+    return _xml_bytes(root)
+
+
+def _compute_col_widths(
+    headers: list[str],
+    rows: list[list[str]],
+    min_widths: tuple[float, ...],
+) -> list[float]:
+    widths: list[float] = []
+    for c_idx, hdr in enumerate(headers):
+        max_w = _display_width(hdr) + 3.0
+        for row in rows:
+            cell = row[c_idx] if c_idx < len(row) else ""
+            for line in cell.split("\n"):
+                max_w = max(max_w, _display_width(line) + 3.0)
+        min_w = min_widths[c_idx] if c_idx < len(min_widths) else 10.0
+        widths.append(round(min(max(max_w, min_w), 56.0), 2))
+    return widths
+
+
+def _estimate_row_height(row: list[str], col_widths: list[float]) -> float:
+    max_lines = 1
+    for c_idx, text in enumerate(row):
+        eff_w = max(col_widths[c_idx] - 2.5, 6.0)
+        total_lines = 0
+        for seg in text.split("\n"):
+            seg_w = _display_width(seg)
+            total_lines += max(1, math.ceil(seg_w / eff_w))
+        max_lines = max(max_lines, total_lines)
+    return round(min(max(20.0, max_lines * 15.5 + 6.0), 240.0), 1)
+
+
+def _append_inline_str_cell(parent: ET.Element, ref: str, text: str, style_idx: str) -> None:
+    cell = ET.SubElement(parent, "c", {"r": ref, "t": "inlineStr", "s": style_idx})
+    is_el = ET.SubElement(cell, "is")
+    t_el = ET.SubElement(is_el, "t")
+    cleaned = _sanitize_xml_text(text)
+    if cleaned != cleaned.strip() or "\n" in cleaned or "\t" in cleaned:
+        t_el.set("xml:space", "preserve")
+    t_el.text = cleaned
+
+
+def _build_xlsx_worksheet(
+    headers: list[str],
+    rows: list[list[str]],
+    *,
+    aligns: tuple[str, ...],
+    min_widths: tuple[float, ...],
+    selected: bool,
+) -> bytes:
+    ncols = len(headers)
+    total_rows = 1 + len(rows)
+    last_col = _excel_col_letter(ncols)
+    col_widths = _compute_col_widths(headers, rows, min_widths)
+
+    root = ET.Element(
+        "worksheet",
+        {"xmlns": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"},
+    )
+    ET.SubElement(root, "dimension", {"ref": f"A1:{last_col}{total_rows}"})
+
+    sheet_views = ET.SubElement(root, "sheetViews")
+    sv_attrs = {"workbookViewId": "0"}
+    if selected:
+        sv_attrs["tabSelected"] = "1"
+    sv = ET.SubElement(sheet_views, "sheetView", sv_attrs)
+    ET.SubElement(
+        sv,
+        "pane",
+        {
+            "ySplit": "1",
+            "topLeftCell": "A2",
+            "activePane": "bottomLeft",
+            "state": "frozen",
+        },
+    )
+    ET.SubElement(
+        sv,
+        "selection",
+        {"pane": "bottomLeft", "activeCell": "A2", "sqref": "A2"},
+    )
+
+    ET.SubElement(root, "sheetFormatPr", {"defaultRowHeight": "20"})
+
+    cols_el = ET.SubElement(root, "cols")
+    for idx, w in enumerate(col_widths, start=1):
+        ET.SubElement(
+            cols_el,
+            "col",
+            {"min": str(idx), "max": str(idx), "width": str(w), "customWidth": "1"},
+        )
+
+    sheet_data = ET.SubElement(root, "sheetData")
+
+    hdr_row = ET.SubElement(
+        sheet_data,
+        "row",
+        {"r": "1", "ht": "28", "customHeight": "1"},
+    )
+    for c_idx, hdr in enumerate(headers, start=1):
+        _append_inline_str_cell(hdr_row, f"{_excel_col_letter(c_idx)}1", hdr, "1")
+
+    for r_idx, row in enumerate(rows, start=2):
+        zebra = (r_idx % 2) == 1
+        row_ht = _estimate_row_height(row, col_widths)
+        row_el = ET.SubElement(
+            sheet_data,
+            "row",
+            {"r": str(r_idx), "ht": str(row_ht), "customHeight": "1"},
+        )
+        for c_idx in range(1, ncols + 1):
+            val = row[c_idx - 1] if c_idx - 1 < len(row) else "—"
+            align = aligns[c_idx - 1] if c_idx - 1 < len(aligns) else "left"
+            if align == "center":
+                style_idx = "5" if zebra else "3"
+            else:
+                style_idx = "4" if zebra else "2"
+            _append_inline_str_cell(row_el, f"{_excel_col_letter(c_idx)}{r_idx}", val, style_idx)
+
+    ET.SubElement(root, "autoFilter", {"ref": f"A1:{last_col}{total_rows}"})
+    ET.SubElement(
+        root,
+        "pageMargins",
+        {"left": "0.5", "right": "0.5", "top": "0.6", "bottom": "0.6", "header": "0.3", "footer": "0.3"},
+    )
+    ET.SubElement(
+        root,
+        "pageSetup",
+        {"orientation": "landscape", "fitToWidth": "1", "fitToHeight": "0"},
+    )
+    return _xml_bytes(root)
+
+
+def render_dd_xlsx(
+    dd: dict[str, Any],
+    out_path: Path,
+    *,
+    expand_refs: bool = False,
+) -> Path:
+    """Write a pure-stdlib 5-sheet OOXML Excel workbook (`dd_tables.xlsx`)."""
+    ref_index = _build_dd_ref_index(dd)
+    sheet_names = [s["sheet_name"] for s in _XLSX_SHEET_SPECS]
+    fixed_dt = (2026, 1, 1, 0, 0, 0)
+
+    def _write_part(zf: zipfile.ZipFile, arcname: str, payload: bytes) -> None:
+        info = zipfile.ZipInfo(filename=arcname, date_time=fixed_dt)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        zf.writestr(info, payload)
+
+    with zipfile.ZipFile(out_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        _write_part(zf, "[Content_Types].xml", _build_xlsx_content_types(len(_XLSX_SHEET_SPECS)))
+        _write_part(zf, "_rels/.rels", _build_xlsx_root_rels())
+        _write_part(zf, "xl/workbook.xml", _build_xlsx_workbook(sheet_names))
+        _write_part(zf, "xl/_rels/workbook.xml.rels", _build_xlsx_workbook_rels(len(_XLSX_SHEET_SPECS)))
+        _write_part(zf, "xl/styles.xml", _build_xlsx_styles())
+        for idx, spec in enumerate(_XLSX_SHEET_SPECS, start=1):
+            rows = _extract_xlsx_sheet_rows(dd, spec, ref_index=ref_index, expand_refs=expand_refs)
+            ws_xml = _build_xlsx_worksheet(
+                spec["headers"],
+                rows,
+                aligns=spec["aligns"],
+                min_widths=spec["min_widths"],
+                selected=(idx == 1),
+            )
+            _write_part(zf, f"xl/worksheets/sheet{idx}.xml", ws_xml)
+    return out_path
 
 
 def _extract_column_meta(rel: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -1014,7 +1569,7 @@ def _load_json(path: Path, kind: str) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Render QA-verified dd.json / relations.json into Typst three-line tables and/or GFM Markdown tables."
+        description="Render QA-verified dd.json / relations.json into Typst three-line tables, GFM Markdown tables, and/or 5-sheet Excel (.xlsx)."
     )
     parser.add_argument(
         "--dd",
@@ -1028,14 +1583,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--format",
-        choices=("typst", "md", "both"),
+        choices=("typst", "md", "both", "xlsx", "all"),
         default="both",
-        help="Output format: typst, md, or both (default: both).",
+        help="Output format: typst, md, both (typst+md), xlsx (5-sheet dd_tables.xlsx), or all (typst+md+xlsx) (default: both).",
     )
     parser.add_argument(
         "--out-dir",
         required=True,
-        help="Output directory for generated .typ / .md files (created if missing).",
+        help="Output directory for generated .typ / .md / .xlsx files (created if missing).",
     )
     parser.add_argument(
         "--standalone-typst",
@@ -1057,6 +1612,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.dd and not args.relations:
         parser.error("Specify at least one of --dd or --relations.")
+    if args.format == "xlsx" and not args.dd:
+        parser.error("--format xlsx requires --dd <dd.json>.")
 
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1066,8 +1623,9 @@ def main(argv: list[str] | None = None) -> int:
         dd_data = _load_json(Path(args.dd).expanduser(), "DD")
 
     written: list[Path] = []
-    want_typst = args.format in ("typst", "both")
-    want_md = args.format in ("md", "both")
+    want_typst = args.format in ("typst", "both", "all")
+    want_md = args.format in ("md", "both", "all")
+    want_xlsx = args.format in ("xlsx", "all")
 
     if dd_data is not None:
         if want_md:
@@ -1085,6 +1643,10 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 encoding="utf-8",
             )
+            written.append(out_path)
+        if want_xlsx:
+            out_path = out_dir / "dd_tables.xlsx"
+            render_dd_xlsx(dd_data, out_path, expand_refs=args.expand_refs)
             written.append(out_path)
 
     if args.relations:

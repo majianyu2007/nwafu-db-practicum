@@ -29,7 +29,14 @@
   3. **数据流（`Fn`）**：编号、名称、简述、来源、去向、组成、数据流量、高峰流量；
   4. **处理逻辑（`Pn.m`）**：编号、名称、简述、输入流、处理、输出流、处理频率（**仅写最底层基本处理**）；
   5. **数据存储（`Sn`）**：编号、名称、简述、组成、相关联的处理。
-- **深度查库、出图与自动校验**：[`../official-docs/requirements-analysis-guide.md`](../official-docs/requirements-analysis-guide.md)、[`../official-docs/practicum-videos.md`](../official-docs/practicum-videos.md)（视频增量避坑：`P0` 用动词、TFD ≥3 项核心业务、`S` 须有写入流、`E` 不入 DD 等）、[`../edraw/README.md`](../edraw/README.md)（`scripts/edraw/generate_edraw.py --mode tfd|dfd` 直出 `.edx` + `.svg`）、[`../qa/README.md`](../qa/README.md)（`scripts/qa/check_artifacts.py` 自动核验 DFD/DD 平衡与对应）、[`../render/README.md`](../render/README.md)（`scripts/render/render_tables.py` 将五表 DD 零漂移渲染为 Typst 三线表与 Markdown 表）、[`../textbook/chapters/ch07-数据库设计.md`](../textbook/chapters/ch07-数据库设计.md)（7.1–7.2，p.201–211）。
+- **深度查库、出图与自动校验**：[`../official-docs/requirements-analysis-guide.md`](../official-docs/requirements-analysis-guide.md)、[`../official-docs/practicum-videos.md`](../official-docs/practicum-videos.md)（视频增量避坑：`P0` 用动词、TFD ≥3 项核心业务、`S` 须有写入流、`E` 不入 DD 等）、[`../edraw/README.md`](../edraw/README.md)（`scripts/edraw/generate_edraw.py --mode tfd|dfd` 直出 `.edx` + `.svg`）、[`../qa/README.md`](../qa/README.md)（`scripts/qa/check_artifacts.py` 自动核验 DFD/DD 平衡与对应）、[`../render/README.md`](../render/README.md)（`scripts/render/render_tables.py` 将五表 DD 零漂移渲染为 Typst 三线表、Markdown 表及 5-Sheet Excel `dd_tables.xlsx`）、[`../textbook/chapters/ch07-数据库设计.md`](../textbook/chapters/ch07-数据库设计.md)（7.1–7.2，p.201–211）。
+- **超星阶段 1 提交硬性红线（实测核验 `需求分析阶段成果提交`）**：
+  > **警告：交截图或 Word 文档直接给 0 分！** 必须以**两个源文件附件**提交：
+  1. **单文件多页签 Edraw 源文件（`*.edx` 或 `*.eddx`）**：在同一文件内用多页签组织各层图，页签命名遵循官方范例：`第一层数据流程图`、`第二层数据流程图`，以及每张第三层图一个页签（如 `第三层——销售`、`第三层——进货`、`第三层——库存`）；
+  2. **单文件 5-Sheet Excel 数据字典（`*.xlsx`）**：固定 5 个中文工作表 `数据项`、`数据结构`、`数据流`、`数据存储`、`数据处理`（官方范例 `数据项` 7 列为 `编号 | 数据项名 | 数据项含义 | 数据类型 | 长度 | 取值范围 | 约束规则`）。一键生成命令：
+     ```bash
+     python3 scripts/render/render_tables.py --dd dd.json --format xlsx --out-dir out/xlsx/
+     ```
 
 ### 模块二：概念结构设计
 - **自底向上两步法**：

@@ -19,12 +19,30 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 RENDER_DIR = Path(__file__).resolve().parent
 CLI = RENDER_DIR / "render_tables.py"
 QA_EXAMPLES = RENDER_DIR.parent / "qa" / "examples"
 VALID_DIR = QA_EXAMPLES / "valid_project"
+
+OFFICIAL_XLSX_SHEET_NAMES = ["数据项", "数据结构", "数据流", "数据存储", "数据处理"]
+OFFICIAL_XLSX_DI_HEADERS = ["编号", "数据项名", "数据项含义", "数据类型", "长度", "取值范围", "约束规则"]
+REQUIRED_OOXML_PARTS = {
+    "[Content_Types].xml",
+    "_rels/.rels",
+    "xl/workbook.xml",
+    "xl/_rels/workbook.xml.rels",
+    "xl/styles.xml",
+    "xl/worksheets/sheet1.xml",
+    "xl/worksheets/sheet2.xml",
+    "xl/worksheets/sheet3.xml",
+    "xl/worksheets/sheet4.xml",
+    "xl/worksheets/sheet5.xml",
+}
+_SS_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 
 OFFICIAL_DD_HEADERS = [
     "数据项编号", "数据项名", "数据项含义", "与其它数据项关系", "类型", "长度", "取值范围",
@@ -161,6 +179,52 @@ def _assert_typst_compiles_cleanly(test: unittest.TestCase, typ_path: Path, pdf_
     test.assertNotIn("warning:", proc.stderr.lower(), msg=f"Unexpected typst warning:\n{proc.stderr}")
     test.assertNotIn("error:", proc.stderr.lower(), msg=f"Unexpected typst error:\n{proc.stderr}")
     test.assertTrue(pdf_path.is_file() and pdf_path.stat().st_size > 1000, msg="Generated PDF is missing or empty")
+
+
+def _read_xlsx_workbook(test: unittest.TestCase, xlsx_path: Path) -> dict[str, list[list[str]]]:
+    """Validate OOXML ZIP structure, XML well-formedness, sheet names, and return cell grids."""
+    test.assertTrue(xlsx_path.is_file() and xlsx_path.stat().st_size > 1000)
+    test.assertTrue(zipfile.is_zipfile(xlsx_path), f"{xlsx_path} is not a valid ZIP/OOXML file")
+
+    with zipfile.ZipFile(xlsx_path, "r") as zf:
+        names = set(zf.namelist())
+        missing = REQUIRED_OOXML_PARTS - names
+        test.assertFalse(missing, f"Missing required OOXML parts: {missing}")
+
+        parsed: dict[str, ET.Element] = {}
+        for part in REQUIRED_OOXML_PARTS:
+            raw = zf.read(part)
+            test.assertNotIn(b"ns0:", raw, f"Unexpected ns0 prefix in {part}")
+            parsed[part] = ET.fromstring(raw)
+
+        wb_root = parsed["xl/workbook.xml"]
+        sheet_els = wb_root.findall(f".//{_SS_NS}sheet")
+        sheet_names = [el.attrib["name"] for el in sheet_els]
+        test.assertEqual(sheet_names, OFFICIAL_XLSX_SHEET_NAMES)
+
+        # Verify styles contain required fills and freeze pane exists on every worksheet
+        styles_root = parsed["xl/styles.xml"]
+        fills = styles_root.findall(f".//{_SS_NS}fills/{_SS_NS}fill")
+        test.assertGreaterEqual(len(fills), 3)
+
+        result: dict[str, list[list[str]]] = {}
+        for idx, name in enumerate(sheet_names, start=1):
+            ws = parsed[f"xl/worksheets/sheet{idx}.xml"]
+            pane = ws.find(f".//{_SS_NS}pane")
+            test.assertIsNotNone(pane, f"Missing freeze pane on sheet {name}")
+            test.assertEqual(pane.attrib.get("ySplit"), "1")
+            test.assertEqual(pane.attrib.get("state"), "frozen")
+            test.assertIsNotNone(ws.find(f"{_SS_NS}autoFilter"), f"Missing autoFilter on sheet {name}")
+
+            rows: list[list[str]] = []
+            for row_el in ws.findall(f"{_SS_NS}sheetData/{_SS_NS}row"):
+                cells: list[str] = []
+                for c_el in row_el.findall(f"{_SS_NS}c"):
+                    t_el = c_el.find(f"{_SS_NS}is/{_SS_NS}t")
+                    cells.append("" if t_el is None or t_el.text is None else t_el.text)
+                rows.append(cells)
+            result[name] = rows
+        return result
 
 
 class TestRenderTables(unittest.TestCase):
@@ -345,6 +409,83 @@ class TestRenderTables(unittest.TestCase):
             self.assertIn("CHECK (Balance >= 0)", md_txt)
             self.assertIn("DEFAULT 0", md_txt)
             _assert_typst_compiles_cleanly(self, out_custom / "schema_tables.typ", out_custom / "custom.pdf")
+
+    def test_valid_project_xlsx_and_all_formats(self) -> None:
+        dd_path = VALID_DIR / "dd.json"
+        rel_path = VALID_DIR / "relations.json"
+        dd = json.loads(dd_path.read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx_dir = Path(tmp) / "xlsx_only"
+            p_xlsx = _run_cli(["--dd", str(dd_path), "--format", "xlsx", "--out-dir", str(xlsx_dir)])
+            self.assertEqual(p_xlsx.returncode, 0, msg=p_xlsx.stderr + p_xlsx.stdout)
+            self.assertTrue((xlsx_dir / "dd_tables.xlsx").is_file())
+            self.assertFalse((xlsx_dir / "dd_tables.md").exists())
+            self.assertFalse((xlsx_dir / "dd_tables.typ").exists())
+
+            sheets = _read_xlsx_workbook(self, xlsx_dir / "dd_tables.xlsx")
+            self.assertEqual(sheets["数据项"][0], OFFICIAL_XLSX_DI_HEADERS)
+            self.assertEqual(len(sheets["数据项"]) - 1, len(dd["data_items"]))
+            self.assertEqual(len(sheets["数据结构"]) - 1, len(dd["data_structures"]))
+            self.assertEqual(len(sheets["数据流"]) - 1, len(dd["data_flows"]))
+            self.assertEqual(len(sheets["数据存储"]) - 1, len(dd["data_stores"]))
+            self.assertEqual(len(sheets["数据处理"]) - 1, len(dd["processes"]))
+
+            di_by_id = {r[0]: r for r in sheets["数据项"][1:]}
+            self.assertEqual(di_by_id["DI-1"][6], "非空、唯一")
+            self.assertEqual(di_by_id["DI-7"][6], "关系：Qty*UnitPrice")
+
+            # Verify --format xlsx without --dd fails cleanly
+            p_err = _run_cli(["--relations", str(rel_path), "--format", "xlsx", "--out-dir", str(xlsx_dir)])
+            self.assertNotEqual(p_err.returncode, 0)
+
+            # Verify --format all emits Typst + MD + XLSX together
+            all_dir = Path(tmp) / "all_out"
+            p_all = _run_cli(
+                [
+                    "--dd", str(dd_path),
+                    "--relations", str(rel_path),
+                    "--format", "all",
+                    "--out-dir", str(all_dir),
+                ]
+            )
+            self.assertEqual(p_all.returncode, 0, msg=p_all.stderr + p_all.stdout)
+            for fname in ("dd_tables.md", "dd_tables.typ", "dd_tables.xlsx", "schema_tables.md", "schema_tables.typ"):
+                self.assertTrue((all_dir / fname).is_file(), f"Missing {fname} for --format all")
+            _read_xlsx_workbook(self, all_dir / "dd_tables.xlsx")
+
+    def test_stress_60_di_xlsx_xml_escaping_and_constraints(self) -> None:
+        stress_dd = _build_stress_dd(60)
+        # Inject tricky XML chars (&, <, >, ", ', newlines, illegal ctrl char, Chinese) and explicit constraints
+        stress_dd["data_items"][0]["meaning"] = "供应商 & \"客户\" <tag> '单引号'\n第二行说明\x07"
+        stress_dd["data_items"][0]["constraints"] = "主键; 唯一"
+        stress_dd["data_items"][1]["nullable"] = False
+        stress_dd["data_items"][1]["unique"] = True
+        stress_dd["data_items"][2]["约束规则"] = ["非空", "FK -> Parent(ID)"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dd_path = tmp_path / "stress_xml_dd.json"
+            dd_path.write_text(json.dumps(stress_dd, ensure_ascii=False, indent=2), encoding="utf-8")
+            out_dir = tmp_path / "out"
+
+            proc = _run_cli(["--dd", str(dd_path), "--format", "xlsx", "--expand-refs", "--out-dir", str(out_dir)])
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+
+            sheets = _read_xlsx_workbook(self, out_dir / "dd_tables.xlsx")
+            di_rows = sheets["数据项"][1:]
+            self.assertEqual(len(di_rows), 60)
+            self.assertEqual(di_rows[0][0], "DI-1")
+            self.assertEqual(di_rows[0][2], "供应商 & \"客户\" <tag> '单引号'\n第二行说明")
+            self.assertIn("主键; 唯一", di_rows[0][6])
+            self.assertIn("非空", di_rows[1][6])
+            self.assertIn("唯一", di_rows[1][6])
+            self.assertIn("FK -> Parent(ID)", di_rows[2][6])
+            for i in range(1, 61):
+                self.assertEqual(di_rows[i - 1][0], f"DI-{i}")
+            # Verify --expand-refs propagated into data_flows composition column
+            self.assertIn("DS-1（Stress_Header）", sheets["数据流"][1][5])
+            self.assertIn("包含 <a&b> 与 $金额 的流量测试\n第二行说明", sheets["数据流"][1][2])
 
 
 if __name__ == "__main__":
