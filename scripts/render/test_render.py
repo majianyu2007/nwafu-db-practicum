@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Self-test suite for the NWAFU SSOT Table Renderer (`scripts/render/render_tables.py`).
+
+Tests:
+  1. Rendering `scripts/qa/examples/valid_project/dd.json` + `relations.json` (both `.md` and `.typ`)
+  2. Verifying 100% row/ID preservation across all 5 official DD tables and all relation tables
+  3. Verifying official Chinese column headers in both Markdown and Typst outputs
+  4. Stress fixture with 60 `DI-n` rows + tricky special characters (`_`, `<`, `>`, `$`, `|`, `#`, `*`, `~`, `@`, `//`, `[`, `]`, `` ` ``, `\\`, Chinese)
+  5. Wrapping generated `.typ` fragments into a temp Typst wrapper document AND compiling with `--standalone-typst`
+     via live `typst compile` -> exit 0, 0 errors, 0 warnings (cleaning up all temp files)
+  6. Checking 2NF / 3NF / BCNF conformance summary rendering against `invalid_rel_2nf.json` and `invalid_rel_3nf.json`
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+RENDER_DIR = Path(__file__).resolve().parent
+CLI = RENDER_DIR / "render_tables.py"
+QA_EXAMPLES = RENDER_DIR.parent / "qa" / "examples"
+VALID_DIR = QA_EXAMPLES / "valid_project"
+
+OFFICIAL_DD_HEADERS = [
+    "数据项编号", "数据项名", "数据项含义", "与其它数据项关系", "类型", "长度", "取值范围",
+    "数据结构编号", "数据结构名", "数据结构含义", "组成",
+    "数据流编号", "数据流名称", "简述", "数据流来源", "数据流去向", "数据流组成", "数据流量", "高峰流量",
+    "处理逻辑编号", "处理逻辑名称", "输入的数据流", "处理", "输出的数据流", "处理频率",
+    "数据存储编号", "数据存储名称", "数据存储组成", "相关联的处理",
+]
+
+TYPST_WRAPPER_TEMPLATE = """\
+#let platform = sys.inputs.at("platform", default: "macos")
+#let fonts = (
+  macos: (
+    serif: ((name: "Times New Roman", covers: "latin-in-cjk"), "Songti SC", "STSong"),
+    sans: ((name: "Times New Roman", covers: "latin-in-cjk"), "PingFang SC", "Heiti SC"),
+    mono: ("Menlo", "DejaVu Sans Mono", "PingFang SC"),
+  ),
+  linux: (
+    serif: ((name: "Liberation Serif", covers: "latin-in-cjk"), "Noto Serif CJK SC"),
+    sans: ((name: "Liberation Sans", covers: "latin-in-cjk"), "Noto Sans CJK SC"),
+    mono: ("DejaVu Sans Mono", "Noto Sans CJK SC"),
+  ),
+).at(platform, default: (
+  serif: ((name: "Times New Roman", covers: "latin-in-cjk"), "Songti SC", "STSong"),
+  sans: ((name: "Times New Roman", covers: "latin-in-cjk"), "PingFang SC", "Heiti SC"),
+  mono: ("Menlo", "DejaVu Sans Mono", "PingFang SC"),
+))
+
+#set page(paper: "a4", margin: (top: 2.2cm, bottom: 2.2cm, left: 2.0cm, right: 2.0cm))
+#set text(font: fonts.serif, size: 10.5pt, lang: "zh", region: "cn", cjk-latin-spacing: auto)
+#set par(first-line-indent: (amount: 2em, all: true), justify: true)
+#show raw: set text(font: fonts.mono, size: 0.92em, ligatures: false)
+
+= SSOT 表格集成编译测试
+
+#include "dd_tables.typ"
+#include "schema_tables.typ"
+"""
+
+
+def _build_stress_dd(count: int = 60) -> dict:
+    tricky_samples = [
+        ("col_alpha_01", "含下划线_字段名", "a_b * c_d", "VARCHAR2", 64, "len>=1 && len<=64"),
+        ("price$usd", "金额$符号与|竖线", "qty*unit$price | net", "NUMBER", "12,2", ">=0 && <999999"),
+        ("tag<xml>", "尖括号<tag>与[方括号]", "a->b | c<=d", "VARCHAR2", 128, "非空|唯一"),
+        ("expr#hash", "井号#波浪~艾特@", "http://example.com/a/*b*/c", "VARCHAR2", 255, "不含\\反斜杠"),
+        ("tick`name", "反引号`与中文全角（括号）", "A\\B + C = D", "VARCHAR2", 80, "=固定值"),
+        ("minus-lead", "-前缀短横线与+加号", "+10 | -5", "NUMBER", 10, "-100<=x<=100"),
+    ]
+    data_items = []
+    for i in range(1, count + 1):
+        base_name, base_meaning, base_rel, dtype, length, rng = tricky_samples[(i - 1) % len(tricky_samples)]
+        data_items.append(
+            {
+                "id": f"DI-{i}",
+                "name": f"{base_name}_{i}",
+                "meaning": f"第{i}项：{base_meaning}",
+                "relation": base_rel,
+                "type": dtype,
+                "length": length,
+                "range": rng,
+            }
+        )
+    return {
+        "data_items": data_items,
+        "data_structures": [
+            {"id": "DS-1", "name": "Stress_Header", "meaning": "压力测试头 <A|B>", "composition": ["DI-1", "DI-2", "DI-3"]},
+            {"id": "DS-2", "name": "Stress$Body", "meaning": "含#号与*号结构", "composition": ["DI-4", "DI-5", "DI-60"]},
+        ],
+        "data_flows": [
+            {
+                "id": "F1",
+                "name": "入库|出库单",
+                "description": "包含 <a&b> 与 $金额 的流量测试\n第二行说明",
+                "source": "E1",
+                "target": "P1.1",
+                "composition": ["DS-1", "DS-2"],
+                "volume": "100次/日",
+                "peak_volume": "500次/日",
+            },
+            {
+                "id": "F2",
+                "name": "结果报表_v2",
+                "description": "校验规则 >=0 且 <=100% | http://local/report",
+                "source": "P1.1",
+                "target": "S1",
+                "composition": ["DI-1", "DI-60"],
+                "volume": "50次/日",
+                "peak_volume": "200次/日",
+            },
+        ],
+        "processes": [
+            {
+                "id": "P1.1",
+                "name": "压力_校验#1",
+                "description": "执行表达式 a<b && c>d | e~f",
+                "inputs": ["F1"],
+                "logic": "1. 解析[字段]\n2. 计算 qty*price$10\n3. 写入存储S1",
+                "outputs": ["F2"],
+                "frequency": "100次/日",
+            }
+        ],
+        "data_stores": [
+            {
+                "id": "S1",
+                "name": "压力账目_表",
+                "description": "存储含 # / $ / < / > / | 的汇总数据",
+                "composition": ["DS-1", "DS-2"],
+                "related_processes": ["P1.1"],
+            }
+        ],
+    }
+
+
+def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(CLI), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _assert_typst_compiles_cleanly(test: unittest.TestCase, typ_path: Path, pdf_path: Path) -> None:
+    if shutil.which("typst") is None:
+        test.skipTest("typst CLI not available on PATH")
+    proc = subprocess.run(
+        ["typst", "compile", str(typ_path), str(pdf_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    test.assertEqual(proc.returncode, 0, msg=f"typst compile failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+    test.assertNotIn("warning:", proc.stderr.lower(), msg=f"Unexpected typst warning:\n{proc.stderr}")
+    test.assertNotIn("error:", proc.stderr.lower(), msg=f"Unexpected typst error:\n{proc.stderr}")
+    test.assertTrue(pdf_path.is_file() and pdf_path.stat().st_size > 1000, msg="Generated PDF is missing or empty")
+
+
+class TestRenderTables(unittest.TestCase):
+    def test_valid_project_both_formats_and_typst_compile(self) -> None:
+        dd_path = VALID_DIR / "dd.json"
+        rel_path = VALID_DIR / "relations.json"
+        dd = json.loads(dd_path.read_text(encoding="utf-8"))
+        rels = json.loads(rel_path.read_text(encoding="utf-8"))["relations"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            proc = _run_cli(
+                [
+                    "--dd", str(dd_path),
+                    "--relations", str(rel_path),
+                    "--format", "both",
+                    "--out-dir", str(out_dir),
+                ]
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+
+            dd_md = (out_dir / "dd_tables.md").read_text(encoding="utf-8")
+            dd_typ = (out_dir / "dd_tables.typ").read_text(encoding="utf-8")
+            rel_md = (out_dir / "schema_tables.md").read_text(encoding="utf-8")
+            rel_typ = (out_dir / "schema_tables.typ").read_text(encoding="utf-8")
+
+            for content in (dd_md, dd_typ, rel_md, rel_typ):
+                self.assertTrue(content.strip())
+
+            # Official Chinese headers present in both outputs
+            for hdr in OFFICIAL_DD_HEADERS:
+                self.assertIn(hdr, dd_md)
+                self.assertIn(hdr, dd_typ)
+
+            # 100% ID preservation across all 5 DD tables
+            for tbl_key in ("data_items", "data_structures", "data_flows", "processes", "data_stores"):
+                for row in dd[tbl_key]:
+                    self.assertIn(row["id"], dd_md)
+                    self.assertIn(row["id"], dd_typ)
+
+            # 100% relation & attribute preservation + DD-derived Oracle 19c type enrichment
+            for rel in rels:
+                self.assertIn(rel["name"], rel_md)
+                self.assertIn(rel["name"], rel_typ)
+                for attr in rel["attributes"]:
+                    self.assertIn(attr, rel_md)
+                    self.assertIn(attr, rel_typ)
+            self.assertIn("VARCHAR2(8)", rel_md)
+            self.assertIn("VARCHAR2(8)", rel_typ)
+            self.assertNotIn("FK → Supplier(SupNo)、NOT NULL、UNIQUE", rel_md)
+            self.assertIn("BCNF", rel_md)
+            self.assertIn("BCNF", rel_typ)
+            self.assertIn("table.header(repeat: true", dd_typ)
+            self.assertIn("breakable: true", dd_typ)
+
+            # Verify live Typst compilation via wrapper `#include`
+            wrapper = out_dir / "wrapper.typ"
+            wrapper.write_text(TYPST_WRAPPER_TEMPLATE, encoding="utf-8")
+            _assert_typst_compiles_cleanly(self, wrapper, out_dir / "wrapper.pdf")
+
+    def test_valid_project_standalone_typst_compiles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "standalone"
+            proc = _run_cli(
+                [
+                    "--dd", str(VALID_DIR / "dd.json"),
+                    "--relations", str(VALID_DIR / "relations.json"),
+                    "--format", "typst",
+                    "--standalone-typst",
+                    "--out-dir", str(out_dir),
+                ]
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            self.assertFalse((out_dir / "dd_tables.md").exists())
+            self.assertFalse((out_dir / "schema_tables.md").exists())
+            _assert_typst_compiles_cleanly(self, out_dir / "dd_tables.typ", out_dir / "dd.pdf")
+            _assert_typst_compiles_cleanly(self, out_dir / "schema_tables.typ", out_dir / "schema.pdf")
+
+    def test_stress_60_di_items_special_chars_and_multipage_compile(self) -> None:
+        stress_dd = _build_stress_dd(60)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dd_path = tmp_path / "stress_dd.json"
+            dd_path.write_text(json.dumps(stress_dd, ensure_ascii=False, indent=2), encoding="utf-8")
+            out_dir = tmp_path / "out"
+
+            proc = _run_cli(
+                [
+                    "--dd", str(dd_path),
+                    "--format", "both",
+                    "--expand-refs",
+                    "--out-dir", str(out_dir),
+                ]
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+
+            dd_md = (out_dir / "dd_tables.md").read_text(encoding="utf-8")
+            dd_typ = (out_dir / "dd_tables.typ").read_text(encoding="utf-8")
+
+            # Verify all 60 DI IDs exist in both MD and Typst
+            for i in range(1, 61):
+                self.assertIn(f"DI-{i}", dd_md)
+                self.assertIn(f"DI-{i}", dd_typ)
+
+            # Verify Markdown pipe escaping (no unescaped `|` inside cell contents like `非空|唯一`)
+            self.assertIn(r"非空\|唯一", dd_md)
+            self.assertIn(r"入库\|出库单", dd_md)
+            self.assertIn("<br>", dd_md)
+
+            # Verify Typst escaping of tricky characters
+            self.assertIn(r"\$", dd_typ)
+            self.assertIn(r"\#", dd_typ)
+            self.assertIn(r"\<", dd_typ)
+            self.assertIn(r"\>", dd_typ)
+            self.assertIn(r"\_", dd_typ)
+            self.assertIn(r"\~", dd_typ)
+            self.assertIn(r"\@", dd_typ)
+            self.assertIn("#linebreak()", dd_typ)
+
+            # Verify wrapper compile produces a clean multi-page PDF with 0 warnings
+            wrapper = out_dir / "stress_wrapper.typ"
+            wrapper.write_text(
+                TYPST_WRAPPER_TEMPLATE.replace('#include "schema_tables.typ"\n', ""),
+                encoding="utf-8",
+            )
+            pdf_path = out_dir / "stress.pdf"
+            _assert_typst_compiles_cleanly(self, wrapper, pdf_path)
+
+            if shutil.which("pdfinfo"):
+                info = subprocess.run(
+                    ["pdfinfo", str(pdf_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if info.returncode == 0:
+                    for line in info.stdout.splitlines():
+                        if line.startswith("Pages:"):
+                            pages = int(line.split(":", 1)[1].strip())
+                            self.assertGreaterEqual(pages, 2, msg=f"Expected 60-row DI table to span >=2 pages, got {pages}")
+
+    def test_nf_violations_and_column_specs_rendered(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_2nf = Path(tmp) / "nf2"
+            out_3nf = Path(tmp) / "nf3"
+            out_custom = Path(tmp) / "custom"
+
+            p2 = _run_cli(["--relations", str(QA_EXAMPLES / "invalid_rel_2nf.json"), "--format", "both", "--out-dir", str(out_2nf)])
+            self.assertEqual(p2.returncode, 0, msg=p2.stderr + p2.stdout)
+            self.assertIn("1NF", (out_2nf / "schema_tables.md").read_text(encoding="utf-8"))
+            self.assertIn("违反 2NF", (out_2nf / "schema_tables.typ").read_text(encoding="utf-8"))
+
+            p3 = _run_cli(["--relations", str(QA_EXAMPLES / "invalid_rel_3nf.json"), "--format", "both", "--out-dir", str(out_3nf)])
+            self.assertEqual(p3.returncode, 0, msg=p3.stderr + p3.stdout)
+            self.assertIn("2NF", (out_3nf / "schema_tables.md").read_text(encoding="utf-8"))
+            self.assertIn("违反 3NF", (out_3nf / "schema_tables.typ").read_text(encoding="utf-8"))
+
+            custom_rel = {
+                "relations": [
+                    {
+                        "name": "Account",
+                        "description": "账户信息表",
+                        "attributes": ["AcctNo", "Owner", "Balance"],
+                        "primary_key": ["AcctNo"],
+                        "unique_keys": [["Owner"]],
+                        "column_specs": {
+                            "AcctNo": {"type": "CHAR", "length": 12, "description": "账户编号"},
+                            "Owner": {"type": "VARCHAR2", "length": 60, "nullable": False, "description": "户主_姓名"},
+                            "Balance": {"type": "NUMBER", "length": "14,2", "default": "0", "check": "Balance >= 0", "description": "余额($)"},
+                        },
+                        "functional_dependencies": [{"lhs": ["AcctNo"], "rhs": ["Owner", "Balance"]}, {"lhs": ["Owner"], "rhs": ["AcctNo"]}],
+                    }
+                ]
+            }
+            rel_file = Path(tmp) / "custom_rel.json"
+            rel_file.write_text(json.dumps(custom_rel, ensure_ascii=False), encoding="utf-8")
+            pc = _run_cli(["--relations", str(rel_file), "--format", "both", "--standalone-typst", "--out-dir", str(out_custom)])
+            self.assertEqual(pc.returncode, 0, msg=pc.stderr + pc.stdout)
+            md_txt = (out_custom / "schema_tables.md").read_text(encoding="utf-8")
+            self.assertIn("CHAR(12)", md_txt)
+            self.assertIn("NUMBER(14,2)", md_txt)
+            self.assertIn("CHECK (Balance >= 0)", md_txt)
+            self.assertIn("DEFAULT 0", md_txt)
+            _assert_typst_compiles_cleanly(self, out_custom / "schema_tables.typ", out_custom / "custom.pdf")
+
+
+if __name__ == "__main__":
+    unittest.main()

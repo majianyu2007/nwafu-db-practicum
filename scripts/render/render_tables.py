@@ -1,0 +1,1121 @@
+#!/usr/bin/env python3
+"""SSOT Table Renderer for NWAFU Database Practicum (Typst & Markdown).
+
+Pure Python 3 stdlib CLI that renders QA-verified JSON specifications
+(`dd.json` and `relations.json`) directly into:
+  - Academic three-line Typst tables (`.typ`), breakable with repeating headers
+  - Clean, aligned GitHub-Flavored Markdown tables (`.md`)
+
+Zero-drift SSOT:
+  - Reuses the exact 5 official NWAFU Data Dictionary schemas & column headers
+    from `references/official-docs/requirements-analysis-guide.md` and `scripts/qa/`.
+  - Reuses Armstrong attribute-closure 2NF/3NF/BCNF verification from
+    `scripts/qa/schema_checker.py` directly when rendering schema summaries.
+  - Cross-references `dd.json` `data_items` (when `--dd` is provided) to enrich
+    physical column Oracle 19c datatypes and descriptions without guessing.
+
+Usage:
+  python3 scripts/render/render_tables.py --dd dd.json --relations relations.json --format both --out-dir out/
+  python3 scripts/render/render_tables.py --dd dd.json --format typst --standalone-typst --out-dir out/
+  python3 scripts/render/render_tables.py --relations relations.json --format md --out-dir out/
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+QA_DIR = SCRIPT_DIR.parent / "qa"
+if str(QA_DIR) not in sys.path:
+    sys.path.insert(0, str(QA_DIR))
+
+from schema_checker import RelationReport, check_er_and_relations  # noqa: E402
+
+# ---------------------------------------------------------------------------
+# Official NWAFU 5-table Data Dictionary specifications
+# (aligned with references/official-docs/requirements-analysis-guide.md)
+# ---------------------------------------------------------------------------
+
+DD_TABLE_DEFS: list[dict[str, Any]] = [
+    {
+        "key": "data_items",
+        "title": "数据项（DI-n）数据字典",
+        "label": "tbl-dd-data-items",
+        "md_heading": "数据项表（DI-n）",
+        "headers": [
+            "数据项编号",
+            "数据项名",
+            "数据项含义",
+            "与其它数据项关系",
+            "类型",
+            "长度",
+            "取值范围",
+        ],
+        "fields": ["id", "name", "meaning", "relation", "type", "length", "range"],
+        "code_fields": {"id", "name", "type"},
+        "typst_columns": ("0.95fr", "1.15fr", "1.45fr", "1.35fr", "1.0fr", "0.65fr", "1.2fr"),
+        "typst_align": ("center", "left", "left", "left", "center", "center", "left"),
+        "md_align": ("center", "left", "left", "left", "center", "center", "left"),
+    },
+    {
+        "key": "data_structures",
+        "title": "数据结构（DS-n）数据字典",
+        "label": "tbl-dd-data-structures",
+        "md_heading": "数据结构表（DS-n）",
+        "headers": ["数据结构编号", "数据结构名", "数据结构含义", "组成"],
+        "fields": ["id", "name", "meaning", "composition"],
+        "code_fields": {"id", "name"},
+        "typst_columns": ("1.0fr", "1.3fr", "1.8fr", "2.6fr"),
+        "typst_align": ("center", "left", "left", "left"),
+        "md_align": ("center", "left", "left", "left"),
+    },
+    {
+        "key": "data_flows",
+        "title": "数据流（Fn）数据字典",
+        "label": "tbl-dd-data-flows",
+        "md_heading": "数据流表（Fn）",
+        "headers": [
+            "数据流编号",
+            "数据流名称",
+            "简述",
+            "数据流来源",
+            "数据流去向",
+            "数据流组成",
+            "数据流量",
+            "高峰流量",
+        ],
+        "fields": [
+            "id",
+            "name",
+            "description",
+            "source",
+            "target",
+            "composition",
+            "volume",
+            "peak_volume",
+        ],
+        "code_fields": {"id", "source", "target"},
+        "typst_columns": ("0.72fr", "1.05fr", "1.45fr", "0.75fr", "0.75fr", "1.45fr", "0.82fr", "0.82fr"),
+        "typst_align": ("center", "left", "left", "center", "center", "left", "center", "center"),
+        "md_align": ("center", "left", "left", "center", "center", "left", "center", "center"),
+    },
+    {
+        "key": "processes",
+        "title": "处理逻辑（Pn.m）数据字典",
+        "label": "tbl-dd-processes",
+        "md_heading": "处理逻辑表（Pn.m，仅限最底层基本处理）",
+        "headers": [
+            "处理逻辑编号",
+            "处理逻辑名称",
+            "简述",
+            "输入的数据流",
+            "处理",
+            "输出的数据流",
+            "处理频率",
+        ],
+        "fields": ["id", "name", "description", "inputs", "logic", "outputs", "frequency"],
+        "code_fields": {"id"},
+        "typst_columns": ("0.85fr", "1.05fr", "1.35fr", "0.9fr", "1.75fr", "0.9fr", "0.85fr"),
+        "typst_align": ("center", "left", "left", "center", "left", "center", "center"),
+        "md_align": ("center", "left", "left", "center", "left", "center", "center"),
+    },
+    {
+        "key": "data_stores",
+        "title": "数据存储（Sn）数据字典",
+        "label": "tbl-dd-data-stores",
+        "md_heading": "数据存储表（Sn）",
+        "headers": [
+            "数据存储编号",
+            "数据存储名称",
+            "简述",
+            "数据存储组成",
+            "相关联的处理",
+        ],
+        "fields": ["id", "name", "description", "composition", "related_processes"],
+        "code_fields": {"id"},
+        "typst_columns": ("0.85fr", "1.1fr", "1.7fr", "1.85fr", "1.4fr"),
+        "typst_align": ("center", "left", "left", "left", "left"),
+        "md_align": ("center", "left", "left", "left", "left"),
+    },
+]
+
+# ---------------------------------------------------------------------------
+# Escaping & formatting helpers
+# ---------------------------------------------------------------------------
+
+_TYPST_ESCAPE_TABLE = str.maketrans(
+    {
+        "\\": "\\\\",
+        "#": "\\#",
+        "$": "\\$",
+        "<": "\\<",
+        ">": "\\>",
+        "*": "\\*",
+        "_": "\\_",
+        "~": "\\~",
+        "@": "\\@",
+        "[": "\\[",
+        "]": "\\]",
+        "`": "\\`",
+    }
+)
+
+_LINE_START_MARKUP_RE = re.compile(r"^([=+\-])")
+_LABEL_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _clean_text(val: Any, *, empty: str = "—") -> str:
+    if val is None:
+        return empty
+    if isinstance(val, bool):
+        return "是" if val else "否"
+    s = str(val).strip()
+    return s if s else empty
+
+
+def escape_typst_markup(text: Any) -> str:
+    """Escape arbitrary text for safe use inside Typst content brackets `[...]`."""
+    raw = str(text)
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    lines = raw.split("\n")
+    escaped_lines: list[str] = []
+    for line in lines:
+        esc = line.translate(_TYPST_ESCAPE_TABLE)
+        # Prevent `//` inside text from opening a Typst line comment.
+        esc = esc.replace("//", "\\/\\/")
+        # Prevent leading `=`, `+`, `-` from triggering heading/list syntax in table cells.
+        esc = _LINE_START_MARKUP_RE.sub(r"\\\1", esc)
+        escaped_lines.append(esc)
+    return " #linebreak() ".join(escaped_lines)
+
+
+def escape_typst_string(text: Any) -> str:
+    """Escape arbitrary text for safe use inside a Typst double-quoted string literal."""
+    s = str(text).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def typst_code_inline(text: Any) -> str:
+    """Render an inline monospace token safely via `#raw(...)`."""
+    s = _clean_text(text)
+    if s == "—":
+        return "[—]"
+    return f'[#raw("{escape_typst_string(s)}")]'
+
+
+def typst_content_cell(text: Any) -> str:
+    s = _clean_text(text)
+    return f"[{escape_typst_markup(s)}]"
+
+
+def escape_md_cell(text: Any) -> str:
+    """Escape text for safe inclusion inside a GFM table cell."""
+    s = _clean_text(text)
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = s.replace("|", "\\|")
+    s = s.replace("\n", "<br>")
+    return s
+
+
+def md_code_inline(text: Any) -> str:
+    """Render an inline code span in Markdown, choosing backtick fence length safely."""
+    s = _clean_text(text)
+    if s == "—":
+        return "—"
+    s = s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    s_escaped = s.replace("|", "\\|")
+    # Pick shortest backtick fence longer than any run inside `s`.
+    runs = re.findall(r"`+", s_escaped)
+    fence = "`" * (max((len(r) for r in runs), default=0) + 1)
+    if s_escaped.startswith("`") or s_escaped.endswith("`"):
+        return f"{fence} {s_escaped} {fence}"
+    return f"{fence}{s_escaped}{fence}"
+
+
+def _make_typst_label(prefix: str, name: str) -> str:
+    slug = _LABEL_SLUG_RE.sub("-", name.lower()).strip("-") or "item"
+    return f"{prefix}-{slug}"
+
+
+def _build_dd_ref_index(dd: dict[str, Any] | None) -> dict[str, str]:
+    """Map DI/DS/F/P/S IDs to their display names for optional `--expand-refs`."""
+    idx: dict[str, str] = {}
+    if not dd:
+        return idx
+    for key in ("data_items", "data_structures", "data_flows", "processes", "data_stores"):
+        for row in dd.get(key, []) or []:
+            if isinstance(row, dict) and row.get("id") and row.get("name"):
+                idx[str(row["id"]).strip()] = str(row["name"]).strip()
+    return idx
+
+
+def _build_di_by_name(dd: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Map normalized lowercase DI names to `data_items` rows for schema enrichment."""
+    result: dict[str, dict[str, Any]] = {}
+    if not dd:
+        return result
+    for row in dd.get("data_items", []) or []:
+        if isinstance(row, dict) and row.get("name"):
+            result[str(row["name"]).strip().lower()] = row
+    return result
+
+
+def _format_list_value(
+    val: Any,
+    *,
+    ref_index: dict[str, str],
+    expand_refs: bool,
+) -> str:
+    if isinstance(val, list):
+        items: list[str] = []
+        for elem in val:
+            tok = str(elem).strip()
+            if not tok:
+                continue
+            if expand_refs and tok in ref_index:
+                items.append(f"{tok}（{ref_index[tok]}）")
+            else:
+                items.append(tok)
+        return "、".join(items) if items else "—"
+    return _clean_text(val)
+
+
+def _format_oracle_type(dtype: Any, length: Any) -> str:
+    t = _clean_text(dtype, empty="")
+    if not t or t in ("—", "-"):
+        return "—"
+    if "(" in t:
+        return t
+    ln = _clean_text(length, empty="")
+    if not ln or ln in ("—", "-"):
+        return t
+    return f"{t}({ln})"
+
+
+# ---------------------------------------------------------------------------
+# Markdown table rendering
+# ---------------------------------------------------------------------------
+
+
+def _md_align_sep(align: str) -> str:
+    if align == "center":
+        return ":---:"
+    if align == "right":
+        return "---:"
+    return "---"
+
+
+def render_md_table(
+    headers: list[str],
+    rows: list[list[str]],
+    aligns: tuple[str, ...] | None = None,
+) -> str:
+    """Render a clean, visually aligned GFM Markdown table."""
+    ncols = len(headers)
+    eff_aligns = aligns if aligns and len(aligns) == ncols else tuple("left" for _ in range(ncols))
+    sep_row = [_md_align_sep(a) for a in eff_aligns]
+    lines = [
+        "| " + " | ".join(escape_md_cell(h) for h in headers) + " |",
+        "| " + " | ".join(sep_row) + " |",
+    ]
+    for r in rows:
+        lines.append("| " + " | ".join(r) + " |")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Typst table rendering helpers & standalone wrapper
+# ---------------------------------------------------------------------------
+
+TYPST_HELPER_BLOCK = """\
+#let _ssot-three-line-table(
+  columns: auto,
+  align: left + horizon,
+  text-size: 8.5pt,
+  inset-x: 4.5pt,
+  inset-y: 4pt,
+  header: (),
+  ..rows,
+) = {
+  let cells = rows.pos().map(r => if type(r) == array { r } else { (r,) }).flatten()
+  set par(first-line-indent: 0pt, justify: false, leading: 0.55em)
+  set text(size: text-size)
+  table(
+    columns: columns,
+    align: align,
+    inset: (x: inset-x, y: inset-y),
+    stroke: none,
+    table.hline(stroke: 1.2pt),
+    table.header(repeat: true, ..header.map(h => strong(h))),
+    table.hline(stroke: 0.6pt),
+    ..cells,
+    table.hline(stroke: 1.2pt),
+  )
+}
+#show figure.where(kind: table): set block(breakable: true)
+#show figure.where(kind: table): set figure(supplement: [表])
+#show figure.where(kind: table): set figure.caption(position: top)
+#show raw: set text(ligatures: false)
+"""
+
+
+def _typst_standalone_preamble(title: str, default_platform: str) -> str:
+    """Emit a zero-dependency cross-platform Typst preamble matching starter.typ."""
+    return f"""\
+// Auto-generated standalone Typst document by scripts/render/render_tables.py
+// Cross-platform font presets (override with `--input platform=windows|linux|source-han`)
+#let _ssot-platform = sys.inputs.at("platform", default: "{escape_typst_string(default_platform)}")
+#let _ssot-font-presets = (
+  macos: (
+    serif: ((name: "Times New Roman", covers: "latin-in-cjk"), "Songti SC", "STSong"),
+    sans: ((name: "Times New Roman", covers: "latin-in-cjk"), "PingFang SC", "Heiti SC"),
+    mono: ("Menlo", "DejaVu Sans Mono", "PingFang SC"),
+  ),
+  windows: (
+    serif: ((name: "Times New Roman", covers: "latin-in-cjk"), "SimSun"),
+    sans: ((name: "Times New Roman", covers: "latin-in-cjk"), "Microsoft YaHei", "SimHei"),
+    mono: ("Consolas", "DejaVu Sans Mono", "Microsoft YaHei"),
+  ),
+  linux: (
+    serif: ((name: "Liberation Serif", covers: "latin-in-cjk"), "Noto Serif CJK SC"),
+    sans: ((name: "Liberation Sans", covers: "latin-in-cjk"), "Noto Sans CJK SC"),
+    mono: ("DejaVu Sans Mono", "Noto Sans CJK SC"),
+  ),
+  "source-han": (
+    serif: ((name: "Times New Roman", covers: "latin-in-cjk"), "Source Han Serif SC"),
+    sans: ((name: "Times New Roman", covers: "latin-in-cjk"), "Source Han Sans SC"),
+    mono: ("DejaVu Sans Mono", "Source Han Sans SC"),
+  ),
+)
+#let _ssot-fonts = _ssot-font-presets.at(_ssot-platform, default: _ssot-font-presets.macos)
+
+#set document(title: "{escape_typst_string(title)}")
+#set page(
+  paper: "a4",
+  margin: (top: 2.2cm, bottom: 2.2cm, left: 2.0cm, right: 2.0cm),
+  numbering: "1",
+  header: align(right, text(size: 8.5pt, fill: luma(110))[{escape_typst_markup(title)}]),
+  footer: context align(center, text(size: 8.5pt, fill: luma(110))[第 #counter(page).display("1") 页 / 共 #counter(page).final().first() 页]),
+)
+#set text(font: _ssot-fonts.serif, size: 10.5pt, lang: "zh", region: "cn", cjk-latin-spacing: auto)
+#set par(leading: 0.75em, spacing: 0.8em, justify: true, first-line-indent: 0pt)
+#show heading: it => {{
+  set par(first-line-indent: 0pt, justify: false)
+  set text(font: _ssot-fonts.sans, weight: "bold")
+  block(above: 1.0em, below: 0.55em, sticky: true, it)
+}}
+#show figure.caption: it => {{
+  set par(first-line-indent: 0pt, justify: false)
+  set text(font: _ssot-fonts.sans, size: 9.5pt, fill: luma(60))
+  [#strong[#it.supplement #context it.counter.display(it.numbering)] #h(0.4em) #it.body]
+}}
+#show raw: set text(font: _ssot-fonts.mono, size: 0.92em, ligatures: false)
+"""
+
+
+def _wrap_typst_figure_table(
+    *,
+    columns: tuple[str, ...],
+    aligns: tuple[str, ...],
+    headers: list[str],
+    rows: list[list[str]],
+    caption: str,
+    label: str,
+    text_size: str = "8.5pt",
+) -> str:
+    cols_expr = "(" + ", ".join(columns) + ")"
+    align_expr = "(" + ", ".join(f"{a} + horizon" for a in aligns) + ")"
+    hdr_expr = "(" + ", ".join(f"[{escape_typst_markup(h)}]" for h in headers) + ",)"
+    row_lines = []
+    for r in rows:
+        row_lines.append("    (" + ", ".join(r) + ",),")
+    rows_body = "\n".join(row_lines) if row_lines else f"    ({', '.join('[—]' for _ in headers)},),"
+    return (
+        "#figure(\n"
+        "  _ssot-three-line-table(\n"
+        f"    columns: {cols_expr},\n"
+        f"    align: {align_expr},\n"
+        f"    text-size: {text_size},\n"
+        f"    header: {hdr_expr},\n"
+        f"{rows_body}\n"
+        "  ),\n"
+        f"  caption: [{escape_typst_markup(caption)}],\n"
+        f") <{label}>\n"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Data Dictionary (5 official tables) renderers
+# ---------------------------------------------------------------------------
+
+
+def _dd_cell_value(row: dict[str, Any], field: str, ref_index: dict[str, str], expand_refs: bool) -> str:
+    val = row.get(field)
+    if isinstance(val, list):
+        return _format_list_value(val, ref_index=ref_index, expand_refs=expand_refs)
+    return _clean_text(val)
+
+
+def render_dd_markdown(dd: dict[str, Any], *, expand_refs: bool = False) -> str:
+    ref_index = _build_dd_ref_index(dd)
+    parts = [
+        "# 数据字典（五张官方标准二维表）",
+        "",
+        "> 由 `scripts/render/render_tables.py` 基于 SSOT `dd.json` 自动生成，请勿手工修改表格数据。",
+        "",
+    ]
+    for spec in DD_TABLE_DEFS:
+        raw_rows = dd.get(spec["key"], []) or []
+        parts.append(f"## {spec['md_heading']}")
+        parts.append("")
+        md_rows: list[list[str]] = []
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                continue
+            cells: list[str] = []
+            for field in spec["fields"]:
+                text = _dd_cell_value(row, field, ref_index, expand_refs)
+                if field in spec["code_fields"]:
+                    cells.append(md_code_inline(text))
+                else:
+                    cells.append(escape_md_cell(text))
+            md_rows.append(cells)
+        if not md_rows:
+            md_rows.append(["—" for _ in spec["fields"]])
+        parts.append(render_md_table(spec["headers"], md_rows, spec["md_align"]))
+        parts.append("")
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def render_dd_typst(
+    dd: dict[str, Any],
+    *,
+    standalone: bool = False,
+    platform: str = "macos",
+    expand_refs: bool = False,
+) -> str:
+    ref_index = _build_dd_ref_index(dd)
+    chunks: list[str] = []
+    if standalone:
+        chunks.append(_typst_standalone_preamble("数据字典（五张官方标准二维表）", platform))
+    else:
+        chunks.append(
+            "// Auto-generated includable Typst fragment by scripts/render/render_tables.py\n"
+            "// Labels: " + ", ".join(f"<{s['label']}>" for s in DD_TABLE_DEFS) + "\n"
+        )
+    chunks.append(TYPST_HELPER_BLOCK)
+
+    if standalone:
+        chunks.append("= 数据字典（五张官方标准二维表）\n")
+
+    for spec in DD_TABLE_DEFS:
+        raw_rows = dd.get(spec["key"], []) or []
+        typ_rows: list[list[str]] = []
+        for row in raw_rows:
+            if not isinstance(row, dict):
+                continue
+            cells: list[str] = []
+            for field in spec["fields"]:
+                text = _dd_cell_value(row, field, ref_index, expand_refs)
+                if field in spec["code_fields"]:
+                    cells.append(typst_code_inline(text))
+                else:
+                    cells.append(typst_content_cell(text))
+            typ_rows.append(cells)
+        text_size = "8pt" if spec["key"] == "data_flows" else "8.5pt"
+        chunks.append(
+            _wrap_typst_figure_table(
+                columns=spec["typst_columns"],
+                aligns=spec["typst_align"],
+                headers=spec["headers"],
+                rows=typ_rows,
+                caption=spec["title"],
+                label=spec["label"],
+                text_size=text_size,
+            )
+        )
+    return "\n".join(chunks).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Logical/Physical Schema & 3NF Summary renderers
+# ---------------------------------------------------------------------------
+
+
+def _extract_column_meta(rel: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Support optional `column_specs` (dict) or `columns` (list[dict]) in relations.json."""
+    meta: dict[str, dict[str, Any]] = {}
+    col_specs = rel.get("column_specs")
+    if isinstance(col_specs, dict):
+        for k, v in col_specs.items():
+            if isinstance(v, dict):
+                meta[str(k).strip()] = v
+    cols_list = rel.get("columns")
+    if isinstance(cols_list, list):
+        for item in cols_list:
+            if isinstance(item, dict) and item.get("name"):
+                meta[str(item["name"]).strip()] = item
+    return meta
+
+
+def _collect_fk_maps(rel: dict[str, Any]) -> tuple[set[str], dict[str, list[str]], list[str]]:
+    fk_cols: set[str] = set()
+    fk_by_col: dict[str, list[str]] = {}
+    fk_summaries: list[str] = []
+    for fk in rel.get("foreign_keys", []) or []:
+        if not isinstance(fk, dict):
+            continue
+        cols = [str(c).strip() for c in (fk.get("columns") or []) if str(c).strip()]
+        ref_tbl = str(fk.get("ref_table", "")).strip()
+        ref_cols = [str(c).strip() for c in (fk.get("ref_columns") or []) if str(c).strip()]
+        if not cols or not ref_tbl or not ref_cols:
+            continue
+        fk_desc = f"{', '.join(cols)} → {ref_tbl}({', '.join(ref_cols)})"
+        fk_summaries.append(fk_desc)
+        for col, ref_col in zip(cols, ref_cols):
+            fk_cols.add(col)
+            fk_by_col.setdefault(col, []).append(f"FK → {ref_tbl}({ref_col})")
+    return fk_cols, fk_by_col, fk_summaries
+
+
+def _collect_unique_maps(rel: dict[str, Any]) -> tuple[set[str], dict[str, list[str]]]:
+    single_uk: set[str] = set()
+    composite_uk_notes: dict[str, list[str]] = {}
+    for uk in rel.get("unique_keys", []) or []:
+        if not isinstance(uk, list):
+            continue
+        cols = [str(c).strip() for c in uk if str(c).strip()]
+        if len(cols) == 1:
+            single_uk.add(cols[0])
+        elif len(cols) > 1:
+            note = f"UK({', '.join(cols)})"
+            for c in cols:
+                composite_uk_notes.setdefault(c, []).append(note)
+    return single_uk, composite_uk_notes
+
+
+def _format_constraints_and_meta(
+    col: str,
+    rel: dict[str, Any],
+    *,
+    pk_set: set[str],
+    fk_by_col: dict[str, list[str]],
+    single_uk: set[str],
+    composite_uk_notes: dict[str, list[str]],
+    col_meta: dict[str, Any],
+    di_row: dict[str, Any] | None,
+) -> tuple[str, str, str]:
+    """Return `(oracle_type, constraints, description)` for a physical column."""
+    # Oracle 19c type: explicit column_specs > matching DD data_item > "—"
+    if col_meta.get("type") is not None:
+        oracle_type = _format_oracle_type(col_meta.get("type"), col_meta.get("length"))
+    elif di_row is not None:
+        oracle_type = _format_oracle_type(di_row.get("type"), di_row.get("length"))
+    else:
+        oracle_type = "—"
+
+    tokens: list[str] = []
+    if col in pk_set:
+        tokens.append("PK")
+    for fk_note in fk_by_col.get(col, []):
+        tokens.append(fk_note)
+    if col in single_uk:
+        tokens.append("UNIQUE")
+    for uk_note in composite_uk_notes.get(col, []):
+        tokens.append(uk_note)
+
+    if col_meta.get("nullable") is False or (col in pk_set and col_meta.get("nullable") is not True):
+        if "NOT NULL" not in tokens:
+            tokens.append("NOT NULL")
+
+    if col_meta.get("default") is not None and str(col_meta["default"]).strip() != "":
+        tokens.append(f"DEFAULT {str(col_meta['default']).strip()}")
+
+    if col_meta.get("check"):
+        chk = str(col_meta["check"]).strip()
+        tokens.append(chk if chk.upper().startswith("CHECK") else f"CHECK ({chk})")
+
+    extra_constraint = col_meta.get("constraint") or col_meta.get("constraints")
+    if extra_constraint:
+        if isinstance(extra_constraint, list):
+            tokens.extend(str(x).strip() for x in extra_constraint if str(x).strip())
+        elif str(extra_constraint).strip():
+            tokens.append(str(extra_constraint).strip())
+
+    # Append DD `range` constraint hint only when not already superseded by column_specs
+    if di_row is not None and not col_meta.get("check") and not extra_constraint:
+        rng = _clean_text(di_row.get("range"), empty="")
+        if rng and rng not in ("—", "-"):
+            if "非空" in rng and "NOT NULL" not in tokens:
+                tokens.append("NOT NULL")
+            if "唯一" in rng and "PK" not in tokens and "UNIQUE" not in tokens and col not in fk_by_col:
+                tokens.append("UNIQUE")
+            if re.search(r"[<>=]", rng):
+                tokens.append(f"CHECK ({rng})")
+
+    constraints = "、".join(dict.fromkeys(tokens)) if tokens else "—"
+
+    desc = (
+        col_meta.get("description")
+        or col_meta.get("meaning")
+        or col_meta.get("comment")
+        or (di_row.get("meaning") if di_row else None)
+    )
+    return oracle_type, constraints, _clean_text(desc)
+
+
+def _format_source_er(rel: dict[str, Any]) -> str:
+    src = rel.get("source_er")
+    if isinstance(src, str) and src.strip():
+        return src.strip()
+    if isinstance(src, list):
+        items = [str(s).strip() for s in src if str(s).strip()]
+        return ", ".join(items)
+    return ""
+
+
+def _format_fd_list(rel: dict[str, Any]) -> str:
+    fds = rel.get("functional_dependencies") or []
+    parts: list[str] = []
+    for fd in fds:
+        if not isinstance(fd, dict):
+            continue
+        lhs = [str(x).strip() for x in (fd.get("lhs") or []) if str(x).strip()]
+        rhs = [str(x).strip() for x in (fd.get("rhs") or []) if str(x).strip()]
+        if lhs and rhs:
+            parts.append("{" + ", ".join(lhs) + "} → {" + ", ".join(rhs) + "}")
+    return "；".join(parts) if parts else "—"
+
+
+def _format_nf_note(rep: RelationReport) -> str:
+    if rep.normal_form == "BCNF":
+        return "满足 BCNF（含 3NF），无部分依赖与传递依赖"
+    if rep.normal_form == "3NF":
+        detail = "；".join(rep.bcnf_notes)
+        return f"满足 3NF（非 BCNF：{detail}）" if detail else "满足 3NF（非 BCNF）"
+    if rep.normal_form == "2NF":
+        detail = "；".join(rep.transitive_deps)
+        return f"违反 3NF（传递依赖：{detail}）" if detail else "违反 3NF（存在传递依赖）"
+    if rep.normal_form == "1NF":
+        issues = rep.partial_deps + rep.transitive_deps
+        detail = "；".join(issues)
+        return f"违反 2NF（部分依赖：{detail}）" if detail else "违反 2NF（存在部分依赖）"
+    return "未声明有效函数依赖，跳过范式判定"
+
+
+def _format_candidate_keys(rep: RelationReport) -> str:
+    if not rep.candidate_keys:
+        return "—"
+    return "；".join("{" + ", ".join(ck) + "}" for ck in rep.candidate_keys)
+
+
+def _format_pk_display(pk: list[str]) -> str:
+    return "{" + ", ".join(pk) + "}" if pk else "—"
+
+
+def _analyze_relations(relations_path: Path) -> list[RelationReport]:
+    summary = check_er_and_relations(er_path=None, relations_path=relations_path)
+    return summary.relation_reports
+
+
+def render_relations_markdown(
+    raw_rel: dict[str, Any],
+    reports: list[RelationReport],
+    *,
+    dd: dict[str, Any] | None = None,
+) -> str:
+    rels = [r for r in (raw_rel.get("relations") or []) if isinstance(r, dict)]
+    di_by_name = _build_di_by_name(dd)
+    report_by_name = {rep.name: rep for rep in reports}
+
+    lines = [
+        "# 逻辑与物理模式及范式（3NF）汇总",
+        "",
+        "> 由 `scripts/render/render_tables.py` 基于 SSOT `relations.json`"
+        + (" 与 `dd.json`" if dd is not None else "")
+        + " 自动生成，请勿手工修改表格数据。",
+        "",
+        "## 一、关系模式概览",
+        "",
+        "> 图例：<u>**加粗下划线**</u> 表示主码（PK）；上标 `FK` 表示外键。",
+        "",
+    ]
+
+    for rel in rels:
+        name = str(rel.get("name", "")).strip()
+        attrs = [str(a).strip() for a in (rel.get("attributes") or []) if str(a).strip()]
+        pk_set = {str(c).strip() for c in (rel.get("primary_key") or []) if str(c).strip()}
+        fk_cols, _, fk_summaries = _collect_fk_maps(rel)
+
+        formatted_attrs: list[str] = []
+        for attr in attrs:
+            esc = escape_md_cell(attr)
+            if attr in pk_set:
+                tok = f"<u>**{esc}**</u>"
+            else:
+                tok = esc
+            if attr in fk_cols:
+                tok += "<sup>FK</sup>"
+            formatted_attrs.append(tok)
+
+        suffix_parts: list[str] = []
+        if fk_summaries:
+            suffix_parts.append("外键：" + "；".join(escape_md_cell(s) for s in fk_summaries))
+        src_er = _format_source_er(rel)
+        if src_er:
+            suffix_parts.append(f"E-R 来源：`{escape_md_cell(src_er)}`")
+        suffix = f"（{'；'.join(suffix_parts)}）" if suffix_parts else ""
+        lines.append(f"- **{escape_md_cell(name)}**({', '.join(formatted_attrs)}){suffix}")
+
+    lines.extend(["", "## 二、物理表结构说明（Oracle 19c）", ""])
+    if dd is None:
+        lines.append("> 注：未传入 `--dd`，且关系模式中未声明 `column_specs` 的列其类型与说明标记为 `—`。")
+        lines.append("")
+
+    for rel in rels:
+        name = str(rel.get("name", "")).strip()
+        desc = _clean_text(rel.get("description") or rel.get("comment"), empty="")
+        heading = f"### `{name}`" + (f"（{desc}）" if desc else "")
+        lines.extend([heading, ""])
+
+        attrs = [str(a).strip() for a in (rel.get("attributes") or []) if str(a).strip()]
+        pk_set = {str(c).strip() for c in (rel.get("primary_key") or []) if str(c).strip()}
+        _, fk_by_col, _ = _collect_fk_maps(rel)
+        single_uk, comp_uk = _collect_unique_maps(rel)
+        col_metas = _extract_column_meta(rel)
+
+        md_rows: list[list[str]] = []
+        for col in attrs:
+            col_meta = col_metas.get(col, {})
+            di_row = di_by_name.get(col.lower())
+            otype, constraints, cdesc = _format_constraints_and_meta(
+                col,
+                rel,
+                pk_set=pk_set,
+                fk_by_col=fk_by_col,
+                single_uk=single_uk,
+                composite_uk_notes=comp_uk,
+                col_meta=col_meta,
+                di_row=di_row,
+            )
+            md_rows.append(
+                [
+                    md_code_inline(col),
+                    md_code_inline(otype),
+                    escape_md_cell(constraints),
+                    escape_md_cell(cdesc),
+                ]
+            )
+        lines.append(
+            render_md_table(
+                ["列名", "数据类型(Oracle 19c)", "约束", "说明"],
+                md_rows,
+                ("left", "center", "left", "left"),
+            )
+        )
+        lines.append("")
+
+    lines.extend(["## 三、函数依赖与 3NF 范式判定汇总", ""])
+    nf_rows: list[list[str]] = []
+    for rel in rels:
+        name = str(rel.get("name", "")).strip()
+        rep = report_by_name.get(name)
+        if rep is None:
+            continue
+        nf_rows.append(
+            [
+                md_code_inline(name),
+                escape_md_cell(_format_candidate_keys(rep)),
+                escape_md_cell(_format_pk_display(rep.primary_key)),
+                escape_md_cell(_format_fd_list(rel)),
+                f"**{escape_md_cell(rep.normal_form)}**",
+                escape_md_cell(_format_nf_note(rep)),
+            ]
+        )
+    lines.append(
+        render_md_table(
+            ["关系模式", "候选码", "主码", "函数依赖集", "范式等级", "规范化说明"],
+            nf_rows,
+            ("left", "left", "left", "left", "center", "left"),
+        )
+    )
+    lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_relations_typst(
+    raw_rel: dict[str, Any],
+    reports: list[RelationReport],
+    *,
+    dd: dict[str, Any] | None = None,
+    standalone: bool = False,
+    platform: str = "macos",
+) -> str:
+    rels = [r for r in (raw_rel.get("relations") or []) if isinstance(r, dict)]
+    di_by_name = _build_di_by_name(dd)
+    report_by_name = {rep.name: rep for rep in reports}
+
+    table_labels = [_make_typst_label("tbl-schema", str(r.get("name", ""))) for r in rels]
+    chunks: list[str] = []
+    if standalone:
+        chunks.append(_typst_standalone_preamble("逻辑与物理模式及范式（3NF）汇总", platform))
+    else:
+        chunks.append(
+            "// Auto-generated includable Typst fragment by scripts/render/render_tables.py\n"
+            "// Labels: " + ", ".join(f"<{lb}>" for lb in table_labels + ["tbl-schema-3nf-summary"]) + "\n"
+        )
+    chunks.append(TYPST_HELPER_BLOCK)
+
+    if standalone:
+        chunks.append("= 逻辑与物理模式及范式（3NF）汇总\n")
+
+    # (a) Compact relational-schema overview list
+    overview_lines = [
+        "== 关系模式概览" if standalone else "// 关系模式概览（加粗下划线为主码 PK，上标 FK 为外键）",
+        "",
+        "#[",
+        "  #set par(first-line-indent: 0pt, leading: 0.7em, spacing: 0.5em)",
+        "  #text(size: 9pt, fill: luma(80))[说明：#strong[#underline[加粗下划线]] 表示主码（PK）；上标 #super[FK] 表示外键。]",
+        "",
+    ]
+    for rel in rels:
+        name = str(rel.get("name", "")).strip()
+        attrs = [str(a).strip() for a in (rel.get("attributes") or []) if str(a).strip()]
+        pk_set = {str(c).strip() for c in (rel.get("primary_key") or []) if str(c).strip()}
+        fk_cols, _, fk_summaries = _collect_fk_maps(rel)
+
+        attr_parts: list[str] = []
+        for attr in attrs:
+            esc = escape_typst_markup(attr)
+            tok = f"#strong[#underline[{esc}]]" if attr in pk_set else esc
+            if attr in fk_cols:
+                tok += "#super[FK]"
+            attr_parts.append(tok)
+
+        extra_bits: list[str] = []
+        if fk_summaries:
+            extra_bits.append("外键：" + "；".join(escape_typst_markup(s) for s in fk_summaries))
+        src_er = _format_source_er(rel)
+        if src_er:
+            extra_bits.append(f"E-R 来源：#raw(\"{escape_typst_string(src_er)}\")")
+        extra_str = f" #text(size: 8.5pt, fill: luma(90))[（{'；'.join(extra_bits)}）]" if extra_bits else ""
+        overview_lines.append(
+            f"  - #strong[{escape_typst_markup(name)}]\\({', '.join(attr_parts)}\\){extra_str}"
+        )
+    overview_lines.append("]\n")
+    chunks.append("\n".join(overview_lines))
+
+    # (b) Per-table physical column specification tables
+    if standalone:
+        chunks.append("== 物理表结构说明（Oracle 19c）\n")
+    if dd is None:
+        chunks.append(
+            "#text(size: 8.5pt, fill: luma(100))[注：未传入 #raw(\"--dd\")，未在 #raw(\"column_specs\") 声明的类型与说明标记为 —。]\n"
+        )
+
+    for rel in rels:
+        name = str(rel.get("name", "")).strip()
+        desc = _clean_text(rel.get("description") or rel.get("comment"), empty="")
+        caption = f"{name} 物理表结构（{desc}）" if desc else f"{name} 物理表结构"
+        label = _make_typst_label("tbl-schema", name)
+
+        attrs = [str(a).strip() for a in (rel.get("attributes") or []) if str(a).strip()]
+        pk_set = {str(c).strip() for c in (rel.get("primary_key") or []) if str(c).strip()}
+        _, fk_by_col, _ = _collect_fk_maps(rel)
+        single_uk, comp_uk = _collect_unique_maps(rel)
+        col_metas = _extract_column_meta(rel)
+
+        typ_rows: list[list[str]] = []
+        for col in attrs:
+            col_meta = col_metas.get(col, {})
+            di_row = di_by_name.get(col.lower())
+            otype, constraints, cdesc = _format_constraints_and_meta(
+                col,
+                rel,
+                pk_set=pk_set,
+                fk_by_col=fk_by_col,
+                single_uk=single_uk,
+                composite_uk_notes=comp_uk,
+                col_meta=col_meta,
+                di_row=di_row,
+            )
+            typ_rows.append(
+                [
+                    typst_code_inline(col),
+                    typst_code_inline(otype),
+                    typst_content_cell(constraints),
+                    typst_content_cell(cdesc),
+                ]
+            )
+        chunks.append(
+            _wrap_typst_figure_table(
+                columns=("1.2fr", "1.35fr", "1.8fr", "2.1fr"),
+                aligns=("left", "center", "left", "left"),
+                headers=["列名", "数据类型(Oracle 19c)", "约束", "说明"],
+                rows=typ_rows,
+                caption=caption,
+                label=label,
+                text_size="8.5pt",
+            )
+        )
+
+    # (c) Functional-dependency & 3NF conformance summary table
+    if standalone:
+        chunks.append("== 函数依赖与 3NF 范式判定汇总\n")
+
+    nf_rows: list[list[str]] = []
+    for rel in rels:
+        name = str(rel.get("name", "")).strip()
+        rep = report_by_name.get(name)
+        if rep is None:
+            continue
+        nf_rows.append(
+            [
+                typst_code_inline(name),
+                typst_content_cell(_format_candidate_keys(rep)),
+                typst_content_cell(_format_pk_display(rep.primary_key)),
+                typst_content_cell(_format_fd_list(rel)),
+                f"[#strong[{escape_typst_markup(rep.normal_form)}]]",
+                typst_content_cell(_format_nf_note(rep)),
+            ]
+        )
+    chunks.append(
+        _wrap_typst_figure_table(
+            columns=("1.0fr", "1.05fr", "0.95fr", "1.8fr", "0.65fr", "1.9fr"),
+            aligns=("left", "left", "left", "left", "center", "left"),
+            headers=["关系模式", "候选码", "主码", "函数依赖集", "范式等级", "规范化说明"],
+            rows=nf_rows,
+            caption="关系模式函数依赖与 3NF 范式判定汇总",
+            label="tbl-schema-3nf-summary",
+            text_size="8.5pt",
+        )
+    )
+    return "\n".join(chunks).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+
+def _load_json(path: Path, kind: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"{kind} JSON file not found: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{kind} JSON root must be an object: {path}")
+    return data
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Render QA-verified dd.json / relations.json into Typst three-line tables and/or GFM Markdown tables."
+    )
+    parser.add_argument(
+        "--dd",
+        default="",
+        help="Path to the 5-table Data Dictionary JSON spec (dd.json).",
+    )
+    parser.add_argument(
+        "--relations",
+        default="",
+        help="Path to the relation schemas & functional dependencies JSON spec (relations.json).",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("typst", "md", "both"),
+        default="both",
+        help="Output format: typst, md, or both (default: both).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        required=True,
+        help="Output directory for generated .typ / .md files (created if missing).",
+    )
+    parser.add_argument(
+        "--standalone-typst",
+        action="store_true",
+        help="Emit standalone compilable .typ documents with page/font setup instead of includable fragments.",
+    )
+    parser.add_argument(
+        "--platform",
+        choices=("macos", "windows", "linux", "source-han"),
+        default="macos",
+        help="Default font preset for --standalone-typst (default: macos; overridable via typst --input platform=...).",
+    )
+    parser.add_argument(
+        "--expand-refs",
+        action="store_true",
+        help="Append reference names next to DI/DS/F/P/S IDs inside DD composition/flow/process columns.",
+    )
+    args = parser.parse_args(argv)
+
+    if not args.dd and not args.relations:
+        parser.error("Specify at least one of --dd or --relations.")
+
+    out_dir = Path(args.out_dir).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    dd_data: dict[str, Any] | None = None
+    if args.dd:
+        dd_data = _load_json(Path(args.dd).expanduser(), "DD")
+
+    written: list[Path] = []
+    want_typst = args.format in ("typst", "both")
+    want_md = args.format in ("md", "both")
+
+    if dd_data is not None:
+        if want_md:
+            out_path = out_dir / "dd_tables.md"
+            out_path.write_text(render_dd_markdown(dd_data, expand_refs=args.expand_refs), encoding="utf-8")
+            written.append(out_path)
+        if want_typst:
+            out_path = out_dir / "dd_tables.typ"
+            out_path.write_text(
+                render_dd_typst(
+                    dd_data,
+                    standalone=args.standalone_typst,
+                    platform=args.platform,
+                    expand_refs=args.expand_refs,
+                ),
+                encoding="utf-8",
+            )
+            written.append(out_path)
+
+    if args.relations:
+        rel_path = Path(args.relations).expanduser()
+        raw_rel = _load_json(rel_path, "Relations")
+        reports = _analyze_relations(rel_path)
+        if want_md:
+            out_path = out_dir / "schema_tables.md"
+            out_path.write_text(
+                render_relations_markdown(raw_rel, reports, dd=dd_data),
+                encoding="utf-8",
+            )
+            written.append(out_path)
+        if want_typst:
+            out_path = out_dir / "schema_tables.typ"
+            out_path.write_text(
+                render_relations_typst(
+                    raw_rel,
+                    reports,
+                    dd=dd_data,
+                    standalone=args.standalone_typst,
+                    platform=args.platform,
+                ),
+                encoding="utf-8",
+            )
+            written.append(out_path)
+
+    for p in written:
+        print(f"wrote {p}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
