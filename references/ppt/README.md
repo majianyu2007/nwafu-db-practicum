@@ -8,11 +8,11 @@
 
 | 用户需求 | 默认/可选工具 | 产出物 | 依赖说明 |
 |---|---|---|---|
-| **默认（推荐）**：可编辑答辩 PPT + 内嵌演讲备注 | 嵌入式 `nature-paper2ppt` 工作流 + [`scripts/ppt/audit_pptx_quality.py`](../../scripts/ppt/audit_pptx_quality.py) | `output/defense_5min.pptx` + `output/qa_report.md`（按需附 `asset_manifest.md`） | 生成需可选包 `python-pptx`（图裁剪按需 `Pillow` / `PyMuPDF`）；XML 质检为**纯标准库** |
+| **默认（推荐）**：可编辑答辩 PPT + 内嵌演讲备注 | [`scripts/ppt/build_pptx.py`](../../scripts/ppt/build_pptx.py)（基于 JSON 规格，见 [`sample_defense_deck.json`](../../scripts/ppt/examples/sample_defense_deck.json)）+ 自动调用 [`audit_pptx_quality.py`](../../scripts/ppt/audit_pptx_quality.py) | `output/defense_5min.pptx` + 质检摘要 | **纯 Python 3 标准库（零第三方依赖）**，无需 `python-pptx` 或 `Pillow`；PNG/JPEG 等比嵌图与 XML 质检均为纯标准库 |
 | **可选（用户点名 Typst）**：轻量离线 PDF 幻灯片 | [`scripts/ppt/typst_slides_starter.typ`](../../scripts/ppt/typst_slides_starter.typ) | `defense_5min.pdf` + 独立讲稿 `.md` | 仅需本地 `typst` CLI，**零 `@preview` 外网依赖** |
 | **可选（用户点名 Marp / Reveal.js）**：Markdown 幻灯片 | 按本页 8–10 页结构输出 Markdown（`<!-- _class: ... -->` 或 `---` 分页）+ HTML 注释备注 | `defense_5min.md` | 不强制预装 Node 工具 |
 
-> **环境原则**：绝不修改系统 Python；缺少 `python-pptx` / `Pillow` / `PyMuPDF` 时，优先提示用户在项目 `.venv` 或 `uv` 环境按需安装。若当前环境无法生成 `.pptx`，按 `upstream-paper2ppt.md` 降级规则交付**完整逐页大纲 + 图表清单 + 去 AI 味后的逐页讲稿**（或用户认可的 Typst 16:9 PDF），并明确说明限制。
+> **环境原则**：默认 `.pptx` 生成器 `build_pptx.py` 仅使用 Python 3 标准库，支持 `cover`、`bullets`、`two_col`、`table`、`code`、`summary` 六种 16:9 版式并自动执行 `audit_pptx_quality.py` 质检（加 `--no-audit` 可跳过，`--json` 输出机器可读摘要）。仅当需要超出该范围的复杂图裁剪/PDF 抽图时，才建议在项目 `.venv` 或 `uv` 环境按需安装 `Pillow` / `PyMuPDF`，绝不修改系统 Python。
 
 ---
 
