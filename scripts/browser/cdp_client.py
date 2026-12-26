@@ -307,15 +307,16 @@ def cmd_tabs(args: argparse.Namespace) -> int:
 
 def cmd_open(args: argparse.Namespace) -> int:
     port = resolve_port(args.port)
-    encoded = urllib.parse.quote(args.url, safe=":/?&=%#+-_.~")
+    tab: dict[str, Any]
     try:
-        tab = http_json(port, f"/json/new?{encoded}", method="PUT")
-    except CDPError:
-        # Fallback to browser-level Target.createTarget
+        # Prefer browser-level Target.createTarget so '&' and query params survive verbatim.
         ver = get_version(port)
         with CDPSession(ver["webSocketDebuggerUrl"]) as cdp:
             res = cdp.call("Target.createTarget", {"url": args.url})
             tab = {"id": res.get("targetId"), "url": args.url}
+    except CDPError:
+        encoded = urllib.parse.quote(args.url, safe="")
+        tab = http_json(port, f"/json/new?{encoded}", method="PUT")
     print(json.dumps(tab, ensure_ascii=False, indent=2))
     return 0
 

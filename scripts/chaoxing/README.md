@@ -1,6 +1,7 @@
 # `scripts/chaoxing/` — 超星学习通零依赖只读 CLI 速查
 
 > **Agent 执行协议**：纯 **Python 3.10+ 标准库**（无需安装第三方包），完成 NWAFU 真实会话校准。所有通用参数（`--json`、`--out`、`--cookies`、`--delay`）可置于子命令前或后。用户无需手动运行这些命令——由 Agent 自动调用并仅汇报整理后的结果。
+> 如需在可见托管浏览器中打开课程模块或与 **AI 助教 / AI 陪练**进行半自动预填/全自动（须显式风险确认）交互，请调用 [`../browser/chaoxing_copilot.py`](../../references/browser/managed-browser.md)（跨平台启动器：`scripts/browser/launch_managed_browser.py`）。
 
 ## 模块结构
 
@@ -13,7 +14,7 @@
 ## 命令速查（严格只读）
 
 ```bash
-# 1. 同步托管浏览器登录态并校验（过期时先拉起 launch_managed_browser.sh --nwafu 请用户登录）
+# 1. 同步托管浏览器登录态并校验（过期时先运行 launch_managed_browser.py --nwafu 请用户登录）
 python3 scripts/chaoxing/cli.py sync-cookies
 python3 scripts/chaoxing/cli.py whoami
 
@@ -44,4 +45,4 @@ python3 scripts/chaoxing/cli.py import-cookies --from-file <path|-> [--format ne
 python3 scripts/chaoxing/cli.py import-cookies --cookie-header "_uid=<uid>; vc3=<vc3>; JSESSIONID=<sid>"
 ```
 
-详细 HTTP 接口规范、令牌链路与托管浏览器分工见 [`../../references/chaoxing-api/README.md`](../../references/chaoxing-api/README.md)。
+详细 HTTP 接口规范、AI 工作台实测结构与双模式 Co-Pilot 分工见 [`../../references/chaoxing-api/README.md`](../../references/chaoxing-api/README.md) 与 [`../../references/browser/managed-browser.md`](../../references/browser/managed-browser.md)。
