@@ -36,6 +36,7 @@ import cdp_client  # noqa: E402
 from dialogue_style import (  # noqa: E402
     VALID_PHASES,
     check_student_chat_style,
+    normalize_cli_text,
     strip_markdown_for_chat,
 )
 from redact import redact_obj, redact_text  # noqa: E402
@@ -699,7 +700,7 @@ def _resolve_module_url(course_query: str, module: str) -> tuple[dict[str, Any],
 
 def _load_prompt_text(args: argparse.Namespace) -> str:
     if getattr(args, "text", None):
-        return str(args.text)
+        return normalize_cli_text(str(args.text))
     if getattr(args, "file", None):
         return Path(args.file).read_text(encoding="utf-8").strip()
     raise ValueError("Provide either --text or --file.")

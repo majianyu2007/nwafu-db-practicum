@@ -46,6 +46,7 @@ from client import (
 from dialogue_style import (
     VALID_PHASES,
     check_student_chat_style,
+    normalize_cli_text,
     strip_markdown_for_chat,
 )
 from redact import redact_obj, redact_text, safe_identity_summary
@@ -539,7 +540,11 @@ def cmd_dialogue_init(args: argparse.Namespace) -> int:
 
 
 def cmd_dialogue_check_style(args: argparse.Namespace) -> int:
-    text = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8").strip()
+    text = (
+        normalize_cli_text(args.text)
+        if args.text is not None
+        else Path(args.file).read_text(encoding="utf-8").strip()
+    )
     stripped = False
     if args.strip_markdown:
         text = strip_markdown_for_chat(text)
@@ -572,7 +577,11 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
         print("REFUSED: dialogue-send requires BOTH --auto-send and --ack-risk.\n" + DIALOGUE_RISK_NOTICE, file=sys.stderr)
         return 2
     print(DIALOGUE_RISK_NOTICE, file=sys.stderr)
-    text = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8").strip()
+    text = (
+        normalize_cli_text(args.text)
+        if args.text is not None
+        else Path(args.file).read_text(encoding="utf-8").strip()
+    )
     if args.strip_markdown:
         text = strip_markdown_for_chat(text)
     style_res = check_student_chat_style(text, phase=args.phase)

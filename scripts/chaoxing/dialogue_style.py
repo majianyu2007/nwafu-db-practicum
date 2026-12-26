@@ -9,6 +9,7 @@ consistent, pure-stdlib conversational quality gate.
 from __future__ import annotations
 
 import re
+import sys
 from typing import Any
 
 STUDENT_CHAT_MIN_CHARS = 25
@@ -78,6 +79,16 @@ def _add_issue(
     severity: str = "warn",
 ) -> None:
     issues.append({"code": code, "severity": severity, "message": message})
+
+
+def normalize_cli_text(text: str) -> str:
+    """Recover UTF-8 text if POSIX LC_ALL=C / PYTHONUTF8=0 decoded argv with surrogateescape."""
+    if not any(0xDC80 <= ord(ch) <= 0xDCFF for ch in text):
+        return text
+    try:
+        return text.encode(sys.getfilesystemencoding(), "surrogateescape").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
 
 
 def strip_markdown_for_chat(text: str) -> str:

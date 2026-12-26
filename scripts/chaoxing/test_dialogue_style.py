@@ -28,6 +28,7 @@ from dialogue_style import (  # noqa: E402
     STUDENT_CHAT_MIN_CHARS,
     check_student_chat_style,
     lint_student_chat_text,
+    normalize_cli_text,
     strip_markdown_for_chat,
 )
 
@@ -182,6 +183,15 @@ class DialogueStyleRuleTests(unittest.TestCase):
         res = check_student_chat_style(msg, phase="middle")
         self.assertEqual(res["question_count"], 0)
         self.assertIn("NO_FOLLOWUP_QUESTION", res["codes"])
+
+    def test_normalize_cli_text_recovers_surrogateescape_utf8(self) -> None:
+        sample = "嗯，比如会员办卡后临时取消预约，这种场景怎么改？"
+        surrogate_escaped = sample.encode("utf-8").decode("ascii", "surrogateescape")
+        from unittest.mock import patch
+
+        with patch("sys.getfilesystemencoding", return_value="ascii"):
+            self.assertEqual(normalize_cli_text(surrogate_escaped), sample)
+        self.assertEqual(normalize_cli_text(sample), sample)
 
 
 class DialogueStyleCliTests(unittest.TestCase):
