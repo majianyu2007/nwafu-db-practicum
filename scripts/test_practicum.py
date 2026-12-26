@@ -186,19 +186,55 @@ class TestPracticumWorkspace(unittest.TestCase):
                 if f.is_file() and f.name != ".practicum-managed":
                     self.assertNotIn(f.suffix.lower(), {".json", ".typ", ".svg", ".tmp"}, f"Clutter in 交付成品/: {f}")
 
-            # 3. Unified check --profile release --strict (JSON & human)
-            check_json = _run("check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
-            self.assertEqual(check_json.returncode, 0, check_json.stderr or check_json.stdout)
-            check_data = json.loads(check_json.stdout)
-            self.assertTrue(check_data["ok"], json.dumps(check_data, ensure_ascii=False, indent=2))
-            chk_map = {s["stage"]: s["status"] for s in check_data["stages"]}
-            for stage in ("qa", "oracle", "ppt", "freshness", "release"):
-                self.assertEqual(chk_map.get(stage), "PASS", f"Check {stage} not PASS: {check_data}")
+            # Verify unified check (full release --strict when typst installed; base draft --strict otherwise)
+            if shutil.which("typst"):
+                check_json = _run("check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+                self.assertEqual(check_json.returncode, 0, check_json.stderr or check_json.stdout)
+                check_data = json.loads(check_json.stdout)
+                self.assertTrue(check_data["ok"], json.dumps(check_data, ensure_ascii=False, indent=2))
+                chk_map = {s["stage"]: s["status"] for s in check_data["stages"]}
+                for stage in ("qa", "oracle", "ppt", "freshness", "artifact_integrity", "release"):
+                    self.assertEqual(chk_map.get(stage), "PASS", f"Check {stage} not PASS: {check_data}")
+            else:
+                check_draft = _run("check", "--dir", str(ws), "--profile", "draft", "--strict", "--json")
+                self.assertEqual(check_draft.returncode, 0, check_draft.stderr or check_draft.stdout)
+                draft_data = json.loads(check_draft.stdout)
+                self.assertTrue(draft_data["ok"], json.dumps(draft_data, ensure_ascii=False, indent=2))
+                draft_map = {s["stage"]: s["status"] for s in draft_data["stages"]}
+                for stage in ("qa", "oracle", "ppt", "freshness", "artifact_integrity"):
+                    self.assertEqual(draft_map.get(stage), "PASS", f"Check {stage} not PASS: {draft_data}")
 
-            check_human = _run("check", "--dir", str(ws), "--profile", "release", "--strict")
-            self.assertEqual(check_human.returncode, 0, check_human.stderr or check_human.stdout)
-            self.assertIn("Practicum Check:", check_human.stdout)
-            self.assertIn("Overall: PASS", check_human.stdout)
+                check_rel = _run("check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+                self.assertNotEqual(check_rel.returncode, 0)
+                rel_data = json.loads(check_rel.stdout)
+                self.assertEqual(rel_data["status"], "INCOMPLETE")
+                rel_stage = next(s for s in rel_data["stages"] if s["stage"] == "release")
+                missing = (rel_stage.get("details") or {}).get("missing") or []
+                self.assertTrue(missing)
+                self.assertTrue(all(("typst" in m.lower() or "report/" in m.lower()) for m in missing), missing)
+
+            # Confirm build_manifest.json records build_id, provenance, and 交付成品/**
+            bm = json.loads((ws / "build_manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(bm.get("build_id"))
+            bm_by_path = {d["path"]: d for d in bm.get("dist_files") or []}
+            self.assertIn("交付成品/03-Oracle实施/UTF8/01_schema.sql", bm_by_path)
+            self.assertIn("交付成品/01-需求分析/数据字典.xlsx", bm_by_path)
+            self.assertIn("ppt/defense.pptx", bm_by_path)
+            self.assertEqual(bm_by_path["ppt/defense.pptx"].get("producer"), "build_pptx.py")
+            self.assertEqual(bm_by_path["ppt/defense.pptx"].get("origin"), "generated")
+            self.assertIn("ppt/deck.json", bm_by_path["ppt/defense.pptx"].get("inputs") or [])
+            self.assertIn("ppt/deck.json", bm_by_path["ppt/defense.pptx"].get("input_hashes") or {})
+
+            if shutil.which("typst"):
+                check_human = _run("check", "--dir", str(ws), "--profile", "release", "--strict")
+                self.assertEqual(check_human.returncode, 0, check_human.stderr or check_human.stdout)
+                self.assertIn("Practicum Check:", check_human.stdout)
+                self.assertIn("Overall: PASS", check_human.stdout)
+            else:
+                check_human = _run("check", "--dir", str(ws), "--profile", "draft", "--strict")
+                self.assertEqual(check_human.returncode, 0, check_human.stderr or check_human.stdout)
+                self.assertIn("Practicum Check:", check_human.stdout)
+                self.assertIn("Overall: PASS", check_human.stdout)
 
     def test_only_flag_filters_build_stage(self) -> None:
         with tempfile.TemporaryDirectory(prefix="practicum_only_") as tmp:
@@ -324,7 +360,6 @@ class TestPracticumWorkspace(unittest.TestCase):
             stale_dfd.write_text("stale", encoding="utf-8")
             local_er = ws / "diagrams" / "er" / "er_local_member.edx"
             local_er.write_text("<Edraw/>", encoding="utf-8")
-            (ws / "report" / "report.pdf").write_bytes(b"blank-starter-report")
             (ws / "report" / "toy_report.pdf").write_bytes(b"real-course-report-content")
             (ws / "ppt" / "slides.pdf").write_bytes(b"blank-starter-slides")
             (ws / "ppt" / "toy_slides.pdf").write_bytes(b"real-defense-slides-content")
@@ -358,7 +393,11 @@ class TestPracticumWorkspace(unittest.TestCase):
                 self.assertEqual(deliv_stage["details"].get("pptx_pdf_source"), "libreoffice_unavailable")
                 self.assertFalse(slides_pdf_out.exists())
 
-            (ws / "ppt" / "defense.pptx").unlink()
+            # Remove deck.json and run --only ppt so generated defense.pptx is cleanly retired
+            (ws / "ppt" / "deck.json").unlink()
+            ppt_clean_res = _run("build", "--dir", str(ws), "--only", "ppt", "--json")
+            self.assertEqual(ppt_clean_res.returncode, 0, ppt_clean_res.stderr or ppt_clean_res.stdout)
+            self.assertFalse((ws / "ppt" / "defense.pptx").exists())
             deliv_typ_res = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
             self.assertEqual(deliv_typ_res.returncode, 0, deliv_typ_res.stderr or deliv_typ_res.stdout)
             deliv_typ_stage = json.loads(deliv_typ_res.stdout)["stages"][0]
@@ -485,6 +524,270 @@ class TestPracticumWorkspace(unittest.TestCase):
                 chk_ok_data = json.loads(chk_ok.stdout)
                 fresh_ok = next(s for s in chk_ok_data["stages"] if s["stage"] == "freshness")
                 self.assertEqual(fresh_ok["status"], "PASS", fresh_ok)
+
+
+class TestWave2IntegrityAndHardening(unittest.TestCase):
+    """Regression suite for #04/#05/#06/#07/#09 (T01, T21-T26, T28, T29, T32)."""
+
+    def _init_and_build(self, tmp: str, name: str = "ws") -> Path:
+        ws = Path(tmp) / name
+        res = _run("init", "--title", "玩具进销存管理系统", "--out", str(ws), "--with-sample", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+        b = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+        self.assertEqual(b.returncode, 0, b.stderr or b.stdout)
+        return ws
+
+    def test_t21_t22_t23_t32_artifact_integrity_gate(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="practicum_integrity_") as tmp:
+            ws = self._init_and_build(tmp)
+            deliv = ws / "交付成品"
+
+            # T21: Delete entire 03-Oracle实施/ directory
+            oracle_dir = deliv / "03-Oracle实施"
+            backup_oracle = Path(tmp) / "oracle_bak"
+            shutil.move(str(oracle_dir), str(backup_oracle))
+            chk_t21 = _run("check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+            self.assertNotEqual(chk_t21.returncode, 0)
+            d21 = json.loads(chk_t21.stdout)
+            self.assertFalse(d21["ok"])
+            int21 = next(s for s in d21["stages"] if s["stage"] == "artifact_integrity")
+            self.assertIn(int21["status"], ("MISSING", "INCOMPLETE"))
+            shutil.move(str(backup_oracle), str(oracle_dir))
+
+            # T22a: Truncate 数据字典.xlsx to 0 bytes -> CORRUPT
+            xlsx = deliv / "01-需求分析" / "数据字典.xlsx"
+            orig_xlsx = xlsx.read_bytes()
+            xlsx.write_bytes(b"")
+            chk_t22a = _run("check", "--dir", str(ws), "--profile", "draft", "--json")
+            self.assertNotEqual(chk_t22a.returncode, 0)
+            d22a = json.loads(chk_t22a.stdout)
+            int22a = next(s for s in d22a["stages"] if s["stage"] == "artifact_integrity")
+            self.assertEqual(int22a["status"], "CORRUPT")
+
+            # T22b: Corrupt ZIP bytes in 数据字典.xlsx -> CORRUPT
+            xlsx.write_bytes(b"NOT-A-VALID-ZIP-ARCHIVE-BYTES")
+            chk_t22b = _run("check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+            self.assertNotEqual(chk_t22b.returncode, 0)
+            d22b = json.loads(chk_t22b.stdout)
+            int22b = next(s for s in d22b["stages"] if s["stage"] == "artifact_integrity")
+            self.assertEqual(int22b["status"], "CORRUPT")
+            xlsx.write_bytes(orig_xlsx)
+
+            # T23: Tamper content of delivered file keeping filename -> MODIFIED
+            sql_deliv = deliv / "03-Oracle实施" / "UTF8" / "01_schema.sql"
+            orig_sql = sql_deliv.read_text(encoding="utf-8")
+            sql_deliv.write_text(orig_sql + "\n-- tampered\n", encoding="utf-8")
+            chk_t23 = _run("check", "--dir", str(ws), "--profile", "draft", "--json")
+            self.assertNotEqual(chk_t23.returncode, 0)
+            d23 = json.loads(chk_t23.stdout)
+            int23 = next(s for s in d23["stages"] if s["stage"] == "artifact_integrity")
+            self.assertEqual(int23["status"], "MODIFIED")
+            sql_deliv.write_text(orig_sql, encoding="utf-8")
+
+            # T32a: Corrupt build_manifest.json JSON -> CORRUPT
+            bm_path = ws / "build_manifest.json"
+            orig_bm = bm_path.read_text(encoding="utf-8")
+            bm_path.write_text("{corrupt json", encoding="utf-8")
+            chk_t32a = _run("check", "--dir", str(ws), "--profile", "draft", "--json")
+            self.assertNotEqual(chk_t32a.returncode, 0)
+            d32a = json.loads(chk_t32a.stdout)
+            int32a = next(s for s in d32a["stages"] if s["stage"] == "artifact_integrity")
+            self.assertEqual(int32a["status"], "CORRUPT")
+
+            # T32b: Schema-invalid build_manifest.json -> CORRUPT
+            bad_bm = json.loads(orig_bm)
+            bad_bm["unexpected_extra_key"] = True
+            bm_path.write_text(json.dumps(bad_bm, ensure_ascii=False), encoding="utf-8")
+            chk_t32b = _run("check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+            self.assertNotEqual(chk_t32b.returncode, 0)
+            d32b = json.loads(chk_t32b.stdout)
+            int32b = next(s for s in d32b["stages"] if s["stage"] == "artifact_integrity")
+            self.assertEqual(int32b["status"], "CORRUPT")
+
+            # T32c: Delete build_manifest.json -> MISSING (never PASS)
+            bm_path.unlink()
+            chk_t32c = _run("check", "--dir", str(ws), "--profile", "release", "--strict", "--json")
+            self.assertNotEqual(chk_t32c.returncode, 0)
+            d32c = json.loads(chk_t32c.stdout)
+            int32c = next(s for s in d32c["stages"] if s["stage"] == "artifact_integrity")
+            self.assertEqual(int32c["status"], "MISSING")
+            self.assertNotEqual(d32c["status"], "PASS")
+
+    def test_t01_draft_strict_surfaces_stale_over_incomplete(self) -> None:
+        sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+        try:
+            from core.checks import compute_check_overall  # type: ignore
+
+            stages = [
+                {"stage": "qa", "status": "PASS"},
+                {"stage": "oracle", "status": "PASS"},
+                {"stage": "ppt", "status": "INCOMPLETE"},
+                {"stage": "freshness", "status": "STALE"},
+                {"stage": "artifact_integrity", "status": "PASS"},
+            ]
+            overall, ok = compute_check_overall(stages, profile="draft", strict=True)
+            self.assertFalse(ok)
+            self.assertEqual(overall, "STALE")
+        finally:
+            if sys.path and sys.path[0] == str(SKILL_ROOT / "scripts"):
+                sys.path.pop(0)
+
+    def test_t24_only_deliverables_rejects_stale_corrupt_missing_and_failed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="practicum_t24_") as tmp:
+            ws = self._init_and_build(tmp)
+            marker_file = ws / "交付成品" / "03-Oracle实施" / "UTF8" / "01_schema.sql"
+            orig_deliv_sql = marker_file.read_bytes()
+
+            # Modify source SQL without rebuilding -> STALE
+            sql_src = ws / "sql" / "src" / "01_schema.sql"
+            orig_src_sql = sql_src.read_text(encoding="utf-8")
+            sql_src.write_text(orig_src_sql + "\n-- edited without rebuild\n", encoding="utf-8")
+            res_stale = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
+            self.assertNotEqual(res_stale.returncode, 0)
+            self.assertEqual(json.loads(res_stale.stdout)["status"], "STALE")
+            self.assertEqual(marker_file.read_bytes(), orig_deliv_sql)
+
+            # Corrupt manifest -> CORRUPT
+            sql_src.write_text(orig_src_sql, encoding="utf-8")
+            bm_path = ws / "build_manifest.json"
+            orig_bm = bm_path.read_text(encoding="utf-8")
+            bm_path.write_text("{bad", encoding="utf-8")
+            res_corrupt = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
+            self.assertNotEqual(res_corrupt.returncode, 0)
+            self.assertEqual(json.loads(res_corrupt.stdout)["status"], "CORRUPT")
+
+            # Missing manifest -> MISSING
+            bm_path.unlink()
+            res_missing = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertEqual(json.loads(res_missing.stdout)["status"], "MISSING")
+
+            # Previous build failed -> FAIL
+            bm_path.write_text(orig_bm, encoding="utf-8")
+            (ws / ".practicum-build-state.json").write_text(
+                json.dumps({"schema_version": 1, "ok": False, "build_id": "prev", "only": "all", "failed_stages": ["sql"]}),
+                encoding="utf-8",
+            )
+            res_failed = _run("build", "--dir", str(ws), "--only", "deliverables", "--json")
+            self.assertNotEqual(res_failed.returncode, 0)
+            self.assertEqual(json.loads(res_failed.stdout)["status"], "FAIL")
+
+    def test_t25_t26_deleted_ppt_and_report_sources_clean_generated_outputs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="practicum_t25_t26_") as tmp:
+            ws = self._init_and_build(tmp)
+            self.assertTrue((ws / "ppt" / "defense.pptx").is_file())
+            self.assertTrue((ws / "交付成品" / "04-论文与汇报" / "答辩PPT.pptx").is_file())
+
+            # T25: Delete ppt/deck.json -> check detects STALE, build cleans generated defense.pptx
+            (ws / "ppt" / "deck.json").unlink()
+            chk_stale = _run("check", "--dir", str(ws), "--profile", "draft", "--strict", "--json")
+            self.assertNotEqual(chk_stale.returncode, 0)
+
+            b_after = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+            self.assertEqual(b_after.returncode, 0, b_after.stderr or b_after.stdout)
+            self.assertFalse((ws / "ppt" / "defense.pptx").exists())
+            self.assertFalse((ws / "交付成品" / "04-论文与汇报" / "答辩PPT.pptx").exists())
+            self.assertFalse((ws / "交付成品" / "04-论文与汇报" / "答辩PPT.pdf").exists())
+            bm_after = json.loads((ws / "build_manifest.json").read_text(encoding="utf-8"))
+            bm_paths = {d["path"] for d in bm_after.get("dist_files") or []}
+            self.assertNotIn("ppt/defense.pptx", bm_paths)
+            self.assertNotIn("交付成品/04-论文与汇报/答辩PPT.pptx", bm_paths)
+
+            # T25 imported exemption: ppt.origin == "imported" preserves user PPTX
+            pm = json.loads((ws / "practicum.json").read_text(encoding="utf-8"))
+            pm["ppt"]["origin"] = "imported"
+            (ws / "practicum.json").write_text(json.dumps(pm, ensure_ascii=False, indent=2), encoding="utf-8")
+            imported_pptx = ws / "ppt" / "defense.pptx"
+            imported_pptx.write_bytes(b"imported-pptx-marker")
+            b_imp = _run("build", "--dir", str(ws), "--only", "ppt", "--json")
+            self.assertEqual(b_imp.returncode, 0, b_imp.stderr or b_imp.stdout)
+            self.assertTrue(imported_pptx.is_file())
+            self.assertEqual(imported_pptx.read_bytes(), b"imported-pptx-marker")
+
+            # T26: Delete report/report.typ -> old generated report.pdf is cleaned & excluded from deliverables
+            report_pdf = ws / "report" / "report.pdf"
+            if not report_pdf.is_file():
+                # Seed a manifest-tracked generated report.pdf when typst isn't installed on host
+                report_pdf.write_bytes(b"%PDF-1.4\nfake-generated\n")
+                bm_cur = json.loads((ws / "build_manifest.json").read_text(encoding="utf-8"))
+                import hashlib
+
+                sha = hashlib.sha256(report_pdf.read_bytes()).hexdigest()
+                bm_cur["dist_files"].append({
+                    "path": "report/report.pdf",
+                    "encoding": "utf-8",
+                    "sha256": sha,
+                    "size": report_pdf.stat().st_size,
+                    "stage": "typst",
+                    "producer": "typst",
+                    "inputs": ["report/report.typ"],
+                    "origin": "generated",
+                })
+                (ws / "build_manifest.json").write_text(json.dumps(bm_cur, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            (ws / "report" / "report.typ").unlink()
+            b_typ = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+            self.assertEqual(b_typ.returncode, 0, b_typ.stderr or b_typ.stdout)
+            self.assertFalse(report_pdf.exists())
+            self.assertFalse((ws / "交付成品" / "04-论文与汇报" / "课程论文.pdf").exists())
+            bm_typ = json.loads((ws / "build_manifest.json").read_text(encoding="utf-8"))
+            bm_typ_paths = {d["path"] for d in bm_typ.get("dist_files") or []}
+            self.assertNotIn("report/report.pdf", bm_typ_paths)
+            self.assertNotIn("交付成品/04-论文与汇报/课程论文.pdf", bm_typ_paths)
+
+    def test_t28_concurrent_build_lock_rejects_second_writer(self) -> None:
+        sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+        try:
+            from core.workspace import WorkspaceBuildLock  # type: ignore
+
+            with tempfile.TemporaryDirectory(prefix="practicum_lock_") as tmp:
+                ws = self._init_and_build(tmp)
+                with WorkspaceBuildLock(ws, timeout=0.0, build_id="holder-1"):
+                    res_locked = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+                    self.assertNotEqual(res_locked.returncode, 0)
+                    locked_data = json.loads(res_locked.stdout)
+                    self.assertFalse(locked_data["ok"])
+                    self.assertEqual(locked_data.get("status"), "LOCKED")
+
+                res_ok = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+                self.assertEqual(res_ok.returncode, 0, res_ok.stderr or res_ok.stdout)
+        finally:
+            if sys.path and sys.path[0] == str(SKILL_ROOT / "scripts"):
+                sys.path.pop(0)
+
+    def test_t29_unmanaged_staging_prev_and_deliverables_preserved(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="practicum_t29_") as tmp:
+            ws = self._init_and_build(tmp)
+            fake_staging = ws / ".staging_deliverables"
+            fake_prev = ws / ".prev_deliverables"
+            fake_staging.mkdir()
+            fake_prev.mkdir()
+            (fake_staging / "keep_me.txt").write_text("user-staging", encoding="utf-8")
+            (fake_prev / "keep_prev.txt").write_text("user-prev", encoding="utf-8")
+
+            b = _run("build", "--dir", str(ws), "--encoding", "both", "--json")
+            self.assertEqual(b.returncode, 0, b.stderr or b.stdout)
+            self.assertEqual((fake_staging / "keep_me.txt").read_text(encoding="utf-8"), "user-staging")
+            self.assertEqual((fake_prev / "keep_prev.txt").read_text(encoding="utf-8"), "user-prev")
+
+            # Unmanaged deliverables directory must never be wiped
+            ws2 = Path(tmp) / "unmanaged_ws"
+            res = _run("init", "--title", "玩具进销存管理系统", "--out", str(ws2), "--with-sample", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+            deliv2 = ws2 / "交付成品"
+            deliv2.mkdir()
+            (deliv2 / "manual_notes.txt").write_text("do-not-delete", encoding="utf-8")
+            b2 = _run("build", "--dir", str(ws2), "--encoding", "both", "--json")
+            self.assertNotEqual(b2.returncode, 0)
+            self.assertEqual((deliv2 / "manual_notes.txt").read_text(encoding="utf-8"), "do-not-delete")
+
+    def test_issue09_practicum_cli_is_slim_and_safe(self) -> None:
+        lines = PRACTICUM.read_text(encoding="utf-8").splitlines()
+        self.assertLessEqual(len(lines), 600, f"practicum.py should be <= 600 lines, got {len(lines)}")
+        builders_src = (SKILL_ROOT / "scripts" / "core" / "builders.py").read_text(encoding="utf-8")
+        self.assertNotIn("require_marker=False", builders_src)
+        self.assertNotIn(".staging_deliverables", builders_src)
+        self.assertNotIn(".prev_deliverables", builders_src)
 
 
 if __name__ == "__main__":

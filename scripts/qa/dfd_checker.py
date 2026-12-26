@@ -16,12 +16,19 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from json_schema import load_json_strict
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from core.course_config import load_course_config
 
 EXT_ID_RE = re.compile(r"^E[1-9]\d*$")
 PROC_ID_RE = re.compile(r"^P(0|[1-9]\d*(\.[1-9]\d*)*)$")
@@ -534,7 +541,13 @@ def _check_parent_child_balance(pages: list[DfdPageModel], issues: list[Issue]) 
                 )
 
 
-def check_dfd(paths: list[Path], *, profile: str = "draft") -> DfdSummary:
+def check_dfd(
+    paths: list[Path],
+    *,
+    profile: str = "draft",
+    min_levels: int | None = None,
+    course_config: str | Path | None = None,
+) -> DfdSummary:
     summary = DfdSummary()
     specs, load_issues = load_dfd_specs(paths)
     summary.issues.extend(load_issues)
@@ -547,20 +560,35 @@ def check_dfd(paths: list[Path], *, profile: str = "draft") -> DfdSummary:
 
     summary.levels_present = sorted({pg.level for pg in summary.pages})
     if profile == "release":
+        required_levels = min_levels if min_levels is not None else load_course_config(course_config).dfd_levels
         present_set = set(summary.levels_present)
         missing_levels: list[str] = []
-        if 0 not in present_set:
-            missing_levels.append("L0 (top-level context P0)")
-        if 1 not in present_set:
-            missing_levels.append("L1 (first-level decomposition of P0)")
-        if not any(lv >= 2 for lv in present_set):
-            missing_levels.append("L2 (second-level decomposition of at least one L1 process)")
+        for lv in range(required_levels):
+            if lv == 0:
+                if 0 not in present_set:
+                    missing_levels.append("L0 (top-level context P0)")
+            elif lv == 1:
+                if 1 not in present_set:
+                    missing_levels.append("L1 (first-level decomposition of P0)")
+            elif lv == required_levels - 1:
+                if not any(p_lv >= lv for p_lv in present_set):
+                    if lv == 2:
+                        missing_levels.append("L2 (second-level decomposition of at least one L1 process)")
+                    else:
+                        missing_levels.append(f"L{lv} (level-{lv} decomposition of at least one L{lv - 1} process)")
+            else:
+                if lv not in present_set:
+                    missing_levels.append(f"L{lv} (level-{lv} decomposition)")
         if missing_levels:
+            req_desc = " + ".join(
+                f">=1 L{lv} page" if lv == required_levels - 1 and lv >= 2 else f"L{lv}"
+                for lv in range(required_levels)
+            )
             summary.issues.append(
                 Issue(
                     "error",
                     "DFD-INCOMPLETE-LEVELS",
-                    f"Release profile requires complete 3-layer DFD (L0 + L1 + >=1 L2 page); missing: {', '.join(missing_levels)} (present levels: {summary.levels_present})",
+                    f"Release profile requires complete {required_levels}-layer DFD ({req_desc}); missing: {', '.join(missing_levels)} (present levels: {summary.levels_present})",
                 )
             )
 

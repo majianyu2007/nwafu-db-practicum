@@ -57,6 +57,8 @@ class TestValidProject(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
@@ -140,6 +142,8 @@ class TestValidProject(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
@@ -182,6 +186,8 @@ class TestValidProject(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
@@ -432,6 +438,8 @@ class TestSchemaAnd3NF(unittest.TestCase):
                 [sys.executable, str(CLI), "--relations", str(p), "--strict"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
@@ -686,6 +694,8 @@ class TestJsonSchemaAndStrictLoader(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
@@ -799,6 +809,8 @@ class TestDfdEmptyAndProfileT09T10T11(unittest.TestCase):
             [sys.executable, str(CLI), "--dfd", l0, "--profile", "release"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
@@ -819,6 +831,8 @@ class TestDfdEmptyAndProfileT09T10T11(unittest.TestCase):
                 [sys.executable, str(CLI), "--dfd", str(full_bundle), "--profile", "release", "--strict"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)

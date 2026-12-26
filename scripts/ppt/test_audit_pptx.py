@@ -106,7 +106,14 @@ def run_audit(
     cmd.extend(["--fail-on", fail_on])
     if expected_minutes is not None:
         cmd.extend(["--expected-minutes", str(expected_minutes)])
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if json_out is not None:
         data = json.loads(json_out.read_text(encoding="utf-8"))
     else:

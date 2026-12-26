@@ -71,6 +71,8 @@ class TestOracleValidatorPositive(unittest.TestCase):
                 [sys.executable, str(VALIDATOR), str(out_dir), "--strict", "--json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
@@ -390,13 +392,34 @@ CREATE TABLE t_many (id NUMBER(5));
                 "warn.sql",
                 "SET DEFINE OFF;\nCREATE TABLE t1 (id NUMBER(5) PRIMARY KEY);\n",
             )
-            r_ok = subprocess.run([sys.executable, str(VALIDATOR), str(warn_only)], capture_output=True, text=True, check=False)
+            r_ok = subprocess.run(
+                [sys.executable, str(VALIDATOR), str(warn_only)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
             self.assertEqual(r_ok.returncode, 0)
-            r_strict = subprocess.run([sys.executable, str(VALIDATOR), str(warn_only), "--strict"], capture_output=True, text=True, check=False)
+            r_strict = subprocess.run(
+                [sys.executable, str(VALIDATOR), str(warn_only), "--strict"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
             self.assertEqual(r_strict.returncode, 2)
 
             err_file = _write(Path(td), "err.sql", "SELECT * FROM dual LIMIT 1;\n")
-            r_err = subprocess.run([sys.executable, str(VALIDATOR), str(err_file)], capture_output=True, text=True, check=False)
+            r_err = subprocess.run(
+                [sys.executable, str(VALIDATOR), str(err_file)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
             self.assertEqual(r_err.returncode, 1)
 
 
@@ -419,6 +442,8 @@ class TestOraclePackager(unittest.TestCase):
                 [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out), "--strict"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
@@ -519,6 +544,8 @@ SELECT COUNT(*) FROM lab_device;
                 [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_utf8), "--encoding", "utf8", "--strict"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(r_utf8.returncode, 0, r_utf8.stderr)
@@ -536,6 +563,8 @@ SELECT COUNT(*) FROM lab_device;
                 [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_bom), "--encoding", "utf8-bom", "--strict"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(r_bom.returncode, 0, r_bom.stderr)
@@ -556,6 +585,8 @@ SELECT COUNT(*) FROM lab_device;
                 [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_gbk), "--encoding", "gbk", "--strict"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(r_gbk.returncode, 0, r_gbk.stderr)
@@ -593,6 +624,8 @@ SELECT COUNT(*) FROM lab_device;
                 [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_both), "--encoding", "both", "--strict", "--json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(r_both.returncode, 0, r_both.stderr)
@@ -634,6 +667,8 @@ SELECT COUNT(*) FROM lab_device;
                     [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(out_dir), "--encoding", mode],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertNotEqual(proc.returncode, 0)
@@ -951,6 +986,8 @@ CREATE TABLE EMP (
                 [sys.executable, str(VALIDATOR), str(good_sql), "--relations", str(rel_path), "--no-bundle-checks", "--json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(r_good.returncode, 0, r_good.stdout)
@@ -1060,6 +1097,8 @@ SELECT COUNT(*) FROM t_gym;
                 [sys.executable, str(PACKAGER), "--from-dir", str(src), "--out-dir", str(dist), "--encoding", "both", "--strict"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1494,6 +1533,8 @@ END trg_t_sw;
                     [sys.executable, str(VALIDATOR), str(dist), "--encoding", enc_arg, "--strict", "--json"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     check=False,
                 )
                 self.assertEqual(proc.returncode, 0, f"enc={enc_arg}\n{proc.stdout}\n{proc.stderr}")
@@ -1562,6 +1603,8 @@ END trg_cat_bi;
                 [sys.executable, str(VALIDATOR), str(p), "--json"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             data = json.loads(proc_json.stdout)
@@ -1578,6 +1621,8 @@ END trg_cat_bi;
                 [sys.executable, str(VALIDATOR), str(p)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertIn("[ORACLE_ERROR]", proc_txt.stdout)
@@ -1589,6 +1634,140 @@ END trg_cat_bi;
             self.assertEqual(len(m01), 1)
             self.assertIn("BEFORE EACH ROW", m01[0]["hint"])
             self.assertIn("COMPOUND TRIGGER", m01[0]["hint"])
+
+    def test_course_config_sync_row_bounds_t27(self) -> None:
+        import os
+
+        def _make_bundle(base: Path, row_count: int) -> Path:
+            d = base / f"rows_{row_count}"
+            _write(
+                d,
+                "01_schema.sql",
+                """-- NLS_LANG=SIMPLIFIED CHINESE_CHINA.AL32UTF8
+SET DEFINE OFF;
+CREATE TABLE t_cfg (id NUMBER(5) PRIMARY KEY, name VARCHAR2(40) NOT NULL);
+COMMENT ON TABLE t_cfg IS '配置测试表';
+COMMENT ON COLUMN t_cfg.id IS '主键编号';
+COMMENT ON COLUMN t_cfg.name IS '项目名称';
+""",
+            )
+            inserts = "\n".join(
+                f"INSERT INTO t_cfg (id, name) VALUES ({i}, '项目{i}');"
+                for i in range(1, row_count + 1)
+            )
+            _write(d, "02_data.sql", f"SET DEFINE OFF;\n{inserts}\nCOMMIT;\n")
+            _write(
+                d,
+                "03_objects.sql",
+                """SET DEFINE OFF;
+CREATE INDEX idx_cfg_name ON t_cfg (name);
+CREATE OR REPLACE VIEW v_cfg AS SELECT id, name FROM t_cfg;
+CREATE OR REPLACE PROCEDURE sp_cfg(p_cnt OUT NUMBER) AS
+BEGIN
+    SELECT COUNT(*) INTO p_cnt FROM t_cfg;
+END sp_cfg;
+/
+CREATE OR REPLACE TRIGGER trg_cfg_bi
+BEFORE INSERT ON t_cfg
+FOR EACH ROW
+BEGIN
+    NULL;
+END trg_cfg_bi;
+/
+""",
+            )
+            return d
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            custom_cfg = base / "course_30_50.yaml"
+            custom_cfg.write_text(
+                """schema_version: 1
+course:
+  name: "测试课程"
+database:
+  engine: "Oracle 19c"
+  client: "PL/SQL Developer"
+requirements:
+  rows_per_table:
+    min: 30
+    max: 50
+  dfd_levels: 3
+  normal_form: "3NF"
+  defense_minutes: 5
+assessment:
+  weights:
+    report_and_implementation: 50
+    presentation: 20
+    chaoxing: 20
+    attendance: 10
+authority_order:
+  - "teacher_latest_notice"
+""",
+                encoding="utf-8",
+            )
+            bundle_15 = _make_bundle(base, 15)
+            bundle_40 = _make_bundle(base, 40)
+
+            # 1. Via NWAFU_COURSE_CONFIG env var: 15 rows triggers warning, 40 rows passes
+            env = dict(os.environ)
+            env["NWAFU_COURSE_CONFIG"] = str(custom_cfg)
+
+            p15_env = subprocess.run(
+                [sys.executable, str(VALIDATOR), str(bundle_15), "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            d15_env = json.loads(p15_env.stdout)
+            self.assertEqual(d15_env["summary"]["min_rows"], 30)
+            self.assertEqual(d15_env["summary"]["max_rows"], 50)
+            self.assertIn("ORC-C01", _codes(d15_env), d15_env["issues"])
+
+            p40_env = subprocess.run(
+                [sys.executable, str(VALIDATOR), str(bundle_40), "--strict", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(p40_env.returncode, 0, p40_env.stdout + p40_env.stderr)
+            d40_env = json.loads(p40_env.stdout)
+            self.assertEqual(d40_env["summary"]["min_rows"], 30)
+            self.assertEqual(d40_env["summary"]["max_rows"], 50)
+            self.assertEqual(d40_env["summary"]["warning_count"], 0, d40_env["issues"])
+
+            # 2. Via --course-config CLI flag (without env var)
+            p15_cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(VALIDATOR),
+                    str(bundle_15),
+                    "--course-config",
+                    str(custom_cfg),
+                    "--strict",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(p15_cli.returncode, 2, p15_cli.stdout + p15_cli.stderr)
+            d15_cli = json.loads(p15_cli.stdout)
+            self.assertIn("ORC-C01", _codes(d15_cli), d15_cli["issues"])
+
+            # 3. Direct Python API honors course_config
+            r_api_40 = validate_paths([str(bundle_40)], course_config=custom_cfg)
+            self.assertEqual(r_api_40["summary"]["warning_count"], 0, r_api_40["issues"])
+            self.assertEqual(r_api_40["summary"]["min_rows"], 30)
+            self.assertEqual(r_api_40["summary"]["max_rows"], 50)
 
 
 if __name__ == "__main__":

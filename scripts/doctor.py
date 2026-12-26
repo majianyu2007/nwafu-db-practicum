@@ -26,6 +26,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from core.course_config import load_course_config
+from core.io_utils import ensure_utf8_stdio
+
 SKILL_NAME = "nwafu-db-practicum"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -197,6 +204,8 @@ def check_repo(repo_root: Path) -> dict[str, Any]:
                 ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3,
                 check=False,
             )
@@ -209,6 +218,8 @@ def check_repo(repo_root: Path) -> dict[str, Any]:
                 ["git", "-C", str(repo_root), "status", "--porcelain"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3,
                 check=False,
             )
@@ -499,19 +510,27 @@ def check_typst() -> dict[str, Any]:
             "name": "typst",
             "required": False,
             "status": "warn",
-            "summary": "Typst CLI not found in PATH",
+            "summary": "Typst CLI not found in PATH (optional; core Python checks unaffected)",
             "details": {
                 "installed": False,
                 "version": None,
                 "cjk_fonts_found": [],
                 "matched_presets": [],
             },
-            "hint": "Install Typst (macOS: brew install typst; Windows: winget install Typst.Typst; Linux: cargo/release binary).",
+            "hint": "Optional for PDF report compilation. Install Typst (macOS: brew install typst; Windows: winget install Typst.Typst; Linux: cargo/release binary).",
         }
 
     version = None
     try:
-        res = subprocess.run([typst_bin, "--version"], capture_output=True, text=True, timeout=5, check=False)
+        res = subprocess.run(
+            [typst_bin, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
         if res.returncode == 0:
             version = res.stdout.strip().splitlines()[0]
     except Exception:
@@ -519,7 +538,15 @@ def check_typst() -> dict[str, Any]:
 
     fonts_lower: dict[str, str] = {}
     try:
-        res = subprocess.run([typst_bin, "fonts"], capture_output=True, text=True, timeout=10, check=False)
+        res = subprocess.run(
+            [typst_bin, "fonts"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
         if res.returncode == 0:
             for line in res.stdout.splitlines():
                 name = line.strip()
@@ -565,6 +592,36 @@ def check_typst() -> dict[str, Any]:
             "matched_presets": matched_presets,
         },
         "hint": hint,
+    }
+
+
+def check_libreoffice() -> dict[str, Any]:
+    soffice_bin = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice_bin:
+        for cand in (
+            Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
+            Path("/usr/bin/soffice"),
+            Path(r"C:\Program Files\LibreOffice\program\soffice.exe"),
+        ):
+            if cand.is_file():
+                soffice_bin = str(cand)
+                break
+    if not soffice_bin:
+        return {
+            "name": "libreoffice",
+            "required": False,
+            "status": "info",
+            "summary": "Optional LibreOffice not found (only needed for PPTX->PDF/PNG preview; core Python checks unaffected)",
+            "details": {"installed": False, "binary": None},
+            "hint": "Install LibreOffice only if you need scripts/ppt/render_pptx_preview.py.",
+        }
+    return {
+        "name": "libreoffice",
+        "required": False,
+        "status": "ok",
+        "summary": f"LibreOffice available ({redact_home(soffice_bin)})",
+        "details": {"installed": True, "binary": redact_home(soffice_bin)},
+        "hint": None,
     }
 
 
@@ -711,16 +768,23 @@ def check_course_config(repo_root: Path) -> dict[str, Any]:
             "hint": "Restore config/course.yaml (single source of truth for course parameters and weights).",
         }
 
-    text = cfg_path.read_text(encoding="utf-8", errors="replace")
-    required_sections = ("course:", "database:", "requirements:", "assessment:", "authority_order:")
-    missing_sections = [s.rstrip(":") for s in required_sections if not re.search(rf"^{re.escape(s)}", text, re.M)]
+    try:
+        cfg = load_course_config(cfg_path)
+    except (OSError, ValueError) as exc:
+        return {
+            "name": "course_config",
+            "required": True,
+            "status": "fail",
+            "summary": f"Invalid config/course.yaml: {exc}",
+            "details": {"path": "config/course.yaml", "exists": True, "error": str(exc)},
+            "hint": "Fix YAML syntax or parameter ranges in config/course.yaml.",
+        }
+
+    required_sections = ("course", "database", "requirements", "assessment", "authority_order")
+    missing_sections = [s for s in required_sections if s not in cfg.raw]
 
     weight_keys = ("report_and_implementation", "presentation", "chaoxing", "attendance")
-    weights: dict[str, int] = {}
-    for k in weight_keys:
-        m = re.search(rf"^\s+{k}:\s*(\d+)\s*$", text, re.M)
-        if m:
-            weights[k] = int(m.group(1))
+    weights = {k: cfg.assessment_weights[k] for k in weight_keys if k in cfg.assessment_weights}
     weight_sum = sum(weights.values()) if len(weights) == len(weight_keys) else None
 
     if missing_sections:
@@ -733,7 +797,11 @@ def check_course_config(repo_root: Path) -> dict[str, Any]:
         hint = "Check assessment.weights in config/course.yaml so report+presentation+chaoxing+attendance = 100."
     else:
         status = "ok"
-        summary = f"config/course.yaml valid (weights sum=100: {weights})"
+        summary = (
+            f"config/course.yaml valid "
+            f"(rows={cfg.rows_min}..{cfg.rows_max}, dfd={cfg.dfd_levels}, "
+            f"nf={cfg.normal_form}, defense={cfg.defense_minutes}m, weights sum=100: {weights})"
+        )
         hint = None
 
     return {
@@ -745,6 +813,10 @@ def check_course_config(repo_root: Path) -> dict[str, Any]:
             "path": "config/course.yaml",
             "exists": True,
             "missing_sections": missing_sections,
+            "rows_per_table": {"min": cfg.rows_min, "max": cfg.rows_max},
+            "dfd_levels": cfg.dfd_levels,
+            "normal_form": cfg.normal_form,
+            "defense_minutes": cfg.defense_minutes,
             "weights": weights,
             "weight_sum": weight_sum,
         },
@@ -826,6 +898,7 @@ def run_checks(repo_root: Path, skip_network: bool = False) -> dict[str, Any]:
         check_browser(skip_network=skip_network),
         check_chaoxing_cookies(),
         check_typst(),
+        check_libreoffice(),
         check_python_pptx(),
         check_installations(repo_root),
     ]
@@ -886,6 +959,7 @@ def render_text(report: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Non-destructive readiness check for nwafu-db-practicum."
     )

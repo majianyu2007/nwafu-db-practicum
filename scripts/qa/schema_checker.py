@@ -471,7 +471,10 @@ def check_er_and_relations(
     max_lr: int = 14,
     max_ck_steps: int = 10000,
     max_2nf_checks: int = 20000,
+    target_normal_form: str = "3NF",
 ) -> SchemaSummary:
+    nf_ranks = {"1NF": 1, "2NF": 2, "3NF": 3, "BCNF": 4}
+    target_rank = nf_ranks.get(str(target_normal_form).strip().upper(), 3)
     summary = SchemaSummary()
     er_spec: dict[str, Any] | None = None
     if er_path is not None:
@@ -827,9 +830,10 @@ def check_er_and_relations(
             )
             continue
 
+        sev_2nf = "error" if target_rank >= 2 else "info"
         for msg in partial_deps:
             summary.issues.append(
-                Issue("error", "REL-2NF-VIOLATION", f"Relation '{name}' violates 2NF: {msg}", name)
+                Issue(sev_2nf, "REL-2NF-VIOLATION", f"Relation '{name}' violates 2NF: {msg}", name)
             )
 
         # 3NF check: every atomic non-trivial X -> A must have X superkey OR A prime
@@ -848,9 +852,14 @@ def check_er_and_relations(
                     reported_bcnf.add((lhs, rhs_attr))
                     note = f"{_fmt_set(lhs)} -> {rhs_attr} (3NF OK: RHS is prime; not BCNF)"
                     bcnf_notes.append(note)
-                    summary.issues.append(
-                        Issue("info", "REL-BCNF-NOTE", f"Relation '{name}' satisfies 3NF but not BCNF: {_fmt_set(lhs)} -> {rhs_attr}", name)
-                    )
+                    if target_rank >= 4:
+                        summary.issues.append(
+                            Issue("error", "REL-BCNF-VIOLATION", f"Relation '{name}' violates BCNF: {_fmt_set(lhs)} -> {rhs_attr}", name)
+                        )
+                    else:
+                        summary.issues.append(
+                            Issue("info", "REL-BCNF-NOTE", f"Relation '{name}' satisfies 3NF but not BCNF: {_fmt_set(lhs)} -> {rhs_attr}", name)
+                        )
                 continue
             # Skip if already reported verbatim as a partial dependency on a candidate key
             is_partial = any(lhs < ck for ck in cand_keys)
@@ -860,8 +869,9 @@ def check_er_and_relations(
                 reported_trans.add((lhs, rhs_attr))
                 msg = f"{_fmt_set(lhs)} -> {rhs_attr} (transitive dependency: non-superkey LHS -> non-prime RHS)"
                 transitive_deps.append(msg)
+                sev_3nf = "error" if target_rank >= 3 else "info"
                 summary.issues.append(
-                    Issue("error", "REL-3NF-VIOLATION", f"Relation '{name}' violates 3NF: {msg}", name)
+                    Issue(sev_3nf, "REL-3NF-VIOLATION", f"Relation '{name}' violates 3NF: {msg}", name)
                 )
 
         if partial_deps:

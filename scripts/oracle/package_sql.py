@@ -1089,6 +1089,12 @@ def package_from_dir(
 
 
 def main(argv: list[str] | None = None) -> int:
+    _scripts_dir = Path(__file__).resolve().parent.parent
+    if str(_scripts_dir) not in sys.path:
+        sys.path.insert(0, str(_scripts_dir))
+    from core.io_utils import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Package Oracle 19c SQL scripts into a step-by-step PL/SQL Developer bundle."
     )

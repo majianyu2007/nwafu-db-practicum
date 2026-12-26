@@ -613,7 +613,16 @@ class DeckBuilder:
 
         self.deck_title = str(spec.get("title") or "数据库综合实践汇报")
         self.short_title = str(spec.get("short_title") or self.deck_title)
-        self.expected_minutes = float(spec.get("expected_minutes") or 5.0)
+        raw_expected = spec.get("expected_minutes")
+        if raw_expected is None:
+            _scripts_dir = Path(__file__).resolve().parent.parent
+            if str(_scripts_dir) not in sys.path:
+                sys.path.insert(0, str(_scripts_dir))
+            from core.course_config import load_course_config
+
+            self.expected_minutes = float(load_course_config().defense_minutes)
+        else:
+            self.expected_minutes = float(raw_expected)
         self.author = str(spec.get("author") or "NWAFU")
         self.slides_spec: list[dict[str, Any]] = list(spec.get("slides") or [])
         if not self.slides_spec:
@@ -2081,6 +2090,12 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    _scripts_dir = Path(__file__).resolve().parent.parent
+    if str(_scripts_dir) not in sys.path:
+        sys.path.insert(0, str(_scripts_dir))
+    from core.io_utils import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     args = parse_args()
     if not args.spec.exists():
         print(f"ERROR: spec file not found: {args.spec}", file=sys.stderr)

@@ -1,0 +1,714 @@
+"""Modular check stages, independent artifact integrity gate, and overall aggregation."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from .builders import (
+    BUILD_MANIFEST_NAME,
+    MANIFEST_NAME,
+    ORACLE_VAL_SCRIPT,
+    PPT_AUDIT_SCRIPT,
+    QA_SCRIPT,
+    SQL_MANIFEST_NAME,
+    collect_sql_src_hashes,
+    collect_src_hashes,
+    dfd_levels_complete,
+    discover_asset_svg_mappings,
+    discover_ppt_asset_png_mappings,
+    find_typst_bin,
+    inspect_dd_file,
+    inspect_deck_file,
+    inspect_facts_file,
+    inspect_relations_file,
+    is_ppt_png_stale,
+    list_json_files,
+    load_json_strict_file,
+    pick_er_file,
+    pick_paper_pdf,
+    pick_pptx_file,
+    run_cmd,
+    stage_result,
+    trim_output,
+)
+from .course_config import CourseConfig, load_course_config
+from .integrity import check_artifact_integrity
+from .manifest import load_manifest_strict, sha256_file
+from .status import Status, aggregate_status, coerce_status
+
+
+def check_freshness(ws_dir: Path, paths: dict[str, str]) -> dict[str, Any]:
+    """Compare workspace source SHA-256 hashes against ``build_manifest.json`` and assets."""
+    ws_root = ws_dir.resolve()
+    bm_path = ws_root / BUILD_MANIFEST_NAME
+    sql_dist = ws_root / paths["sql_dist_dir"]
+    sql_manifest_path = sql_dist / SQL_MANIFEST_NAME
+    cur_src_hashes = collect_src_hashes(ws_root, paths)
+    cur_sql_hashes = collect_sql_src_hashes(ws_root, paths)
+
+    if not cur_src_hashes:
+        return stage_result("freshness", Status.SKIPPED, "No source files present to verify build freshness")
+
+    stale_reasons: list[str] = []
+    bm_res = load_manifest_strict(bm_path)
+    if bm_res.status is Status.CORRUPT:
+        return stage_result(
+            "freshness",
+            Status.CORRUPT,
+            f"Corrupt {BUILD_MANIFEST_NAME}",
+            details=bm_res.to_dict(),
+            output=bm_res.reason,
+        )
+    if bm_res.status is Status.MISSING:
+        stale_assets_nomf: list[str] = []
+        for src_svg, dst_asset in discover_asset_svg_mappings(ws_root, paths):
+            if sha256_file(src_svg) != sha256_file(dst_asset):
+                src_rel = src_svg.resolve().relative_to(ws_root).as_posix()
+                dst_rel = dst_asset.resolve().relative_to(ws_root).as_posix()
+                stale_assets_nomf.append(f"{dst_rel} != {src_rel}")
+        stale_ppt_assets_nomf: list[str] = []
+        for src_svg, dst_png in discover_ppt_asset_png_mappings(ws_root, paths):
+            dst_rel = dst_png.resolve().relative_to(ws_root).as_posix()
+            if is_ppt_png_stale(src_svg, dst_png, dst_rel, {}):
+                src_rel = src_svg.resolve().relative_to(ws_root).as_posix()
+                stale_ppt_assets_nomf.append(f"{dst_rel} older than {src_rel}")
+        if stale_assets_nomf:
+            stale_reasons.append(
+                f"report/assets SVG(s) out of sync with diagrams/: {', '.join(stale_assets_nomf[:8])}"
+                + (f" (+{len(stale_assets_nomf) - 8} more)" if len(stale_assets_nomf) > 8 else "")
+            )
+        if stale_ppt_assets_nomf:
+            stale_reasons.append(
+                f"ppt/assets PNG(s) older than diagrams/: {', '.join(stale_ppt_assets_nomf[:8])}"
+                + (f" (+{len(stale_ppt_assets_nomf) - 8} more)" if len(stale_ppt_assets_nomf) > 8 else "")
+            )
+        if cur_sql_hashes and sql_dist.is_dir() and any(sql_dist.rglob("*.sql")):
+            if sql_manifest_path.is_file():
+                sres = load_json_strict_file(sql_manifest_path)
+                if sres.status == "READY" and isinstance(sres.data, dict):
+                    if (sres.data.get("src_hashes") or {}) != cur_sql_hashes:
+                        stale_reasons.append("sql/src changed since sql_manifest.json was generated")
+            else:
+                stale_reasons.append(f"Missing {BUILD_MANIFEST_NAME} and {SQL_MANIFEST_NAME}")
+        if stale_reasons:
+            nomf_details: dict[str, Any] = {}
+            if stale_assets_nomf:
+                nomf_details["stale_assets"] = stale_assets_nomf
+            if stale_ppt_assets_nomf:
+                nomf_details["stale_ppt_assets"] = stale_ppt_assets_nomf
+            return stage_result(
+                "freshness",
+                Status.STALE,
+                "Build outputs are stale; re-run build",
+                details=nomf_details or None,
+                output="\n".join(stale_reasons),
+            )
+        return stage_result("freshness", Status.SKIPPED, f"No {BUILD_MANIFEST_NAME} yet (run build first)")
+
+    bm_data = bm_res.data
+    assert bm_data is not None
+    rec_hashes = bm_data.get("src_hashes") or {}
+    if not isinstance(rec_hashes, dict):
+        return stage_result("freshness", Status.CORRUPT, f"{BUILD_MANIFEST_NAME} src_hashes must be an object")
+
+    changed = sorted(k for k, v in cur_src_hashes.items() if k in rec_hashes and rec_hashes[k] != v)
+    added = sorted(k for k in cur_src_hashes if k not in rec_hashes)
+    removed = sorted(k for k in rec_hashes if k not in cur_src_hashes)
+
+    if changed:
+        stale_reasons.append(f"Modified since build: {', '.join(changed[:8])}")
+    if added:
+        stale_reasons.append(f"Added since build: {', '.join(added[:8])}")
+    if removed:
+        stale_reasons.append(f"Removed since build: {', '.join(removed[:8])}")
+
+    if cur_sql_hashes and sql_manifest_path.is_file():
+        sres = load_json_strict_file(sql_manifest_path)
+        if sres.status == "READY" and isinstance(sres.data, dict):
+            rec_sql = sres.data.get("src_hashes") or {}
+            if isinstance(rec_sql, dict) and rec_sql != cur_sql_hashes:
+                stale_reasons.append("sql/src hashes differ from sql/dist/sql_manifest.json")
+
+    stale_assets: list[str] = []
+    for src_svg, dst_asset in discover_asset_svg_mappings(ws_root, paths):
+        if sha256_file(src_svg) != sha256_file(dst_asset):
+            src_rel = src_svg.resolve().relative_to(ws_root).as_posix()
+            dst_rel = dst_asset.resolve().relative_to(ws_root).as_posix()
+            stale_assets.append(f"{dst_rel} != {src_rel}")
+    if stale_assets:
+        stale_reasons.append(
+            f"report/assets SVG(s) out of sync with diagrams/: {', '.join(stale_assets[:8])}"
+            + (f" (+{len(stale_assets) - 8} more)" if len(stale_assets) > 8 else "")
+        )
+
+    recorded_ppt_src: dict[str, str] = {}
+    if isinstance(bm_data.get("dist_files"), list):
+        for item in bm_data["dist_files"]:
+            if isinstance(item, dict) and item.get("path") and item.get("source_svg_sha256"):
+                recorded_ppt_src[str(item["path"])] = str(item["source_svg_sha256"])
+    stale_ppt_assets: list[str] = []
+    for src_svg, dst_png in discover_ppt_asset_png_mappings(ws_root, paths):
+        dst_rel = dst_png.resolve().relative_to(ws_root).as_posix()
+        if is_ppt_png_stale(src_svg, dst_png, dst_rel, recorded_ppt_src):
+            src_rel = src_svg.resolve().relative_to(ws_root).as_posix()
+            stale_ppt_assets.append(f"{dst_rel} out of sync with {src_rel}")
+    if stale_ppt_assets:
+        stale_reasons.append(
+            f"ppt/assets PNG(s) out of sync with diagrams/: {', '.join(stale_ppt_assets[:8])}"
+            + (f" (+{len(stale_ppt_assets) - 8} more)" if len(stale_ppt_assets) > 8 else "")
+        )
+
+    if stale_reasons:
+        return stage_result(
+            "freshness",
+            Status.STALE,
+            (
+                f"Build artifacts are STALE ({len(changed)} modified, {len(added)} added, "
+                f"{len(removed)} removed, {len(stale_assets)} stale asset SVG(s), "
+                f"{len(stale_ppt_assets)} stale PPT PNG(s))"
+            ),
+            details={
+                "modified": changed,
+                "added": added,
+                "removed": removed,
+                "stale_assets": stale_assets,
+                "stale_ppt_assets": stale_ppt_assets,
+            },
+            output="\n".join(stale_reasons),
+        )
+
+    return stage_result(
+        "freshness",
+        Status.PASS,
+        f"All {len(cur_src_hashes)} source file(s) match {BUILD_MANIFEST_NAME} (encoding={bm_data.get('encoding_mode')})",
+        details={"encoding_mode": bm_data.get("encoding_mode"), "src_count": len(cur_src_hashes)},
+    )
+
+
+def check_artifact_integrity_stage(
+    ws_dir: Path,
+    paths: dict[str, str],
+    *,
+    profile: str,
+    strict: bool,
+) -> dict[str, Any]:
+    """Independent integrity gate for ``build_manifest.json`` and deliverables (#04, T21-T23/T32)."""
+    ws_root = ws_dir.resolve()
+    bm_path = ws_root / BUILD_MANIFEST_NAME
+    bm_res = load_manifest_strict(bm_path)
+
+    if bm_res.status is Status.CORRUPT:
+        return stage_result(
+            "artifact_integrity",
+            Status.CORRUPT,
+            f"CORRUPT: {bm_res.reason}",
+            details=bm_res.to_dict(),
+            output="\n".join(bm_res.errors),
+        )
+
+    if bm_res.status is Status.MISSING:
+        deliv_dir = ws_root / paths["deliverables_dir"]
+        sql_dist = ws_root / paths["sql_dist_dir"]
+        has_outputs = deliv_dir.exists() or (sql_dist.is_dir() and any(sql_dist.rglob("*.sql")))
+        if profile == "release" or strict or has_outputs:
+            # In draft --strict on a truly empty scaffold (no authored specs and no outputs),
+            # keep graceful SKIPPED so empty scaffolds pass draft check.
+            has_specs = bool(collect_src_hashes(ws_root, paths))
+            if profile != "release" and not has_outputs and not has_specs:
+                return stage_result(
+                    "artifact_integrity",
+                    Status.SKIPPED,
+                    f"No {BUILD_MANIFEST_NAME} yet (empty draft workspace)",
+                )
+            return stage_result(
+                "artifact_integrity",
+                Status.MISSING,
+                f"MISSING: {BUILD_MANIFEST_NAME} not found",
+                details=bm_res.to_dict(),
+                output=bm_res.reason,
+            )
+        return stage_result(
+            "artifact_integrity",
+            Status.SKIPPED,
+            f"No {BUILD_MANIFEST_NAME} yet (run build first)",
+        )
+
+    report = check_artifact_integrity(
+        ws_root,
+        bm_res,
+        deliverables_dir=paths["deliverables_dir"],
+        profile=profile,
+    )
+    out_lines = [f"[{iss.status.value}] {iss.code} {iss.path}: {iss.message}" for iss in report.issues]
+    return stage_result(
+        "artifact_integrity",
+        report.status,
+        report.summary(),
+        details=report.to_dict(),
+        output=trim_output("\n".join(out_lines), max_lines=14),
+    )
+
+
+def check_qa(
+    ws_dir: Path,
+    paths: dict[str, str],
+    *,
+    strict: bool,
+    profile: str,
+) -> dict[str, Any]:
+    if not QA_SCRIPT.is_file():
+        return stage_result("qa", Status.SKIPPED, f"Tool missing: {QA_SCRIPT.name}")
+
+    ws_root = ws_dir.resolve()
+    dfd_dir = ws_root / paths["dfd_dir"]
+    dfd_bundle_ext = ws_root / "specs" / "dfd_bundle.json"
+    dfd_dir_files = list_json_files(dfd_dir)
+    has_dfd_dir = bool(dfd_dir_files)
+    has_dfd_ext_bundle = dfd_bundle_ext.is_file() and not has_dfd_dir
+
+    tfd_dir = ws_root / paths["tfd_dir"]
+    has_tfd = bool(list_json_files(tfd_dir))
+
+    dd_path = ws_root / paths["dd_file"]
+    dd_state, dd_res = inspect_dd_file(dd_path)
+    rel_path = ws_root / paths["relations_file"]
+    rel_state, rel_res = inspect_relations_file(rel_path)
+    deck_path = ws_root / paths["ppt_deck_file"]
+    deck_state, deck_res = inspect_deck_file(deck_path)
+    facts_path = ws_root / paths["facts_file"]
+    facts_state, facts_res = inspect_facts_file(facts_path)
+    er_file = pick_er_file(ws_root / paths["er_dir"])
+    practicum_path = ws_root / MANIFEST_NAME
+
+    pre_errors: list[str] = []
+    if dd_state in ("EMPTY", "INVALID"):
+        pre_errors.append(dd_res.format_error())
+    if rel_state in ("EMPTY", "INVALID"):
+        pre_errors.append(rel_res.format_error())
+    if deck_state in ("EMPTY", "INVALID"):
+        pre_errors.append(deck_res.format_error())
+    if facts_state in ("EMPTY", "INVALID"):
+        pre_errors.append(facts_res.format_error())
+    for d in (dfd_dir, tfd_dir, ws_root / paths["er_dir"]):
+        for jf in list_json_files(d):
+            jres = load_json_strict_file(jf)
+            if jres.status in ("EMPTY", "INVALID"):
+                pre_errors.append(jres.format_error())
+    if has_dfd_ext_bundle:
+        bres = load_json_strict_file(dfd_bundle_ext)
+        if bres.status in ("EMPTY", "INVALID"):
+            pre_errors.append(bres.format_error())
+
+    if pre_errors:
+        return stage_result(
+            "qa",
+            Status.FAIL,
+            f"INVALID JSON detected in {len(pre_errors)} spec file(s)",
+            details={"status_reason": "INVALID_JSON"},
+            output="\n".join(pre_errors),
+        )
+
+    has_dd = dd_state == "READY"
+    has_rel = rel_state == "READY"
+    has_deck = deck_state == "READY"
+    has_facts = facts_state == "READY"
+    sql_src_dir = ws_root / paths["sql_src_dir"]
+    sql_dist_dir = ws_root / paths["sql_dist_dir"]
+    sql_dir_for_qa: Path | None = None
+    if sql_src_dir.is_dir() and list(sql_src_dir.rglob("*.sql")):
+        sql_dir_for_qa = sql_src_dir
+    elif sql_dist_dir.is_dir() and list(sql_dist_dir.rglob("*.sql")):
+        sql_dir_for_qa = sql_dist_dir
+
+    if not any((has_dfd_dir, has_dfd_ext_bundle, has_tfd, has_dd, er_file, has_rel)):
+        if profile == "release":
+            return stage_result(
+                "qa",
+                Status.INCOMPLETE,
+                "Release profile requires TFD, 3-layer DFD, DD, E-R, and relations specs (workspace is empty)",
+            )
+        return stage_result("qa", Status.SKIPPED, "No DFD/TFD/DD/ER/relations specs authored yet")
+
+    cmd = [sys.executable, str(QA_SCRIPT), "--json", "--profile", profile, "--validate-schemas"]
+    checked: list[str] = []
+    if has_dfd_dir:
+        cmd.extend(["--dfd-dir", str(dfd_dir)])
+        checked.append("DFD")
+    elif has_dfd_ext_bundle:
+        cmd.extend(["--dfd", str(dfd_bundle_ext)])
+        checked.append("DFD")
+    if has_tfd:
+        cmd.extend(["--tfd-dir", str(tfd_dir)])
+        checked.append("TFD")
+    if has_dd:
+        cmd.extend(["--dd", str(dd_path)])
+        checked.append("DD")
+    if er_file:
+        cmd.extend(["--er", str(er_file)])
+        checked.append("ER")
+    if has_rel:
+        cmd.extend(["--relations", str(rel_path)])
+        checked.append("REL")
+    if sql_dir_for_qa is not None:
+        cmd.extend(["--sql-dir", str(sql_dir_for_qa)])
+        checked.append("SQL")
+    if has_deck:
+        cmd.extend(["--deck", str(deck_path)])
+        checked.append("DECK")
+    if has_facts:
+        cmd.extend(["--facts", str(facts_path)])
+        checked.append("FACTS")
+    if practicum_path.is_file():
+        cmd.extend(["--practicum", str(practicum_path)])
+    if strict:
+        cmd.append("--strict")
+
+    proc = run_cmd(cmd)
+    parsed = None
+    try:
+        parsed = json.loads(proc.stdout)
+    except Exception:
+        pass
+
+    if isinstance(parsed, dict) and isinstance(parsed.get("counts"), dict):
+        cnt = parsed["counts"]
+        errs = int(cnt.get("errors", 0))
+        warns = int(cnt.get("warnings", 0))
+        qa_status = str(parsed.get("status") or ("PASS" if proc.returncode == 0 else "FAIL"))
+        unknown_nf_rels = [
+            r["name"]
+            for r in (parsed.get("relations") or [])
+            if isinstance(r, dict) and str(r.get("normal_form") or "").upper() == "UNKNOWN"
+        ]
+        if errs > 0 or (strict and warns > 0):
+            status = Status.FAIL
+        elif unknown_nf_rels:
+            status = Status.UNKNOWN
+        elif qa_status in ("INCOMPLETE", "UNKNOWN"):
+            status = coerce_status(qa_status)
+        else:
+            status = Status.PASS if proc.returncode == 0 else Status.FAIL
+
+        summary = f"Checked {'/'.join(checked)} [profile={profile}]: {errs} error(s), {warns} warning(s)"
+        if unknown_nf_rels:
+            summary += f"; UNKNOWN NF: {', '.join(unknown_nf_rels)}"
+        detail_lines: list[str] = []
+        if status is not Status.PASS:
+            for iss in parsed.get("issues", []):
+                if iss.get("severity") in ("error", "warning"):
+                    detail_lines.append(f"{str(iss.get('severity')).upper()} {iss.get('code')}: {iss.get('message')}")
+        return stage_result(
+            "qa",
+            status,
+            summary,
+            details={
+                "checked": checked,
+                "counts": cnt,
+                "unknown_nf_relations": unknown_nf_rels,
+                "dfd_levels": (parsed.get("dfd") or {}).get("levels_present", []),
+                "cross": parsed.get("cross"),
+            },
+            output=trim_output("\n".join(detail_lines), max_lines=14),
+        )
+
+    return stage_result(
+        "qa",
+        Status.PASS if proc.returncode == 0 else Status.FAIL,
+        f"check_artifacts.py exited {proc.returncode} ({'/'.join(checked)})",
+        output=trim_output(proc.stderr or proc.stdout),
+    )
+
+
+def check_oracle(ws_dir: Path, paths: dict[str, str], *, strict: bool, profile: str) -> dict[str, Any]:
+    if not ORACLE_VAL_SCRIPT.is_file():
+        return stage_result("oracle", Status.SKIPPED, f"Tool missing: {ORACLE_VAL_SCRIPT.name}")
+
+    ws_root = ws_dir.resolve()
+    dist_dir = ws_root / paths["sql_dist_dir"]
+    src_dir = ws_root / paths["sql_src_dir"]
+    src_sql = sorted(src_dir.rglob("*.sql")) if src_dir.is_dir() else []
+    dist_sql = sorted(dist_dir.rglob("*.sql")) if dist_dir.is_dir() else []
+
+    if not src_sql and not dist_sql:
+        if profile == "release":
+            return stage_result("oracle", Status.INCOMPLETE, "No .sql files in sql/src/ or sql/dist/")
+        return stage_result("oracle", Status.SKIPPED, "No .sql files in sql/dist/ or sql/src/")
+
+    rel_path = ws_root / paths["relations_file"]
+    rel_state, _ = inspect_relations_file(rel_path)
+
+    def _run_val(target: Path) -> tuple[int, dict[str, Any] | None, str]:
+        cmd = [sys.executable, str(ORACLE_VAL_SCRIPT), str(target), "--encoding", "auto", "--json"]
+        if rel_state == "READY":
+            cmd.extend(["--relations", str(rel_path)])
+        if strict:
+            cmd.append("--strict")
+        proc = run_cmd(cmd)
+        parsed = None
+        try:
+            parsed = json.loads(proc.stdout)
+        except Exception:
+            pass
+        return proc.returncode, parsed, trim_output(proc.stderr or proc.stdout, max_lines=10)
+
+    sub_reports: dict[str, Any] = {}
+    detail_lines: list[str] = []
+    any_fail = False
+    is_stale = False
+    total_errs = 0
+    total_warns = 0
+
+    for label, target, files in (
+        (paths["sql_src_dir"], src_dir, src_sql),
+        (paths["sql_dist_dir"], dist_dir, dist_sql),
+    ):
+        if not files:
+            continue
+        rc, parsed, raw_out = _run_val(target)
+        if isinstance(parsed, dict) and isinstance(parsed.get("summary"), dict):
+            s = parsed["summary"]
+            errs = int(s.get("error_count", 0))
+            warns = int(s.get("warning_count", 0))
+            total_errs += errs
+            total_warns += warns
+            sub_reports[label] = {
+                "files": len(files),
+                "error_count": errs,
+                "warning_count": warns,
+                "encoding_mode": s.get("encoding_mode", "auto"),
+            }
+            if rc != 0:
+                any_fail = True
+                for iss in parsed.get("issues", []):
+                    detail_lines.append(
+                        f"[{label} {iss.get('severity')}] {iss.get('code')} {Path(str(iss.get('file', ''))).name}:{iss.get('line')} - {iss.get('message')}"
+                    )
+        else:
+            if rc != 0:
+                any_fail = True
+                detail_lines.append(f"[{label}] validate_oracle_sql.py exited {rc}: {raw_out}")
+
+    if src_sql:
+        sql_manifest_path = dist_dir / SQL_MANIFEST_NAME
+        cur_sql_hashes = collect_sql_src_hashes(ws_root, paths)
+        if not dist_sql:
+            is_stale = True
+            detail_lines.append("sql/src/ has SQL files but sql/dist/ has not been packaged yet.")
+        elif sql_manifest_path.is_file():
+            mres = load_json_strict_file(sql_manifest_path)
+            if mres.status == "READY" and isinstance(mres.data, dict):
+                if (mres.data.get("src_hashes") or {}) != cur_sql_hashes:
+                    is_stale = True
+                    detail_lines.append("sql/src/ content changed since sql/dist/sql_manifest.json was built.")
+            else:
+                any_fail = True
+                detail_lines.append(mres.format_error() or f"Invalid {SQL_MANIFEST_NAME}")
+
+    if any_fail:
+        status = Status.FAIL
+    elif is_stale:
+        status = Status.STALE
+    else:
+        status = Status.PASS
+
+    parts = [f"{k}={v['files']}f({v['error_count']}e/{v['warning_count']}w)" for k, v in sub_reports.items()]
+    summary = f"Scanned {', '.join(parts)}: {total_errs} error(s), {total_warns} warning(s)"
+    if is_stale and not any_fail:
+        summary += " [STALE vs sql/src]"
+    return stage_result(
+        "oracle",
+        status,
+        summary,
+        details={"sub_reports": sub_reports, "stale": is_stale, "error_count": total_errs, "warning_count": total_warns},
+        output=trim_output("\n".join(detail_lines), max_lines=14),
+    )
+
+
+def check_ppt(
+    ws_dir: Path,
+    paths: dict[str, str],
+    ppt_cfg: dict[str, Any],
+    *,
+    strict: bool,
+    profile: str,
+    config: CourseConfig | None = None,
+) -> dict[str, Any]:
+    if not PPT_AUDIT_SCRIPT.is_file():
+        return stage_result("ppt", Status.SKIPPED, f"Tool missing: {PPT_AUDIT_SCRIPT.name}")
+
+    ws_root = ws_dir.resolve()
+    pptx_file = pick_pptx_file(ws_root / paths["ppt_dir"], ws_root / paths["ppt_out_file"])
+    if pptx_file is None:
+        if profile == "release":
+            return stage_result("ppt", Status.INCOMPLETE, f"No built .pptx found under {paths['ppt_dir']}/")
+        return stage_result("ppt", Status.SKIPPED, f"No built .pptx found under {paths['ppt_dir']}/")
+
+    cfg = config if config is not None else load_course_config()
+    fail_on = "medium" if (strict or profile == "release") else "high"
+    expected_minutes = str(ppt_cfg.get("expected_minutes", cfg.defense_minutes))
+    cmd = [
+        sys.executable,
+        str(PPT_AUDIT_SCRIPT),
+        str(pptx_file),
+        "--expected-minutes",
+        expected_minutes,
+        "--fail-on",
+        fail_on,
+        "--json",
+    ]
+    proc = run_cmd(cmd)
+    parsed = None
+    try:
+        parsed = json.loads(proc.stdout)
+    except Exception:
+        pass
+
+    if isinstance(parsed, dict) and isinstance(parsed.get("finding_counts"), dict):
+        fc = parsed["finding_counts"]
+        high = int(fc.get("high", 0))
+        med = int(fc.get("medium", 0))
+        low = int(fc.get("low", 0))
+        est = parsed.get("estimated_speaking_minutes", 0)
+        slides = parsed.get("slide_count", 0)
+        status = Status.PASS if proc.returncode == 0 else Status.FAIL
+        summary = (
+            f"{pptx_file.relative_to(ws_root).as_posix()} ({slides} slides, ~{est} min): "
+            f"high={high}, medium={med}, low={low} (fail-on={fail_on})"
+        )
+        detail_lines: list[str] = []
+        if status is Status.FAIL:
+            for f in parsed.get("findings", []):
+                slide_lbl = f"s{f['slide']}" if f.get("slide") else "deck"
+                detail_lines.append(f"[{str(f.get('severity')).upper()}] {slide_lbl} {f.get('code')}: {f.get('message')}")
+        return stage_result(
+            "ppt",
+            status,
+            summary,
+            details={"file": pptx_file.relative_to(ws_root).as_posix(), "finding_counts": fc, "estimated_minutes": est},
+            output=trim_output("\n".join(detail_lines), max_lines=12),
+        )
+
+    return stage_result(
+        "ppt",
+        Status.PASS if proc.returncode == 0 else Status.FAIL,
+        f"audit_pptx_quality.py exited {proc.returncode}",
+        output=trim_output(proc.stderr or proc.stdout),
+    )
+
+
+def check_release_completeness(
+    ws_dir: Path,
+    paths: dict[str, str],
+    manifest_res: Any,
+    qa_stage: dict[str, Any],
+    *,
+    config: CourseConfig | None = None,
+) -> dict[str, Any]:
+    """Verify full deliverable completeness and required tools for ``--profile release``."""
+    ws_root = ws_dir.resolve()
+    cfg = config if config is not None else load_course_config()
+    req_dfd = cfg.dfd_levels
+    missing: list[str] = []
+
+    if manifest_res.status != "READY":
+        missing.append(MANIFEST_NAME)
+    if not list_json_files(ws_root / paths["tfd_dir"]):
+        missing.append(f"{paths['tfd_dir']}/*.json (TFD)")
+    dfd_levels = set((qa_stage.get("details") or {}).get("dfd_levels") or [])
+    if not dfd_levels_complete(dfd_levels, required_levels=req_dfd):
+        missing.append(f"complete {req_dfd}-layer DFD (present={sorted(dfd_levels)})")
+    dd_state, _ = inspect_dd_file(ws_root / paths["dd_file"])
+    if dd_state != "READY":
+        missing.append(paths["dd_file"])
+    if not list_json_files(ws_root / paths["er_dir"]):
+        missing.append(f"{paths['er_dir']}/*.json (E-R)")
+    rel_state, _ = inspect_relations_file(ws_root / paths["relations_file"])
+    if rel_state != "READY":
+        missing.append(paths["relations_file"])
+    sql_src = ws_root / paths["sql_src_dir"]
+    if not (sql_src.is_dir() and list(sql_src.rglob("*.sql"))):
+        missing.append(f"{paths['sql_src_dir']}/*.sql")
+    sql_dist = ws_root / paths["sql_dist_dir"]
+    if not (sql_dist.is_dir() and list(sql_dist.rglob("*.sql"))):
+        missing.append(f"{paths['sql_dist_dir']}/ (packaged SQL)")
+    if not find_typst_bin():
+        missing.append("typst CLI (required in release profile for course paper PDF)")
+    if not pick_paper_pdf(ws_root / paths["report_dir"]):
+        missing.append(f"{paths['report_dir']}/*.pdf (course paper PDF)")
+    if not pick_pptx_file(ws_root / paths["ppt_dir"], ws_root / paths["ppt_out_file"]):
+        missing.append(paths["ppt_out_file"])
+    deliv_root = ws_root / paths["deliverables_dir"]
+    if not deliv_root.is_dir() or not (deliv_root / "01-需求分析").is_dir():
+        missing.append(f"{paths['deliverables_dir']}/ (run build)")
+
+    if missing:
+        return stage_result(
+            "release",
+            Status.INCOMPLETE,
+            f"Release incomplete: {len(missing)} required item(s) or tool(s) missing",
+            details={"missing": missing},
+            output="\n".join(f"- {m}" for m in missing),
+        )
+    return stage_result(
+        "release",
+        Status.PASS,
+        "All required release deliverables and tools are present",
+        details={"missing": []},
+    )
+
+
+def compute_check_overall(
+    stages: list[dict[str, Any]],
+    *,
+    profile: str,
+    strict: bool,
+) -> tuple[str, bool]:
+    """Compute trustworthy ``(overall_status, ok)`` from check stage results.
+
+    Guarantees:
+    - Any non-PASS/non-SKIPPED ``artifact_integrity`` status strictly blocks ``PASS``.
+    - In ``draft --strict``, ``STALE`` is surfaced explicitly instead of being masked by
+      optional-tool ``INCOMPLETE`` (T01).
+    - In ``release``, any non-PASS status (including ``SKIPPED``/``UNKNOWN``/``INCOMPLETE``)
+      blocks ``PASS``.
+    """
+    status_by_stage = {str(s.get("stage") or ""): coerce_status(str(s.get("status") or "UNKNOWN")) for s in stages}
+    statuses = list(status_by_stage.values())
+    status_set = set(statuses)
+    integrity_st = status_by_stage.get("artifact_integrity")
+
+    # Hard rule (#04): non-PASS artifact_integrity must NEVER allow Overall: PASS.
+    integrity_blocking = integrity_st is not None and integrity_st not in (Status.PASS, Status.SKIPPED)
+
+    if profile == "release":
+        if all(st is Status.PASS for st in statuses) and statuses:
+            return Status.PASS.value, True
+        agg = aggregate_status(statuses)
+        if agg is Status.SKIPPED:
+            return Status.INCOMPLETE.value, False
+        return agg.value, False
+
+    # Draft profile
+    severe_hard = {Status.CORRUPT, Status.FAIL, Status.MISSING, Status.MODIFIED}
+    present_severe = status_set & severe_hard
+    if present_severe:
+        return aggregate_status(present_severe).value, False
+
+    if integrity_blocking:
+        assert integrity_st is not None
+        return integrity_st.value, False
+
+    # T01: In draft --strict, surface STALE clearly rather than masking with INCOMPLETE.
+    if strict and Status.STALE in status_set:
+        return Status.STALE.value, False
+
+    if Status.UNKNOWN in status_set:
+        return Status.UNKNOWN.value, False
+
+    if Status.INCOMPLETE in status_set:
+        return Status.INCOMPLETE.value, False
+
+    return Status.PASS.value, True

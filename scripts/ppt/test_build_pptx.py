@@ -111,6 +111,8 @@ def test_sample_defense_deck(tmp: Path) -> None:
         [sys.executable, str(BUILD_SCRIPT), "--spec", str(SAMPLE_SPEC), "--out", str(out), "--json"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert proc.returncode == 0, f"build_pptx failed ({proc.returncode}):\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
@@ -141,6 +143,8 @@ def test_sample_defense_deck(tmp: Path) -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert audit_proc.returncode == 0, f"audit failed:\n{audit_proc.stdout}\n{audit_proc.stderr}"
@@ -183,6 +187,8 @@ def test_legacy_takeaway_ignored_and_no_empty_placeholder(tmp: Path) -> None:
         [sys.executable, str(BUILD_SCRIPT), "--spec", str(spec_path), "--out", str(out_pptx), "--json"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert proc.returncode == 0, f"compat build failed:\n{proc.stdout}\n{proc.stderr}"
@@ -254,6 +260,8 @@ def test_embedded_png_and_jpeg_parser(tmp: Path) -> None:
         [sys.executable, str(BUILD_SCRIPT), "--spec", str(spec_path), "--out", str(out_pptx), "--json"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert proc.returncode == 0, f"img deck build failed:\n{proc.stdout}\n{proc.stderr}"

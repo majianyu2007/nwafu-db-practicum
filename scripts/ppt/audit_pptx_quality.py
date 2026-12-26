@@ -32,10 +32,12 @@ from pathlib import Path
 from typing import Iterable
 from xml.etree import ElementTree as ET
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(encoding="utf-8")
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from core.course_config import load_course_config
+from core.io_utils import ensure_utf8_stdio
 
 
 EMU_PER_INCH = 914400
@@ -673,7 +675,15 @@ def add_alignment_findings(findings: list[Finding], slide_no: int, shapes: list[
                 return
 
 
-def audit_pptx(path: Path, expected_minutes: float | None = None) -> dict:
+def audit_pptx(
+    path: Path,
+    expected_minutes: float | None = None,
+    course_config: str | Path | None = None,
+) -> dict:
+    if expected_minutes is None:
+        expected_minutes = float(load_course_config(course_config).defense_minutes)
+    recommended_units_min = int(round(expected_minutes * 0.65 * DEFAULT_SPEAKING_RATE_PER_MIN))
+    recommended_units_max = int(round(expected_minutes * 1.15 * DEFAULT_SPEAKING_RATE_PER_MIN))
     findings: list[Finding] = []
     slide_summaries: list[dict] = []
     total_notes_units = 0
@@ -753,6 +763,8 @@ def audit_pptx(path: Path, expected_minutes: float | None = None) -> dict:
         "notes_count": len(notes_paths),
         "notes_spoken_units": total_notes_units,
         "estimated_speaking_minutes": estimated_minutes,
+        "expected_minutes": expected_minutes,
+        "recommended_spoken_units_range": [recommended_units_min, recommended_units_max],
         "finding_counts": counts,
         "findings": [asdict(finding) for finding in findings],
         "slides": slide_summaries,
@@ -760,13 +772,20 @@ def audit_pptx(path: Path, expected_minutes: float | None = None) -> dict:
 
 
 def markdown_report(result: dict) -> str:
+    rec_range = result.get("recommended_spoken_units_range") or []
+    target_min = result.get("expected_minutes")
+    target_suffix = (
+        f", target {target_min:.1f} min / {rec_range[0]}-{rec_range[1]} units"
+        if target_min is not None and len(rec_range) == 2
+        else ""
+    )
     lines = [
         "# PPTX Quality Audit",
         "",
         f"- File: `{result['file']}`",
         f"- Slides: {result['slide_count']}",
         f"- Embedded media: {result['media_count']}",
-        f"- Notes slides: {result['notes_count']} (spoken units: {result['notes_spoken_units']}, est. ~{result['estimated_speaking_minutes']:.1f} min @ {int(DEFAULT_SPEAKING_RATE_PER_MIN)}/min)",
+        f"- Notes slides: {result['notes_count']} (spoken units: {result['notes_spoken_units']}, est. ~{result['estimated_speaking_minutes']:.1f} min @ {int(DEFAULT_SPEAKING_RATE_PER_MIN)}/min{target_suffix})",
         f"- Findings: high={result['finding_counts']['high']}, medium={result['finding_counts']['medium']}, low={result['finding_counts']['low']}",
         "",
         "## Findings",
@@ -815,16 +834,31 @@ def parse_args() -> argparse.Namespace:
         metavar="PATH",
         help="Emit raw JSON audit data: print to stdout when bare (or '-'), or write to PATH.",
     )
-    parser.add_argument("--expected-minutes", type=float, default=None, help="Target talk length in minutes (e.g. 5 for NWAFU DB practicum defense).")
+    parser.add_argument(
+        "--course-config",
+        default=None,
+        help="Optional path to course.yaml override (overrides NWAFU_COURSE_CONFIG env var).",
+    )
+    parser.add_argument(
+        "--expected-minutes",
+        type=float,
+        default=None,
+        help="Target talk length in minutes (default: from config/course.yaml requirements.defense_minutes).",
+    )
     parser.add_argument("--fail-on", choices=["high", "medium", "low", "none"], default="high")
     return parser.parse_args()
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     args = parse_args()
     if not args.pptx.exists():
         raise SystemExit(f"PPTX not found: {args.pptx}")
-    result = audit_pptx(args.pptx, expected_minutes=args.expected_minutes)
+    result = audit_pptx(
+        args.pptx,
+        expected_minutes=args.expected_minutes,
+        course_config=args.course_config,
+    )
     report = markdown_report(result)
     json_text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
     if args.json == "-":

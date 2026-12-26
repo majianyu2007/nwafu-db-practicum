@@ -25,9 +25,13 @@ from pathlib import Path
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+SCRIPTS_DIR = SCRIPT_DIR.parent
+for _p in (str(SCRIPT_DIR), str(SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
+from core.course_config import load_course_config
+from core.io_utils import ensure_utf8_stdio
 from cross_checker import CrossSummary, check_cross_consistency
 from dd_checker import DdSummary, check_dd
 from dfd_checker import DfdSummary, Issue, check_dfd, collect_dfd_paths
@@ -147,8 +151,10 @@ def run_qa(
     facts_file: str | None = None,
     profile: str = "draft",
     validate_schemas: bool = False,
+    course_config: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run requested QA checks and return a structured report dictionary."""
+    cfg = load_course_config(course_config)
     all_issues: list[Issue] = []
     dfd_summary: DfdSummary | None = None
     dd_summary: DdSummary | None = None
@@ -167,7 +173,7 @@ def run_qa(
             dfd_files or [], dfd_dirs or [], exclude_paths=exclude
         )
         all_issues.extend(path_issues)
-        dfd_summary = check_dfd(paths, profile=profile)
+        dfd_summary = check_dfd(paths, profile=profile, min_levels=cfg.dfd_levels)
         all_issues.extend(dfd_summary.issues)
         if validate_schemas:
             schema_items.extend((p, "dfd") for p in paths)
@@ -197,7 +203,12 @@ def run_qa(
                     if cand.is_file():
                         sql_schema_p = cand
                         break
-        schema_summary = check_er_and_relations(er_p, rel_p, sql_schema_path=sql_schema_p)
+        schema_summary = check_er_and_relations(
+            er_p,
+            rel_p,
+            sql_schema_path=sql_schema_p,
+            target_normal_form=cfg.normal_form,
+        )
         all_issues.extend(schema_summary.issues)
         if validate_schemas:
             if er_p is not None:
@@ -250,6 +261,10 @@ def run_qa(
         "ok": len(errors) == 0,
         "status": status,
         "profile": profile,
+        "course_config": {
+            "dfd_levels": cfg.dfd_levels,
+            "normal_form": cfg.normal_form,
+        },
         "counts": {
             "errors": len(errors),
             "warnings": len(warnings),
@@ -326,6 +341,7 @@ def _format_human(report: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Cross-Artifact Practicum QA Validator (DFD / DD / E-R -> 3NF / Cross-SSOT)."
     )
@@ -365,10 +381,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--practicum", default="", help="Path to workspace practicum.json manifest.")
     parser.add_argument("--facts", default="", help="Path to authoritative specs/project_facts.json.")
     parser.add_argument(
+        "--course-config",
+        default=None,
+        help="Optional path to course.yaml override (overrides NWAFU_COURSE_CONFIG env var).",
+    )
+    parser.add_argument(
         "--profile",
         choices=("draft", "release"),
         default="draft",
-        help="Validation profile: 'draft' (default, compatible) or 'release' (requires L0+L1+>=1 L2 DFD).",
+        help="Validation profile: 'draft' (default, compatible) or 'release' (requires full DFD depth from config/course.yaml).",
     )
     parser.add_argument(
         "--validate-schemas",
@@ -399,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
         facts_file=args.facts or None,
         profile=args.profile,
         validate_schemas=args.validate_schemas,
+        course_config=args.course_config,
     )
 
     if args.json:

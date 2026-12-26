@@ -152,6 +152,8 @@ def render_pptx_to_pngs(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if proc_lo.returncode != 0:
@@ -206,6 +208,8 @@ def render_pptx_to_pngs(
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             if proc_ras.returncode != 0:
@@ -242,6 +246,12 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    _scripts_dir = Path(__file__).resolve().parent.parent
+    if str(_scripts_dir) not in sys.path:
+        sys.path.insert(0, str(_scripts_dir))
+    from core.io_utils import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     args = parse_args()
     if args.out_dir is None and args.pdf_out is None:
         print("ERROR: provide at least one of --out-dir or --pdf-out.", file=sys.stderr)

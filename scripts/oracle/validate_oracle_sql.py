@@ -27,8 +27,12 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-DEFAULT_MIN_ROWS = 10
-DEFAULT_MAX_ROWS = 20
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from core.course_config import load_course_config
+from core.io_utils import ensure_utf8_stdio
 
 IDENT_PART = r'(?:"[A-Za-z0-9_$# ]+"|[A-Za-z][A-Za-z0-9_$#]*)'
 QUAL_IDENT = rf'(?:({IDENT_PART})\.)?({IDENT_PART})'
@@ -3077,14 +3081,27 @@ def _collect_sql_files(targets: Iterable[str]) -> list[Path]:
     return primary + mirrors
 
 
+def _load_row_bounds(course_config: str | Path | None = None) -> tuple[int, int]:
+    cfg = load_course_config(course_config)
+    return cfg.rows_min, cfg.rows_max
+
+
 def validate_paths(
     targets: list[str],
-    min_rows: int = DEFAULT_MIN_ROWS,
-    max_rows: int = DEFAULT_MAX_ROWS,
+    min_rows: int | None = None,
+    max_rows: int | None = None,
     check_bundle: bool = True,
     relations_path: str | Path | None = None,
     encoding_mode: str = "auto",
+    course_config: str | Path | None = None,
 ) -> dict[str, object]:
+    if min_rows is None or max_rows is None:
+        cfg_min, cfg_max = _load_row_bounds(course_config)
+        if min_rows is None:
+            min_rows = cfg_min
+        if max_rows is None:
+            max_rows = cfg_max
+
     if encoding_mode not in VALID_ENCODING_MODES:
         raise ValueError(
             f"Unsupported encoding mode '{encoding_mode}'. Choose from: {', '.join(VALID_ENCODING_MODES)}"
@@ -3237,6 +3254,7 @@ def _print_text_report(result: dict[str, object]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Static validator for NWAFU Oracle 19c + PL/SQL Developer SQL scripts."
     )
@@ -3262,16 +3280,21 @@ def main(argv: list[str] | None = None) -> int:
         help="Encoding mode for decoding checks: auto (reads sql_manifest.json if present), utf8, utf8-bom, gbk, or both.",
     )
     parser.add_argument(
+        "--course-config",
+        default=None,
+        help="Optional path to course.yaml override (overrides NWAFU_COURSE_CONFIG env var).",
+    )
+    parser.add_argument(
         "--min-rows",
         type=int,
-        default=DEFAULT_MIN_ROWS,
-        help=f"Minimum required INSERT rows per table (default: {DEFAULT_MIN_ROWS}).",
+        default=None,
+        help="Minimum required INSERT rows per table (default: from config/course.yaml).",
     )
     parser.add_argument(
         "--max-rows",
         type=int,
-        default=DEFAULT_MAX_ROWS,
-        help=f"Maximum required INSERT rows per table (default: {DEFAULT_MAX_ROWS}).",
+        default=None,
+        help="Maximum required INSERT rows per table (default: from config/course.yaml).",
     )
     parser.add_argument(
         "--no-bundle-checks",
@@ -3293,6 +3316,7 @@ def main(argv: list[str] | None = None) -> int:
             check_bundle=not args.no_bundle_checks,
             relations_path=args.relations,
             encoding_mode=args.encoding,
+            course_config=args.course_config,
         )
     except Exception as exc:
         if args.json:
