@@ -9,6 +9,7 @@ import os
 import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from .workspace import normalize_rel_path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_SCHEMA_PATH = REPO_ROOT / "schemas" / "build-manifest.schema.json"
+STAGE_MANIFEST_FILENAME = ".practicum-stage-manifest.json"
 _JSON_SCHEMA_MODULE_PATH = REPO_ROOT / "scripts" / "qa" / "json_schema.py"
 
 _SCHEMA_MOD_CACHE: Any = None
@@ -152,23 +154,10 @@ def load_manifest_strict(
     return ManifestLoadResult(status=Status.PASS, path=p, data=data)
 
 
-def save_manifest_atomic(
-    path: str | Path,
-    data: Mapping[str, Any],
-    *,
-    validate: bool = False,
-    schema_path: str | Path | None = None,
-) -> Path:
-    """Atomically write manifest JSON via temp file + ``os.fsync`` + ``os.replace``."""
-    target = Path(path).expanduser()
-    payload = dict(data)
-    if validate:
-        errors = validate_manifest_data(payload, schema_path=schema_path)
-        if errors:
-            raise ValueError(f"Refusing to save invalid manifest '{target.name}': {'; '.join(errors)}")
-
+def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically write JSON mapping via temp file + ``os.fsync`` + ``os.replace``."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    serialized = json.dumps(dict(payload), ensure_ascii=False, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     tmp_path = Path(tmp_name)
     try:
@@ -184,6 +173,295 @@ def save_manifest_atomic(
             pass
         raise
     return target
+
+
+def save_manifest_atomic(
+    path: str | Path,
+    data: Mapping[str, Any],
+    *,
+    validate: bool = False,
+    schema_path: str | Path | None = None,
+) -> Path:
+    """Atomically write manifest JSON via temp file + ``os.fsync`` + ``os.replace``."""
+    target = Path(path).expanduser()
+    payload = dict(data)
+    if validate:
+        errors = validate_manifest_data(payload, schema_path=schema_path)
+        if errors:
+            raise ValueError(f"Refusing to save invalid manifest '{target.name}': {'; '.join(errors)}")
+    return _atomic_write_json(target, payload)
+
+
+# ---------------------------------------------------------------------------
+# Stage Artifact Manifest (two-layer ledger, independent of build_manifest.json)
+# ---------------------------------------------------------------------------
+def stage_manifest_path(ws_root: str | Path) -> Path:
+    """Return canonical path to ``.practicum-stage-manifest.json`` inside ``ws_root``."""
+    return Path(ws_root).expanduser().resolve() / STAGE_MANIFEST_FILENAME
+
+
+def validate_stage_manifest_data(data: Any) -> list[str]:
+    """Validate parsed stage manifest JSON structure strictly."""
+    if not isinstance(data, dict):
+        return [f"$: Stage manifest root must be a JSON object, got {type(data).__name__}"]
+
+    errors: list[str] = []
+    schema_version = data.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != 1:
+        errors.append(f"$.schema_version: expected integer 1, got {schema_version!r}")
+
+    if "kind" in data and data.get("kind") != "stage_manifest":
+        errors.append(f"$.kind: expected 'stage_manifest', got {data.get('kind')!r}")
+
+    stages = data.get("stages")
+    if not isinstance(stages, dict):
+        errors.append(f"$.stages: expected JSON object, got {type(stages).__name__}")
+        return errors
+
+    for stage_name, stage_info in stages.items():
+        if not isinstance(stage_name, str) or not stage_name.strip():
+            errors.append(f"$.stages: stage name must be a non-empty string, got {stage_name!r}")
+            continue
+        if not isinstance(stage_info, dict):
+            errors.append(f"$.stages.{stage_name}: expected JSON object, got {type(stage_info).__name__}")
+            continue
+        artifacts = stage_info.get("artifacts")
+        if not isinstance(artifacts, list):
+            errors.append(
+                f"$.stages.{stage_name}.artifacts: expected list, got {type(artifacts).__name__}"
+            )
+            continue
+        for idx, item in enumerate(artifacts):
+            prefix = f"$.stages.{stage_name}.artifacts[{idx}]"
+            if not isinstance(item, dict):
+                errors.append(f"{prefix}: expected JSON object, got {type(item).__name__}")
+                continue
+            item_path = item.get("path")
+            if not isinstance(item_path, str) or not item_path.strip():
+                errors.append(f"{prefix}.path: expected non-empty string")
+            item_sha = item.get("sha256")
+            if not isinstance(item_sha, str) or not item_sha.strip():
+                errors.append(f"{prefix}.sha256: expected non-empty string")
+            item_origin = item.get("origin")
+            if not isinstance(item_origin, str) or not item_origin.strip():
+                errors.append(f"{prefix}.origin: expected non-empty string")
+            if "size" in item and (
+                isinstance(item["size"], bool) or not isinstance(item["size"], int) or item["size"] < 0
+            ):
+                errors.append(f"{prefix}.size: expected non-negative integer")
+            if "inputs" in item and (
+                not isinstance(item["inputs"], list)
+                or not all(isinstance(x, str) for x in item["inputs"])
+            ):
+                errors.append(f"{prefix}.inputs: expected list of strings")
+            if "input_hashes" in item and (
+                not isinstance(item["input_hashes"], dict)
+                or not all(isinstance(k, str) and isinstance(v, str) for k, v in item["input_hashes"].items())
+            ):
+                errors.append(f"{prefix}.input_hashes: expected object mapping string -> string")
+            if "producer" in item and not isinstance(item["producer"], str):
+                errors.append(f"{prefix}.producer: expected string")
+            if "build_id" in item and not isinstance(item["build_id"], str):
+                errors.append(f"{prefix}.build_id: expected string")
+
+    return errors
+
+
+def load_stage_manifest_strict(path: str | Path) -> ManifestLoadResult:
+    """Strictly load and validate ``.practicum-stage-manifest.json``.
+
+    Returns:
+    - ``Status.MISSING`` if the file does not exist.
+    - ``Status.CORRUPT`` if unreadable, invalid UTF-8/JSON, empty, or structurally invalid.
+    - ``Status.PASS`` with ``data`` populated if valid.
+    """
+    p = Path(path).expanduser()
+    if not p.exists():
+        msg = f"Stage manifest not found: {p}"
+        return ManifestLoadResult(status=Status.MISSING, path=p, errors=[msg], reason=msg)
+    if not p.is_file():
+        msg = f"Stage manifest path is not a regular file: {p}"
+        return ManifestLoadResult(status=Status.CORRUPT, path=p, errors=[msg], reason=msg)
+
+    try:
+        raw_bytes = p.read_bytes()
+    except OSError as exc:
+        msg = f"Unable to read stage manifest '{p.name}': {exc}"
+        return ManifestLoadResult(status=Status.CORRUPT, path=p, errors=[msg], reason=msg)
+
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        lineno = raw_bytes[: exc.start].count(b"\n") + 1
+        last_nl = raw_bytes[: exc.start].rfind(b"\n")
+        colno = exc.start - last_nl
+        msg = f"Invalid UTF-8 in stage manifest '{p.name}:{lineno}:{colno}': {exc.reason}"
+        return ManifestLoadResult(status=Status.CORRUPT, path=p, errors=[msg], reason=msg)
+
+    if not text.strip():
+        msg = f"Empty stage manifest file: {p.name}"
+        return ManifestLoadResult(status=Status.CORRUPT, path=p, errors=[msg], reason=msg)
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        msg = f"Invalid JSON in stage manifest '{p.name}:{exc.lineno}:{exc.colno}': {exc.msg}"
+        return ManifestLoadResult(status=Status.CORRUPT, path=p, errors=[msg], reason=msg)
+
+    errors = validate_stage_manifest_data(data)
+    if errors:
+        reason = f"Stage manifest validation failed for '{p.name}': {errors[0]}"
+        return ManifestLoadResult(status=Status.CORRUPT, path=p, data=None, errors=errors, reason=reason)
+
+    return ManifestLoadResult(status=Status.PASS, path=p, data=data)
+
+
+def save_stage_manifest_atomic(
+    path: str | Path,
+    data: Mapping[str, Any],
+    *,
+    validate: bool = True,
+) -> Path:
+    """Atomically write ``.practicum-stage-manifest.json``."""
+    target = Path(path).expanduser()
+    payload = dict(data)
+    if validate:
+        errors = validate_stage_manifest_data(payload)
+        if errors:
+            raise ValueError(
+                f"Refusing to save invalid stage manifest '{target.name}': {'; '.join(errors)}"
+            )
+    return _atomic_write_json(target, payload)
+
+
+def _normalize_stage_input_rel(root: Path, item: str | Path) -> str:
+    raw = Path(item).expanduser()
+    if raw.is_absolute():
+        try:
+            return normalize_rel_path(raw.resolve().relative_to(root).as_posix())
+        except ValueError:
+            pass
+    return normalize_rel_path(item)
+
+
+def record_stage_artifacts(
+    ws_root: str | Path,
+    stage_name: str,
+    artifacts: Iterable[Mapping[str, Any] | str | Path],
+    build_id: str,
+    encoding_mode: str | None = None,
+) -> Path:
+    """Record a succeeded build stage's artifacts in ``.practicum-stage-manifest.json``.
+
+    Independent of the release manifest ``build_manifest.json``: partial builds
+    (e.g. ``--only ppt``) and succeeded stages before a later failure are recorded
+    here immediately so retries can safely update unmodified tool outputs while
+    ``build_manifest.json`` stays absent or on the previous full release.
+    """
+    clean_stage = stage_name.strip()
+    if not clean_stage:
+        raise ValueError("stage_name must be a non-empty string")
+    if not isinstance(build_id, str) or not build_id.strip():
+        raise ValueError("build_id must be a non-empty string")
+
+    root = Path(ws_root).expanduser().resolve()
+    sm_path = stage_manifest_path(root)
+    existing = load_stage_manifest_strict(sm_path)
+    if existing.status is Status.CORRUPT:
+        raise ValueError(
+            f"Refusing to overwrite corrupt stage manifest '{sm_path.name}': {existing.reason}"
+        )
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if existing.status is Status.PASS and existing.data is not None:
+        payload: dict[str, Any] = dict(existing.data)
+        stages: dict[str, Any] = dict(existing.data.get("stages") or {})
+    else:
+        payload = {"schema_version": 1, "kind": "stage_manifest"}
+        stages = {}
+
+    normalized_entries: list[dict[str, Any]] = []
+    for item in artifacts:
+        if isinstance(item, Mapping):
+            raw_path = item.get("path")
+            if not raw_path:
+                raise ValueError(f"Stage '{clean_stage}' artifact entry is missing 'path'")
+            rel = _normalize_stage_input_rel(root, str(raw_path))
+            fp = (root / rel).resolve()
+            raw_sha = item.get("sha256")
+            if isinstance(raw_sha, str) and raw_sha.strip():
+                sha_val = raw_sha.strip().lower()
+            else:
+                sha_val = sha256_file(fp)
+            raw_size = item.get("size")
+            if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0:
+                size_val = raw_size
+            else:
+                size_val = fp.stat().st_size
+            raw_inputs = item.get("inputs")
+            norm_inputs: list[str] = []
+            if isinstance(raw_inputs, Iterable) and not isinstance(raw_inputs, (str, bytes)):
+                norm_inputs = [_normalize_stage_input_rel(root, inp) for inp in raw_inputs if str(inp).strip()]
+            raw_input_hashes = item.get("input_hashes")
+            input_hashes: dict[str, str] = {}
+            if isinstance(raw_input_hashes, Mapping):
+                for k, v in raw_input_hashes.items():
+                    if isinstance(v, str) and v.strip():
+                        input_hashes[_normalize_stage_input_rel(root, str(k))] = v.strip().lower()
+            for inp_rel in norm_inputs:
+                if inp_rel not in input_hashes:
+                    inp_fp = root / inp_rel
+                    if inp_fp.is_file():
+                        input_hashes[inp_rel] = sha256_file(inp_fp)
+
+            entry: dict[str, Any] = {
+                "path": rel,
+                "stage": clean_stage,
+                "producer": str(item.get("producer") or ""),
+                "inputs": norm_inputs,
+                "input_hashes": input_hashes,
+                "sha256": sha_val,
+                "size": size_val,
+                "origin": str(item.get("origin") or "generated").strip().lower(),
+                "build_id": str(item.get("build_id") or build_id),
+            }
+            if encoding_mode is not None:
+                entry["encoding"] = encoding_mode
+            elif isinstance(item.get("encoding"), str) and item["encoding"]:
+                entry["encoding"] = item["encoding"]
+            normalized_entries.append(entry)
+        else:
+            rel = _normalize_stage_input_rel(root, item)
+            built = build_artifact_entry(
+                root,
+                rel,
+                stage=clean_stage,
+                encoding=encoding_mode or "utf-8",
+                origin="generated",
+            )
+            built.setdefault("producer", "")
+            built.setdefault("inputs", [])
+            built.setdefault("input_hashes", {})
+            built["build_id"] = build_id
+            normalized_entries.append(built)
+
+    stage_record: dict[str, Any] = {
+        "build_id": build_id,
+        "updated_at": now_iso,
+        "artifacts": normalized_entries,
+    }
+    if encoding_mode is not None:
+        stage_record["encoding_mode"] = encoding_mode
+    stages[clean_stage] = stage_record
+
+    payload["schema_version"] = 1
+    payload["kind"] = "stage_manifest"
+    payload["updated_at"] = now_iso
+    payload["last_build_id"] = build_id
+    if encoding_mode is not None:
+        payload["encoding_mode"] = encoding_mode
+    payload["stages"] = stages
+    return save_stage_manifest_atomic(sm_path, payload, validate=True)
 
 
 def build_artifact_entry(

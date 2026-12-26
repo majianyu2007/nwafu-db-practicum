@@ -21,11 +21,14 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from core import (
+    COMMITTED_TRANSACTION_STATES,
     HARD_FAILURE_STATUSES,
     MANAGED_MARKER,
     NON_PASS_STATUSES,
     REQUIRED_RELEASE_SUBDIRS,
+    STAGE_MANIFEST_FILENAME,
     Status,
+    TransactionState,
     WorkspaceBuildLock,
     WorkspaceLockError,
     WorkspaceSecurityError,
@@ -36,7 +39,9 @@ from core import (
     build_artifact_entry,
     check_artifact_integrity,
     coerce_status,
+    collect_stage_manifest_entries,
     compute_course_config_sha256,
+    diff_directory_snapshots,
     discover_diagram_specs,
     discover_global_er_spec,
     ensure_utf8_stdio,
@@ -50,19 +55,26 @@ from core import (
     is_passing,
     load_course_config,
     load_manifest_strict,
+    load_stage_manifest_strict,
     make_staging_dir,
     new_build_id,
     normalize_rel_path,
     parse_course_yaml,
     read_text_utf8,
+    record_stage_artifacts,
     resolve_delivery_artifacts,
+    resolve_ppt_asset,
     resolve_stage_delivery_decision,
     run_utf8_subprocess,
     safe_remove_generated_for_stage,
     safe_rmtree,
     save_manifest_atomic,
+    save_stage_manifest_atomic,
     sha256_file,
+    snapshot_directory_hashes,
+    stage_manifest_path,
     validate_manifest_data,
+    validate_stage_manifest_data,
     write_managed_marker,
     write_text_utf8,
     can_safely_remove_generated,
@@ -136,6 +148,15 @@ class TestStatus(unittest.TestCase):
         self.assertEqual(coerce_status("conflict"), Status.CONFLICT)
         with self.assertRaises(ValueError):
             coerce_status("TOTALLY_FAKE")
+
+    def test_transaction_state_enum_t78(self) -> None:
+        expected = {"ABORTED", "COMMITTED", "COMMITTED_WITH_BACKUP", "ROLLBACK_FAILED"}
+        self.assertEqual({s.value for s in TransactionState}, expected)
+        self.assertIn(TransactionState.COMMITTED, COMMITTED_TRANSACTION_STATES)
+        self.assertIn(TransactionState.COMMITTED_WITH_BACKUP, COMMITTED_TRANSACTION_STATES)
+        self.assertNotIn(TransactionState.ABORTED, COMMITTED_TRANSACTION_STATES)
+        self.assertNotIn(TransactionState.ROLLBACK_FAILED, COMMITTED_TRANSACTION_STATES)
+        self.assertNotEqual(TransactionState.COMMITTED_WITH_BACKUP, TransactionState.ABORTED)
 
 
 class TestIoUtils(unittest.TestCase):
@@ -1079,6 +1100,277 @@ class TestLifecycle(unittest.TestCase):
             ],
         }
         self.assertEqual(validate_manifest_data(hidden_manifest), [])
+
+    def test_resolve_ppt_asset_workspace_isolation_t75_t77(self) -> None:
+        with tempfile.TemporaryDirectory() as td_ws, tempfile.TemporaryDirectory() as td_cwd:
+            ws = Path(td_ws).resolve()
+            cwd_dir = Path(td_cwd).resolve()
+            deck = ws / "ppt" / "deck.json"
+            deck.parent.mkdir(parents=True)
+            deck.write_text('{"title": "t", "slides": []}', encoding="utf-8")
+
+            ws_fig = ws / "figure.png"
+            ws_fig.write_bytes(b"ws-512")
+            cwd_fig = cwd_dir / "figure.png"
+            cwd_fig.write_bytes(b"cwd-256")
+            cwd_only = cwd_dir / "only_in_cwd.png"
+            cwd_only.write_bytes(b"cwd-only")
+
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(cwd_dir)
+                # 1) Workspace root takes priority over process CWD same-named file.
+                self.assertEqual(resolve_ppt_asset(ws, deck, "figure.png"), ws_fig)
+                # 2) Relative deck_path is anchored to workspace (no CWD leakage).
+                self.assertEqual(resolve_ppt_asset(ws, Path("ppt/deck.json"), "figure.png"), ws_fig)
+                # 3) Deck directory beats workspace root.
+                deck_fig = ws / "ppt" / "figure.png"
+                deck_fig.write_bytes(b"deck-local")
+                self.assertEqual(resolve_ppt_asset(ws, deck, "figure.png"), deck_fig)
+                # 4) Missing asset with workspace set NEVER falls back to CWD.
+                self.assertEqual(
+                    resolve_ppt_asset(ws, deck, "only_in_cwd.png"),
+                    (deck.parent / "only_in_cwd.png").resolve(),
+                )
+                # 5) Standalone call (workspace=None) keeps CWD compatibility fallback.
+                self.assertEqual(resolve_ppt_asset(None, deck, "only_in_cwd.png"), cwd_only)
+                # 6) Absolute path resolves directly.
+                self.assertEqual(resolve_ppt_asset(ws, deck, str(cwd_fig)), cwd_fig)
+
+                # 7) extract_ppt_image_deps delegates to resolve_ppt_asset (no CWD fallback).
+                deck_fig.unlink()
+                deck.write_text(
+                    json.dumps(
+                        {
+                            "title": "Demo",
+                            "slides": [
+                                {
+                                    "type": "bullets",
+                                    "title": "S1",
+                                    "images": ["figure.png", "only_in_cwd.png"],
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                deps_res = extract_ppt_image_deps(ws, deck)
+                self.assertEqual(deps_res.deps, ["figure.png"])
+                self.assertEqual(deps_res.missing, ["ppt/only_in_cwd.png"])
+                self.assertEqual(deps_res.errors, [])
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_stage_manifest_roundtrip_and_strict_validation_t71_t74(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            sm_path = stage_manifest_path(ws)
+            self.assertEqual(sm_path, ws / STAGE_MANIFEST_FILENAME)
+            self.assertEqual(load_stage_manifest_strict(sm_path).status, Status.MISSING)
+
+            # Corrupt JSON -> CORRUPT
+            sm_path.write_text("{broken", encoding="utf-8")
+            self.assertEqual(load_stage_manifest_strict(sm_path).status, Status.CORRUPT)
+
+            # Schema violation -> CORRUPT
+            sm_path.write_text(json.dumps({"schema_version": 2, "stages": {}}), encoding="utf-8")
+            self.assertEqual(load_stage_manifest_strict(sm_path).status, Status.CORRUPT)
+            self.assertTrue(validate_stage_manifest_data({"schema_version": 1, "stages": {"a": "bad"}}))
+
+            # record_stage_artifacts refuses to silently overwrite corrupt stage manifest
+            src_ppt = ws / "ppt" / "deck.json"
+            out_ppt = ws / "ppt" / "defense.pptx"
+            src_ppt.parent.mkdir(parents=True)
+            src_ppt.write_text("{}", encoding="utf-8")
+            out_ppt.write_bytes(b"pptx-v1")
+            with self.assertRaises(ValueError):
+                record_stage_artifacts(ws, "ppt", ["ppt/defense.pptx"], "bid-bad")
+
+            # Remove corrupt file and test clean multi-stage recording
+            sm_path.unlink()
+            record_stage_artifacts(
+                ws,
+                "ppt",
+                [
+                    {
+                        "path": "ppt/defense.pptx",
+                        "producer": "build_pptx.py",
+                        "inputs": ["ppt/deck.json"],
+                        "origin": "generated",
+                    }
+                ],
+                "bid-1",
+                encoding_mode="utf8",
+            )
+            # Independent of build_manifest.json (remains absent)
+            self.assertFalse((ws / "build_manifest.json").exists())
+
+            out_svg = ws / "diagrams" / "er.svg"
+            out_svg.parent.mkdir(parents=True)
+            out_svg.write_text("<svg/>", encoding="utf-8")
+            record_stage_artifacts(ws, "diagrams", [out_svg], "bid-2", encoding_mode="utf8")
+
+            loaded = load_stage_manifest_strict(sm_path)
+            self.assertEqual(loaded.status, Status.PASS)
+            assert loaded.data is not None
+            self.assertEqual(set(loaded.data["stages"].keys()), {"ppt", "diagrams"})
+            entries = collect_stage_manifest_entries(loaded.data)
+            self.assertEqual(entries["ppt/defense.pptx"]["origin"], "generated")
+            self.assertEqual(entries["ppt/defense.pptx"]["build_id"], "bid-1")
+            self.assertEqual(entries["ppt/defense.pptx"]["sha256"], sha256_file(out_ppt))
+            self.assertEqual(entries["ppt/defense.pptx"]["size"], out_ppt.stat().st_size)
+            self.assertEqual(entries["ppt/defense.pptx"]["input_hashes"]["ppt/deck.json"], sha256_file(src_ppt))
+            self.assertEqual(entries["diagrams/er.svg"]["build_id"], "bid-2")
+
+            # save_stage_manifest_atomic rejects invalid payload
+            with self.assertRaises(ValueError):
+                save_stage_manifest_atomic(sm_path, {"schema_version": 1, "stages": []})
+
+    def test_dual_layer_assess_write_and_remove_t71_t74(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            src = ws / "ppt" / "deck.json"
+            out = ws / "ppt" / "defense.pptx"
+            src.parent.mkdir(parents=True)
+            src.write_text('{"slides": []}', encoding="utf-8")
+            out.write_bytes(b"user-dropped-pptx")
+
+            # T33: fresh workspace, untracked file not in either manifest -> CONFLICT
+            sm_path = stage_manifest_path(ws)
+            mp = ws / "build_manifest.json"
+            dec_untracked = assess_write(ws, "ppt/defense.pptx", mp, stage_manifest=sm_path)
+            self.assertFalse(dec_untracked.allowed)
+            self.assertEqual(dec_untracked.status, Status.CONFLICT)
+
+            # T71/T72: first partial build records stage manifest (no build_manifest.json yet)
+            out.write_bytes(b"stage-gen-v1")
+            record_stage_artifacts(
+                ws,
+                "ppt",
+                [{"path": "ppt/defense.pptx", "producer": "build_pptx.py", "inputs": ["ppt/deck.json"]}],
+                "bid-partial-1",
+            )
+            dec_retry = assess_write(ws, "ppt/defense.pptx", mp, stage_manifest=sm_path)
+            self.assertTrue(dec_retry.allowed)
+            self.assertEqual(dec_retry.status, Status.PASS)
+            self.assertEqual(dec_retry.reason, "unchanged_stage_generated")
+
+            # T73/T74: older build_manifest.json has hash v0; partial build updated to v1 in stage_manifest
+            self._make_manifest(
+                ws,
+                [{
+                    "path": "ppt/defense.pptx",
+                    "encoding": "utf-8",
+                    "sha256": "0" * 64,
+                    "origin": "generated",
+                    "producer": "build_pptx.py",
+                    "inputs": ["ppt/deck.json"],
+                }],
+            )
+            dec_partial_over_old = assess_write(ws, "ppt/defense.pptx", mp, stage_manifest=sm_path)
+            self.assertTrue(dec_partial_over_old.allowed)
+            self.assertEqual(dec_partial_over_old.reason, "unchanged_stage_generated")
+
+            # User edits file after partial build -> hash matches NEITHER manifest -> CONFLICT
+            out.write_bytes(b"user-edited-after-partial")
+            dec_user_mod = assess_write(ws, "ppt/defense.pptx", mp, stage_manifest=sm_path)
+            self.assertFalse(dec_user_mod.allowed)
+            self.assertEqual(dec_user_mod.status, Status.CONFLICT)
+            self.assertEqual(dec_user_mod.reason, "user_modified_generated")
+
+            # Both manifests corrupt -> CONFLICT
+            mp.write_text("{corrupt-pub", encoding="utf-8")
+            sm_path.write_text("{corrupt-stage", encoding="utf-8")
+            dec_both_bad = assess_write(ws, "ppt/defense.pptx", mp, stage_manifest=sm_path)
+            self.assertFalse(dec_both_bad.allowed)
+            self.assertEqual(dec_both_bad.status, Status.CONFLICT)
+
+            # Release manifest origin=imported cannot be overridden by stage_manifest
+            out.write_bytes(b"imported-pptx")
+            sm_path.unlink()
+            record_stage_artifacts(
+                ws,
+                "ppt",
+                [{"path": "ppt/defense.pptx", "producer": "build_pptx.py", "inputs": ["ppt/deck.json"]}],
+                "bid-stage-override-attempt",
+            )
+            self._make_manifest(
+                ws,
+                [{
+                    "path": "ppt/defense.pptx",
+                    "encoding": "utf-8",
+                    "sha256": sha256_file(out),
+                    "origin": "imported",
+                    "inputs": ["ppt/deck.json"],
+                }],
+            )
+            dec_imp = assess_write(ws, "ppt/defense.pptx", mp, stage_manifest=sm_path)
+            self.assertFalse(dec_imp.allowed)
+            self.assertEqual(dec_imp.status, Status.CONFLICT)
+            self.assertEqual(dec_imp.reason, "imported_protected")
+            src.unlink()
+            self.assertFalse(assess_remove(ws, "ppt/defense.pptx", mp, stage_manifest=sm_path).allowed)
+
+            # Dual-layer assess_remove allows unmodified stage-generated artifact once input is deleted
+            mp.unlink()
+            src.write_text("{}", encoding="utf-8")
+            self.assertFalse(assess_remove(ws, "ppt/defense.pptx", mp, stage_manifest=sm_path).allowed)
+            src.unlink()
+            dec_rm = assess_remove(ws, "ppt/defense.pptx", mp, stage_manifest=sm_path)
+            self.assertTrue(dec_rm.allowed)
+            self.assertEqual(dec_rm.code, "SAFE_TO_REMOVE")
+
+    def test_snapshot_directory_hashes_and_diff_t69_t70(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td).resolve()
+            deliv = ws / "交付成品"
+
+            # Missing directory -> empty snapshot
+            self.assertEqual(snapshot_directory_hashes(ws, deliv), {})
+
+            (deliv / "01-需求分析").mkdir(parents=True)
+            (deliv / "04-论文与汇报").mkdir(parents=True)
+            f_keep = deliv / "01-需求分析" / "keep.txt"
+            f_mod = deliv / "01-需求分析" / "mod.txt"
+            f_rem = deliv / "04-论文与汇报" / "rem.txt"
+            f_keep.write_text("keep", encoding="utf-8")
+            f_mod.write_text("v1", encoding="utf-8")
+            f_rem.write_text("old", encoding="utf-8")
+            write_managed_marker(deliv, {"role": "deliverables"})
+
+            before = snapshot_directory_hashes(ws, deliv)
+            self.assertNotIn(MANAGED_MARKER, before)
+            self.assertEqual(
+                set(before.keys()),
+                {"01-需求分析/keep.txt", "01-需求分析/mod.txt", "04-论文与汇报/rem.txt"},
+            )
+            self.assertEqual(before["01-需求分析/keep.txt"], sha256_file(f_keep))
+
+            # Modify, remove, add
+            f_mod.write_text("v2", encoding="utf-8")
+            f_rem.unlink()
+            f_add = deliv / "04-论文与汇报" / "added.txt"
+            f_add.write_text("new", encoding="utf-8")
+
+            after = snapshot_directory_hashes(ws, deliv)
+            diff = diff_directory_snapshots(before, after)
+            self.assertEqual(
+                diff,
+                {
+                    "added": ["04-论文与汇报/added.txt"],
+                    "removed": ["04-论文与汇报/rem.txt"],
+                    "modified": ["01-需求分析/mod.txt"],
+                },
+            )
+
+            # Symlink target directory is rejected
+            link_dir = ws / "deliv_link"
+            try:
+                link_dir.symlink_to(deliv)
+            except OSError:
+                return
+            with self.assertRaises(WorkspaceSecurityError):
+                snapshot_directory_hashes(ws, link_dir)
 
 
 if __name__ == "__main__":

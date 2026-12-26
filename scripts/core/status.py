@@ -48,6 +48,28 @@ HARD_FAILURE_STATUSES: frozenset[Status] = frozenset(
 NON_PASS_STATUSES: frozenset[Status] = HARD_FAILURE_STATUSES | frozenset({Status.UNKNOWN})
 
 
+class TransactionState(str, Enum):
+    """Explicit deliverable commit/rollback transaction states (P2-06 / T78).
+
+    Distinguishes committed deliveries whose backup cleanup was blocked
+    (``COMMITTED_WITH_BACKUP``) from uncommitted build failures (``ABORTED``)
+    and failed rollbacks requiring operator intervention (``ROLLBACK_FAILED``).
+    """
+
+    ABORTED = "ABORTED"
+    COMMITTED = "COMMITTED"
+    COMMITTED_WITH_BACKUP = "COMMITTED_WITH_BACKUP"
+    ROLLBACK_FAILED = "ROLLBACK_FAILED"
+
+
+COMMITTED_TRANSACTION_STATES: frozenset[TransactionState] = frozenset(
+    {
+        TransactionState.COMMITTED,
+        TransactionState.COMMITTED_WITH_BACKUP,
+    }
+)
+
+
 def coerce_status(value: Status | str) -> Status:
     """Normalize a Status enum member or string into a canonical Status."""
     if isinstance(value, Status):

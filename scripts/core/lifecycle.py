@@ -23,7 +23,14 @@ from typing import Any
 
 from .course_config import CourseConfig, load_course_config
 from .io_utils import read_text_utf8
-from .manifest import ManifestLoadResult, load_manifest_strict, sha256_file, validate_manifest_data
+from .manifest import (
+    ManifestLoadResult,
+    load_manifest_strict,
+    load_stage_manifest_strict,
+    sha256_file,
+    validate_manifest_data,
+    validate_stage_manifest_data,
+)
 from .status import Status, coerce_status
 from .workspace import (
     MANAGED_MARKER,
@@ -123,6 +130,59 @@ def collect_manifest_entries(manifest_data: Mapping[str, Any]) -> dict[str, dict
                 merged[rel] = entry
 
     return merged
+
+
+def collect_stage_manifest_entries(stage_data: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Collect normalized artifact entries across all stages in a stage manifest."""
+    merged: dict[str, dict[str, Any]] = {}
+    stages = stage_data.get("stages")
+    if not isinstance(stages, Mapping):
+        return merged
+    for stage_name, stage_info in stages.items():
+        if not isinstance(stage_info, Mapping):
+            continue
+        artifacts = stage_info.get("artifacts")
+        if not isinstance(artifacts, list):
+            continue
+        for item in artifacts:
+            if not isinstance(item, Mapping) or not item.get("path"):
+                continue
+            rel = _norm_rel(str(item["path"]))
+            entry = dict(item)
+            entry["path"] = rel
+            entry.setdefault("stage", str(stage_name))
+            merged[rel] = entry
+    return merged
+
+
+def _resolve_valid_stage_manifest(
+    stage_manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None,
+) -> tuple[Mapping[str, Any] | None, str, str]:
+    """Validate optional ``.practicum-stage-manifest.json`` input.
+
+    Returns ``(data_or_None, error_code, error_reason)``.
+    """
+    if stage_manifest is None:
+        return None, "STAGE_MANIFEST_MISSING", "Stage manifest is missing"
+    if isinstance(stage_manifest, (Path, str)):
+        res = load_stage_manifest_strict(stage_manifest)
+        if res.status is Status.MISSING:
+            return None, "STAGE_MANIFEST_MISSING", res.reason or "Stage manifest is missing"
+        if res.status is not Status.PASS or res.data is None:
+            return None, "STAGE_MANIFEST_INVALID", res.reason or "Stage manifest is corrupt or invalid"
+        return res.data, "", ""
+    if isinstance(stage_manifest, ManifestLoadResult):
+        if stage_manifest.status is Status.MISSING:
+            return None, "STAGE_MANIFEST_MISSING", stage_manifest.reason or "Stage manifest is missing"
+        if stage_manifest.status is not Status.PASS or stage_manifest.data is None:
+            return None, "STAGE_MANIFEST_INVALID", stage_manifest.reason or "Stage manifest is corrupt or invalid"
+        return stage_manifest.data, "", ""
+    if isinstance(stage_manifest, Mapping):
+        errors = validate_stage_manifest_data(dict(stage_manifest))
+        if errors:
+            return None, "STAGE_MANIFEST_INVALID", f"Stage manifest failed validation: {errors[0]}"
+        return stage_manifest, "", ""
+    return None, "STAGE_MANIFEST_INVALID", f"Unsupported stage manifest object type: {type(stage_manifest).__name__}"
 
 
 def _resolve_valid_manifest(
@@ -225,42 +285,15 @@ def _input_exists_in_workspace(ws_root: Path, inp_rel: str) -> bool:
     return fp.exists()
 
 
-def assess_generated_removal(
-    ws_root: str | Path,
-    rel_path: str | Path,
-    prev_manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None,
+def _assess_entry_removal_conditions(
+    root: Path,
+    rel: str,
+    entry: dict[str, Any],
+    actual_sha: str,
     *,
-    primary_inputs: Iterable[str | Path] | None = None,
+    primary_inputs: Iterable[str | Path] | None,
+    manifest_label: str,
 ) -> RemovalDecision:
-    """Strictly evaluate all 5 P0-01 conditions before allowing deletion of an old output.
-
-    All 5 conditions MUST hold simultaneously:
-      1) Historical ``build_manifest.json`` exists and is schema-valid.
-      2) ``rel_path`` is explicitly registered in that historical manifest.
-      3) ``entry.get("origin") == "generated"``.
-      4) Current file exists as a regular non-symlink inside ``ws_root`` and its
-         SHA-256 equals ``entry["sha256"]`` (detecting any user manual edit).
-      5) Its recorded ``inputs`` source file(s) have genuinely been deleted.
-    """
-    root = Path(ws_root).expanduser().resolve()
-    rel = _norm_rel(rel_path)
-
-    # Condition 1: Valid historical manifest
-    data, m_code, m_reason = _resolve_valid_manifest(prev_manifest)
-    if data is None:
-        return RemovalDecision(False, m_code, f"Preserved '{rel}': {m_reason}")
-
-    # Condition 2: Registered in historical manifest
-    entries = collect_manifest_entries(data)
-    entry = entries.get(rel)
-    if entry is None:
-        return RemovalDecision(
-            False,
-            "UNREGISTERED",
-            f"Preserved '{rel}': not registered in historical build_manifest.json",
-        )
-
-    # Condition 3: Explicitly marked as tool-generated
     origin = str(entry.get("origin") or "").strip().lower()
     if origin != "generated":
         return RemovalDecision(
@@ -270,48 +303,29 @@ def assess_generated_removal(
             entry=entry,
         )
 
-    # Condition 4: Regular file inside workspace & unmodified SHA-256
-    try:
-        raw_fp = root / rel
-        if raw_fp.is_symlink():
-            return RemovalDecision(
-                False,
-                "SYMLINK_REJECTED",
-                f"Preserved '{rel}': path is a symlink",
-                entry=entry,
-            )
-        fp = ensure_within_workspace(rel, root, allow_root=False)
-    except WorkspaceSecurityError as exc:
-        return RemovalDecision(False, "PATH_ESCAPE", f"Preserved '{rel}': {exc}", entry=entry)
-
-    if not fp.exists() or not fp.is_file():
-        return RemovalDecision(False, "FILE_MISSING", f"Skipped '{rel}': file does not exist", entry=entry)
-
     expected_sha = entry.get("sha256")
     if not isinstance(expected_sha, str) or not expected_sha.strip():
         return RemovalDecision(
             False,
             "MISSING_RECORDED_SHA256",
-            f"Preserved '{rel}': historical manifest entry lacks recorded SHA-256",
+            f"Preserved '{rel}': {manifest_label} entry lacks recorded SHA-256",
             entry=entry,
         )
 
-    actual_sha = sha256_file(fp)
     if actual_sha.lower() != expected_sha.strip().lower():
         return RemovalDecision(
             False,
             "USER_MODIFIED",
-            f"Conflict: preserved user-modified '{rel}' (SHA-256 differs from build_manifest.json)",
+            f"Conflict: preserved user-modified '{rel}' (SHA-256 differs from {manifest_label})",
             entry=entry,
         )
 
-    # Condition 5: Recorded source inputs have genuinely been deleted
     raw_inputs = entry.get("inputs")
     if not isinstance(raw_inputs, list) or not raw_inputs:
         return RemovalDecision(
             False,
             "MISSING_INPUT_PROVENANCE",
-            f"Preserved '{rel}': historical manifest entry lacks recorded inputs provenance",
+            f"Preserved '{rel}': {manifest_label} entry lacks recorded inputs provenance",
             entry=entry,
         )
 
@@ -320,7 +334,7 @@ def assess_generated_removal(
         return RemovalDecision(
             False,
             "MISSING_INPUT_PROVENANCE",
-            f"Preserved '{rel}': historical manifest entry has empty inputs list",
+            f"Preserved '{rel}': {manifest_label} entry has empty inputs list",
             entry=entry,
         )
 
@@ -333,7 +347,6 @@ def assess_generated_removal(
                 f"Preserved '{rel}': no deleted primary input specified",
                 entry=entry,
             )
-        # Ensure specified primary inputs are actually recorded inputs for this artifact
         input_set = set(norm_inputs)
         if not all(ci in input_set for ci in check_inputs):
             return RemovalDecision(
@@ -345,7 +358,6 @@ def assess_generated_removal(
     else:
         producer = str(entry.get("producer") or "")
         if producer == "build_pptx.py" and len(norm_inputs) > 1:
-            # Exclude auxiliary specs/project_facts.json when a deck input is recorded
             non_facts = [i for i in norm_inputs if not i.lower().endswith("project_facts.json")]
             check_inputs = non_facts if non_facts else norm_inputs
         else:
@@ -368,12 +380,123 @@ def assess_generated_removal(
     )
 
 
+def assess_generated_removal(
+    ws_root: str | Path,
+    rel_path: str | Path,
+    prev_manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None,
+    *,
+    primary_inputs: Iterable[str | Path] | None = None,
+    stage_manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None = None,
+) -> RemovalDecision:
+    """Strictly evaluate all 5 P0-01 conditions before allowing deletion of an old output.
+
+    Supports dual-layer manifests (``prev_manifest`` and optional ``stage_manifest``).
+    All 5 conditions MUST hold simultaneously against a valid manifest entry:
+      1) Historical ``build_manifest.json`` or ``.practicum-stage-manifest.json`` exists and is valid.
+      2) ``rel_path`` is explicitly registered in that valid manifest.
+      3) ``entry.get("origin") == "generated"`` (and never overridden if release manifest marks ``imported``).
+      4) Current file exists as a regular non-symlink inside ``ws_root`` and its
+         SHA-256 equals ``entry["sha256"]`` (detecting any user manual edit).
+      5) Its recorded ``inputs`` source file(s) have genuinely been deleted.
+    """
+    root = Path(ws_root).expanduser().resolve()
+    rel = _norm_rel(rel_path)
+
+    # Condition 1: At least one valid manifest (release or stage)
+    pub_data, m_code, m_reason = _resolve_valid_manifest(prev_manifest)
+    stage_data, _s_code, _s_reason = _resolve_valid_stage_manifest(stage_manifest)
+    if pub_data is None and stage_data is None:
+        return RemovalDecision(False, m_code, f"Preserved '{rel}': {m_reason}")
+
+    # Condition 2: Registered in at least one valid manifest
+    pub_entry = collect_manifest_entries(pub_data).get(rel) if pub_data is not None else None
+    stage_entry = collect_stage_manifest_entries(stage_data).get(rel) if stage_data is not None else None
+    if pub_entry is None and stage_entry is None:
+        return RemovalDecision(
+            False,
+            "UNREGISTERED",
+            f"Preserved '{rel}': not registered in historical build_manifest.json",
+        )
+
+    # Never allow stage manifest to override an imported entry in build_manifest.json
+    if pub_entry is not None and str(pub_entry.get("origin") or "").strip().lower() == "imported":
+        return RemovalDecision(
+            False,
+            "NOT_GENERATED",
+            f"Preserved '{rel}': origin is 'imported', not 'generated'",
+            entry=pub_entry,
+        )
+
+    # Condition 4: Regular file inside workspace & compute actual SHA-256
+    try:
+        raw_fp = root / rel
+        if raw_fp.is_symlink():
+            return RemovalDecision(
+                False,
+                "SYMLINK_REJECTED",
+                f"Preserved '{rel}': path is a symlink",
+                entry=pub_entry or stage_entry,
+            )
+        fp = ensure_within_workspace(rel, root, allow_root=False)
+    except WorkspaceSecurityError as exc:
+        return RemovalDecision(
+            False,
+            "PATH_ESCAPE",
+            f"Preserved '{rel}': {exc}",
+            entry=pub_entry or stage_entry,
+        )
+
+    if not fp.exists() or not fp.is_file():
+        return RemovalDecision(
+            False,
+            "FILE_MISSING",
+            f"Skipped '{rel}': file does not exist",
+            entry=pub_entry or stage_entry,
+        )
+
+    actual_sha = sha256_file(fp)
+
+    pub_decision: RemovalDecision | None = None
+    if pub_entry is not None:
+        pub_decision = _assess_entry_removal_conditions(
+            root,
+            rel,
+            pub_entry,
+            actual_sha,
+            primary_inputs=primary_inputs,
+            manifest_label="build_manifest.json",
+        )
+        if pub_decision.allowed:
+            return pub_decision
+
+    stage_decision: RemovalDecision | None = None
+    if stage_entry is not None:
+        stage_decision = _assess_entry_removal_conditions(
+            root,
+            rel,
+            stage_entry,
+            actual_sha,
+            primary_inputs=primary_inputs,
+            manifest_label=".practicum-stage-manifest.json",
+        )
+        if stage_decision.allowed:
+            return stage_decision
+
+    # Return the most informative blocking decision.
+    if pub_decision is not None and stage_decision is not None:
+        if stage_decision.code in {"INPUT_STILL_EXISTS", "INPUT_MISMATCH", "MISSING_INPUT_PROVENANCE"}:
+            return stage_decision
+        return pub_decision
+    return pub_decision if pub_decision is not None else stage_decision  # type: ignore[return-value]
+
+
 def can_safely_remove_generated(
     ws_root: str | Path,
     rel_path: str | Path,
     prev_manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None,
     *,
     primary_inputs: Iterable[str | Path] | None = None,
+    stage_manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None = None,
 ) -> bool:
     """Authoritative P0-01 boolean guard for removing a previously generated output."""
     return assess_generated_removal(
@@ -381,6 +504,7 @@ def can_safely_remove_generated(
         rel_path,
         prev_manifest,
         primary_inputs=primary_inputs,
+        stage_manifest=stage_manifest,
     ).allowed
 
 
@@ -392,6 +516,7 @@ def safe_remove_generated_for_stage(
     deliverables_dir: str | Path,
     allowed_roots: Sequence[str | Path],
     primary_inputs: Iterable[str | Path] | None = None,
+    stage_manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None = None,
 ) -> RemovalDecision:
     """Safely delete an orphaned generated artifact inside a builder's own output directory.
 
@@ -423,6 +548,7 @@ def safe_remove_generated_for_stage(
         rel,
         prev_manifest,
         primary_inputs=primary_inputs,
+        stage_manifest=stage_manifest,
     )
     if not decision.allowed:
         return decision
@@ -455,18 +581,22 @@ def assess_write(
     prev_manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None,
     *,
     origin: str = "generated",
+    stage_manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None = None,
 ) -> WriteDecision:
-    """Unified P0-01 write-protection guard before creating or overwriting a file.
+    """Unified P0-01 write-protection guard with dual-layer manifest support (T45/T49/T71–T74).
 
-    Rules (T45/T49):
+    Rules:
       - Target does not exist (and is not a symlink) -> ``allowed=True, reason="target_missing"``.
-      - Valid historical manifest records ``rel_path`` with ``origin == "generated"`` and
+      - Valid ``prev_manifest`` records ``rel_path`` with ``origin == "generated"`` and
         current SHA-256 equals recorded SHA-256 -> ``allowed=True, reason="unchanged_generated"``.
-      - Historical manifest records ``origin == "imported"`` ->
+      - Valid ``stage_manifest`` records ``rel_path`` with ``origin == "generated"`` and
+        current SHA-256 equals recorded SHA-256 -> ``allowed=True, reason="unchanged_stage_generated"``
+        (unless ``prev_manifest`` marks ``origin == "imported"``).
+      - Either valid manifest marks ``origin == "imported"`` ->
         ``allowed=False, status=CONFLICT, reason="imported_protected"``.
-      - Historical manifest records ``origin == "generated"`` but SHA-256 differs (or is missing) ->
+      - Generated in valid manifest(s) but disk SHA-256 matches neither ->
         ``allowed=False, status=CONFLICT, reason="user_modified_generated"``.
-      - Target exists but is untracked in a valid manifest (or manifest missing/invalid) ->
+      - Target exists and is untracked in all valid manifests (or both manifests missing/corrupt) ->
         ``allowed=False, status=CONFLICT, reason="untracked_existing_file"``.
     """
     _ = origin
@@ -520,8 +650,9 @@ def assess_write(
             path=rel,
         )
 
-    data, _m_code, m_reason = _resolve_valid_manifest(prev_manifest)
-    if data is None:
+    pub_data, _m_code, m_reason = _resolve_valid_manifest(prev_manifest)
+    stage_data, _s_code, _s_reason = _resolve_valid_stage_manifest(stage_manifest)
+    if pub_data is None and stage_data is None:
         return WriteDecision(
             False,
             Status.CONFLICT,
@@ -530,9 +661,9 @@ def assess_write(
             path=rel,
         )
 
-    entries = collect_manifest_entries(data)
-    entry = entries.get(rel)
-    if entry is None:
+    pub_entry = collect_manifest_entries(pub_data).get(rel) if pub_data is not None else None
+    stage_entry = collect_stage_manifest_entries(stage_data).get(rel) if stage_data is not None else None
+    if pub_entry is None and stage_entry is None:
         return WriteDecision(
             False,
             Status.CONFLICT,
@@ -541,19 +672,60 @@ def assess_write(
             path=rel,
         )
 
-    entry_origin = str(entry.get("origin") or "").strip().lower()
-    if entry_origin == "imported":
+    pub_origin = str(pub_entry.get("origin") or "").strip().lower() if pub_entry is not None else ""
+    stage_origin = str(stage_entry.get("origin") or "").strip().lower() if stage_entry is not None else ""
+
+    # Release-manifest imported protection can never be overridden by stage manifest.
+    if pub_origin == "imported":
         return WriteDecision(
             False,
             Status.CONFLICT,
             "imported_protected",
             f"Conflict: preserved imported file '{rel}' (origin=imported)",
             path=rel,
-            entry=entry,
+            entry=pub_entry,
         )
 
-    if entry_origin == "generated":
-        expected_sha = entry.get("sha256")
+    actual_sha = sha256_file(fp)
+
+    if pub_entry is not None and pub_origin == "generated":
+        expected_sha = pub_entry.get("sha256")
+        if isinstance(expected_sha, str) and expected_sha.strip():
+            if actual_sha.lower() == expected_sha.strip().lower():
+                return WriteDecision(
+                    True,
+                    Status.PASS,
+                    "unchanged_generated",
+                    f"Unchanged generated file '{rel}'; overwrite allowed",
+                    path=rel,
+                    entry=pub_entry,
+                )
+
+    if stage_entry is not None:
+        if stage_origin == "imported":
+            return WriteDecision(
+                False,
+                Status.CONFLICT,
+                "imported_protected",
+                f"Conflict: preserved imported file '{rel}' (stage manifest origin=imported)",
+                path=rel,
+                entry=stage_entry,
+            )
+        if stage_origin == "generated":
+            expected_stage_sha = stage_entry.get("sha256")
+            if isinstance(expected_stage_sha, str) and expected_stage_sha.strip():
+                if actual_sha.lower() == expected_stage_sha.strip().lower():
+                    return WriteDecision(
+                        True,
+                        Status.PASS,
+                        "unchanged_stage_generated",
+                        f"Unchanged stage-generated file '{rel}'; overwrite allowed",
+                        path=rel,
+                        entry=stage_entry,
+                    )
+
+    if pub_entry is not None and pub_origin == "generated":
+        expected_sha = pub_entry.get("sha256")
         if not isinstance(expected_sha, str) or not expected_sha.strip():
             return WriteDecision(
                 False,
@@ -561,17 +733,7 @@ def assess_write(
                 "user_modified_generated",
                 f"Conflict: preserved generated file '{rel}' (historical manifest lacks recorded SHA-256)",
                 path=rel,
-                entry=entry,
-            )
-        actual_sha = sha256_file(fp)
-        if actual_sha.lower() == expected_sha.strip().lower():
-            return WriteDecision(
-                True,
-                Status.PASS,
-                "unchanged_generated",
-                f"Unchanged generated file '{rel}'; overwrite allowed",
-                path=rel,
-                entry=entry,
+                entry=pub_entry,
             )
         return WriteDecision(
             False,
@@ -579,16 +741,38 @@ def assess_write(
             "user_modified_generated",
             f"Conflict: preserved user-modified file '{rel}' (SHA-256 differs from build_manifest.json)",
             path=rel,
-            entry=entry,
+            entry=pub_entry,
         )
 
+    if stage_entry is not None and stage_origin == "generated":
+        expected_stage_sha = stage_entry.get("sha256")
+        if not isinstance(expected_stage_sha, str) or not expected_stage_sha.strip():
+            return WriteDecision(
+                False,
+                Status.CONFLICT,
+                "user_modified_generated",
+                f"Conflict: preserved generated file '{rel}' (stage manifest lacks recorded SHA-256)",
+                path=rel,
+                entry=stage_entry,
+            )
+        return WriteDecision(
+            False,
+            Status.CONFLICT,
+            "user_modified_generated",
+            f"Conflict: preserved user-modified file '{rel}' (SHA-256 differs from stage manifest)",
+            path=rel,
+            entry=stage_entry,
+        )
+
+    fallback_entry = pub_entry if pub_entry is not None else stage_entry
+    fallback_origin = pub_origin if pub_entry is not None else stage_origin
     return WriteDecision(
         False,
         Status.CONFLICT,
         "untracked_existing_file",
-        f"Conflict: preserved existing file '{rel}' (origin '{entry_origin or 'unspecified'}' is not 'generated')",
+        f"Conflict: preserved existing file '{rel}' (origin '{fallback_origin or 'unspecified'}' is not 'generated')",
         path=rel,
-        entry=entry,
+        entry=fallback_entry,
     )
 
 
@@ -597,6 +781,8 @@ def assess_remove(
     rel_path: str | Path,
     prev_manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None,
     deleted_inputs: Iterable[str | Path] | None = None,
+    *,
+    stage_manifest: ManifestLoadResult | Mapping[str, Any] | Path | str | None = None,
 ) -> RemovalDecision:
     """Unified wrapper around the 5-condition P0-01 safe-removal guard."""
     return assess_generated_removal(
@@ -604,6 +790,7 @@ def assess_remove(
         rel_path,
         prev_manifest,
         primary_inputs=deleted_inputs,
+        stage_manifest=stage_manifest,
     )
 
 
@@ -762,6 +949,78 @@ def assess_replace_directory(
         "safe_to_replace",
         f"All {len(disk_files)} file(s) in '{target_rel}/' match historical build_manifest.json",
     )
+
+
+def snapshot_directory_hashes(
+    ws_root: str | Path,
+    target_dir: str | Path,
+) -> dict[str, str]:
+    """Capture SHA-256 hashes of every real file under ``target_dir`` relative to ``target_dir``.
+
+    Skips ``.practicum-managed``. Returns ``{}`` when ``target_dir`` does not exist.
+    Records symlinks as ``symlink:<target>`` so symlink swaps are always detected.
+    Raises ``WorkspaceSecurityError`` if ``target_dir`` is a symlink or escapes ``ws_root``.
+    """
+    root = Path(ws_root).expanduser().resolve()
+    raw_arg = Path(target_dir).expanduser()
+    if raw_arg.is_absolute():
+        abs_lexical = Path(os.path.abspath(str(raw_arg)))
+        try:
+            target_rel = normalize_rel_path(abs_lexical.relative_to(root).as_posix())
+        except ValueError:
+            try:
+                target_rel = normalize_rel_path(raw_arg.resolve().relative_to(root).as_posix())
+            except ValueError as exc:
+                raise WorkspaceSecurityError(
+                    f"Snapshot target directory '{target_dir}' is outside workspace '{root}'"
+                ) from exc
+    else:
+        target_rel = normalize_rel_path(target_dir)
+
+    if not target_rel:
+        raise WorkspaceSecurityError(f"Refusing to snapshot workspace root directly: '{target_dir}'")
+
+    raw_target = root / target_rel
+    if raw_target.is_symlink():
+        raise WorkspaceSecurityError(f"Refusing to snapshot symlink directory '{target_rel}'")
+
+    resolved_target = ensure_within_workspace(target_rel, root, allow_root=False)
+    if not resolved_target.exists():
+        return {}
+    if not resolved_target.is_dir():
+        raise WorkspaceSecurityError(f"Snapshot target '{target_rel}' is not a directory")
+
+    hashes: dict[str, str] = {}
+    for entry in sorted(resolved_target.rglob("*")):
+        rel_within = normalize_rel_path(entry.relative_to(resolved_target).as_posix())
+        if rel_within == MANAGED_MARKER:
+            continue
+        if entry.is_symlink():
+            try:
+                link_target = os.readlink(entry)
+            except OSError:
+                link_target = "<unreadable>"
+            hashes[rel_within] = f"symlink:{link_target}"
+            continue
+        if entry.is_dir():
+            continue
+        if entry.is_file():
+            hashes[rel_within] = sha256_file(entry)
+    return hashes
+
+
+def diff_directory_snapshots(
+    before: Mapping[str, str],
+    after: Mapping[str, str],
+) -> dict[str, list[str]]:
+    """Diff two directory hash snapshots into sorted ``added``, ``removed``, and ``modified`` lists."""
+    before_keys = set(before.keys())
+    after_keys = set(after.keys())
+    return {
+        "added": sorted(after_keys - before_keys),
+        "removed": sorted(before_keys - after_keys),
+        "modified": sorted(k for k in (before_keys & after_keys) if before[k] != after[k]),
+    }
 
 
 _LOCAL_REFRESH_MARKERS: frozenset[str] = frozenset(
@@ -1206,6 +1465,45 @@ def _collect_ppt_image_refs(value: Any, out: list[str]) -> None:
             _collect_ppt_image_refs(item, out)
 
 
+def resolve_ppt_asset(
+    workspace: Path | None,
+    deck_path: Path,
+    reference: str,
+) -> Path:
+    """Resolve a PPT asset reference with strict workspace isolation (P1-05 / T75-T77).
+
+    Resolution order:
+      1. If ``reference`` is absolute: return ``Path(reference).resolve()``.
+      2. Otherwise check ``(deck_path.parent / reference).resolve()`` (anchored to
+         ``workspace`` when ``workspace`` is set and ``deck_path`` is relative); return if it exists.
+      3. Otherwise, when ``workspace`` is not None, check ``(workspace / reference).resolve()``
+         and return if it exists (taking priority over process ``Path.cwd()``).
+      4. When ``workspace`` is not None, NEVER fall back to ``Path.cwd() / reference``;
+         return ``(deck_path.parent / reference).resolve()`` if neither exists.
+      5. Only when ``workspace is None`` (standalone call outside a workspace), fall back
+         to ``Path(reference).resolve()``.
+    """
+    ref_path = Path(reference)
+    if ref_path.is_absolute():
+        return ref_path.resolve()
+
+    deck_p = Path(deck_path)
+    if workspace is not None and not deck_p.is_absolute():
+        deck_p = Path(workspace) / deck_p
+
+    cand_deck = (deck_p.parent / ref_path).resolve()
+    if cand_deck.exists():
+        return cand_deck
+
+    if workspace is not None:
+        cand_ws = (Path(workspace) / ref_path).resolve()
+        if cand_ws.exists():
+            return cand_ws
+        return cand_deck
+
+    return ref_path.resolve()
+
+
 def extract_ppt_image_deps(
     ws_root: str | Path,
     deck_path: str | Path,
@@ -1214,7 +1512,8 @@ def extract_ppt_image_deps(
 
     Supports string paths and object specs (``{"path": "..."}``, ``src``, ``file``) inside
     ``image``, ``images``, ``figures``, and ``logo`` fields on each slide as well as top-level
-    ``logo`` and ``theme.logo``. Resolves relative to ``deck_path.parent`` first, then ``ws_root``.
+    ``logo`` and ``theme.logo``. Delegates path resolution to ``resolve_ppt_asset`` so dependency
+    tracking and PPT rendering always resolve to the exact same file.
     """
     root = Path(ws_root).expanduser().resolve()
     raw_deck = Path(deck_path).expanduser()
@@ -1259,51 +1558,17 @@ def extract_ppt_image_deps(
     errors: list[str] = []
 
     for ref in raw_refs:
-        ref_path = Path(ref)
-        if ref_path.is_absolute():
-            try:
-                resolved = ensure_within_workspace(ref_path, root, allow_root=False)
-            except WorkspaceSecurityError as exc:
-                errors.append(f"Image dependency escapes workspace '{ref}': {exc}")
-                continue
-            rel = normalize_rel_path(resolved.relative_to(root).as_posix())
-            if resolved.is_file():
-                deps.add(rel)
-            else:
-                missing.add(rel)
-            continue
-
-        # Try relative to deck_path.parent first, then ws_root.
-        escaped_deck_rel: str | None = None
-        cand_deck: Path | None = None
+        resolved_cand = resolve_ppt_asset(root, deck_fp, ref)
         try:
-            cand_deck = ensure_within_workspace(deck_fp.parent / ref, root, allow_root=False)
+            resolved = ensure_within_workspace(resolved_cand, root, allow_root=False)
         except WorkspaceSecurityError as exc:
-            escaped_deck_rel = str(exc)
-
-        if cand_deck is not None and cand_deck.is_file():
-            deps.add(normalize_rel_path(cand_deck.relative_to(root).as_posix()))
+            errors.append(f"Image dependency escapes workspace '{ref}': {exc}")
             continue
-
-        cand_ws: Path | None = None
-        escaped_ws_rel: str | None = None
-        try:
-            cand_ws = ensure_within_workspace(root / ref, root, allow_root=False)
-        except WorkspaceSecurityError as exc:
-            escaped_ws_rel = str(exc)
-
-        if cand_ws is not None and cand_ws.is_file():
-            deps.add(normalize_rel_path(cand_ws.relative_to(root).as_posix()))
-            continue
-
-        if escaped_deck_rel is not None and cand_ws is None:
-            errors.append(f"Image dependency escapes workspace '{ref}': {escaped_deck_rel}")
-        elif escaped_ws_rel is not None and cand_deck is None:
-            errors.append(f"Image dependency escapes workspace '{ref}': {escaped_ws_rel}")
-        elif cand_deck is not None:
-            missing.add(normalize_rel_path(cand_deck.relative_to(root).as_posix()))
+        rel = normalize_rel_path(resolved.relative_to(root).as_posix())
+        if resolved.is_file():
+            deps.add(rel)
         else:
-            missing.add(normalize_rel_path(ref))
+            missing.add(rel)
 
     return IndirectDepsResult(
         deps=sorted(deps),
