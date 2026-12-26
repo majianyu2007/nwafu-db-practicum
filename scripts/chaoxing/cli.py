@@ -395,6 +395,97 @@ def cmd_ai_practice_info(args: argparse.Namespace) -> int:
     return 0
 
 
+DIALOGUE_RISK_NOTICE = (
+    "[风险提示 / RISK NOTICE] 即将通过纯 HTTP 向超星「AI实践-情景对话」发起写操作。\n"
+    "  1. 配额消耗：dialogue-init 会消耗 1 次作答机会，dialogue-submit 会结束并评分；\n"
+    "  2. 不可撤回：对话内容与评分记录会保存至教师可见的学习记录中；\n"
+    "  3. 风控提醒：请勿高频调用，脚本不绕过登录或验证码门禁。"
+)
+
+DOWORK_RISK_NOTICE = (
+    "[风险提示 / RISK NOTICE] 即将通过纯 HTTP 向超星「作业作答页」上传附件或保存草稿。\n"
+    "  1. dowork-save-draft 仅触发 pyFlag=1 草稿保存（绝不最终提交），但会覆盖该题已有草稿；\n"
+    "  2. 最终提交必须在浏览器中亲自目视核对附件与正文后点击「提交」。"
+)
+
+
+def cmd_dialogue_init(args: argparse.Namespace) -> int:
+    if not args.ack_risk:
+        print("REFUSED: dialogue-init requires --ack-risk.\n" + DIALOGUE_RISK_NOTICE, file=sys.stderr)
+        return 2
+    print(DIALOGUE_RISK_NOTICE, file=sys.stderr)
+    client = _client_with_cookies(args)
+    res = client.dialogue_init(args.url)
+    _emit(res, as_json=args.json, out_path=args.out, human_text=f"Initialized recordUuid={res['record_uuid']} (remain={res.get('remain_answer_count')})")
+    return 0
+
+
+def cmd_dialogue_send(args: argparse.Namespace) -> int:
+    if not args.ack_risk:
+        print("REFUSED: dialogue-send requires --ack-risk.\n" + DIALOGUE_RISK_NOTICE, file=sys.stderr)
+        return 2
+    print(DIALOGUE_RISK_NOTICE, file=sys.stderr)
+    text = args.text if args.text is not None else Path(args.file).read_text(encoding="utf-8").strip()
+    client = _client_with_cookies(args)
+    res = client.dialogue_send(args.url, args.record_uuid, text, attachments=args.attachment, model_id=args.model_id)
+    _emit(res, as_json=args.json, out_path=args.out, human_text=res["reply"])
+    return 0
+
+
+def cmd_dialogue_submit(args: argparse.Namespace) -> int:
+    if not (args.confirm_submit and args.ack_risk):
+        print("REFUSED: dialogue-submit requires BOTH --confirm-submit and --ack-risk.\n" + DIALOGUE_RISK_NOTICE, file=sys.stderr)
+        return 2
+    print(DIALOGUE_RISK_NOTICE, file=sys.stderr)
+    client = _client_with_cookies(args)
+    res = client.dialogue_submit(args.url, args.record_uuid)
+    ev = res.get("evaluation") or {}
+    _emit(res, as_json=args.json, out_path=args.out, human_text=f"Submitted recordUuid={res['record_uuid']} | score={ev.get('score')}")
+    return 0
+
+
+def cmd_dowork_inspect(args: argparse.Namespace) -> int:
+    client = _client_with_cookies(args)
+    info = client.inspect_dowork(args.url)
+    lines = [
+        f"Title: {info['title']} | is_dowork={info['is_dowork']} | upload_ready={info['upload_ready']}",
+        f"Buttons: save_draft={info['has_save_draft_button']} | submit={info['has_submit_button']} | questions={info['question_count']}",
+    ]
+    for q in info["questions"]:
+        lines.append(f"  Q{q['index']} [qid={q['qid']}, type={q['typename']}/{q['answertype']}] attachments={len(q['attachments'])}")
+        lines.append(f"    {q['prompt'][:220]}")
+    _emit(info, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
+    return 0
+
+
+def cmd_dowork_upload(args: argparse.Namespace) -> int:
+    if not args.ack_risk:
+        print("REFUSED: dowork-upload requires --ack-risk.\n" + DOWORK_RISK_NOTICE, file=sys.stderr)
+        return 2
+    print(DOWORK_RISK_NOTICE, file=sys.stderr)
+    client = _client_with_cookies(args)
+    res = client.upload_dowork_attachment(args.url, Path(args.file))
+    _emit(res, as_json=args.json, out_path=args.out, human_text=f"Uploaded {res['filename']} ({res['filesize']}) objectId={res['objectid']}")
+    return 0
+
+
+def cmd_dowork_save_draft(args: argparse.Namespace) -> int:
+    if not args.ack_risk:
+        print("REFUSED: dowork-save-draft requires --ack-risk.\n" + DOWORK_RISK_NOTICE, file=sys.stderr)
+        return 2
+    print(DOWORK_RISK_NOTICE, file=sys.stderr)
+    client = _client_with_cookies(args)
+    res = client.save_dowork_draft(
+        args.url,
+        args.qid,
+        text=args.text or "",
+        html_content=args.html,
+        files=[Path(p) for p in (args.file or [])],
+    )
+    _emit(res, as_json=args.json, out_path=args.out, human_text=f"Draft saved={res['saved_draft']} | submitted=False | uploads={len(res['uploaded_attachments'])}")
+    return 0 if res.get("ok") else 1
+
+
 def cmd_ai_workbench(args: argparse.Namespace) -> int:
     client = _client_with_cookies(args)
     course = client.resolve_course(args.course)
@@ -539,6 +630,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_aip.add_argument("--url", help="Direct situationalDialogue URL (with courseid, clazzid, publishRelationUuid)")
     p_aip.add_argument("--course", help="Optional course hint when attempting auto-discovery via `tasks`")
     p_aip.set_defaults(func=cmd_ai_practice_info)
+
+    p_di = sub.add_parser("dialogue-init", parents=[common], help="[Gated HTTP] Start situationalDialogue session (consumes 1 attempt)")
+    p_di.add_argument("--url", required=True, help="situationalDialogue URL")
+    p_di.add_argument("--ack-risk", action="store_true", help="Acknowledge quota/record risks")
+    p_di.set_defaults(func=cmd_dialogue_init)
+
+    p_ds = sub.add_parser("dialogue-send", parents=[common], help="[Gated HTTP] Send one turn to situationalDialogue & parse SSE reply")
+    p_ds.add_argument("--url", required=True, help="situationalDialogue URL")
+    p_ds.add_argument("--record-uuid", required=True, help="recordUuid from dialogue-init")
+    g_ds = p_ds.add_mutually_exclusive_group(required=True)
+    g_ds.add_argument("--text", help="Message text")
+    g_ds.add_argument("--file", help="UTF-8 file containing message text")
+    p_ds.add_argument("--attachment", action="append", default=[], help="Optional uploaded objectId (repeatable)")
+    p_ds.add_argument("--model-id", default=None, help="Optional modelId")
+    p_ds.add_argument("--ack-risk", action="store_true", help="Acknowledge record/quota risks")
+    p_ds.set_defaults(func=cmd_dialogue_send)
+
+    p_dsub = sub.add_parser("dialogue-submit", parents=[common], help="[Gated HTTP] Submit situationalDialogue & parse evaluate/stream SSE score")
+    p_dsub.add_argument("--url", required=True, help="situationalDialogue URL")
+    p_dsub.add_argument("--record-uuid", required=True, help="recordUuid from dialogue-init")
+    p_dsub.add_argument("--confirm-submit", action="store_true", help="Explicitly confirm ending & scoring session")
+    p_dsub.add_argument("--ack-risk", action="store_true", help="Acknowledge irreversible scoring risk")
+    p_dsub.set_defaults(func=cmd_dialogue_submit)
+
+    p_dwi = sub.add_parser("dowork-inspect", parents=[common], help="Read-only HTTP inspection of an unsubmitted mooc2/work/dowork page")
+    p_dwi.add_argument("--url", required=True, help="Direct mooc2/work/dowork URL")
+    p_dwi.set_defaults(func=cmd_dowork_inspect)
+
+    p_dwu = sub.add_parser("dowork-upload", parents=[common], help="[Gated HTTP] Multipart upload attachment for dowork (returns objectId & iframe HTML)")
+    p_dwu.add_argument("--url", required=True, help="Direct mooc2/work/dowork URL")
+    p_dwu.add_argument("--file", required=True, help="Local file path (max 500MB; .html/.gif blocked)")
+    p_dwu.add_argument("--ack-risk", action="store_true", help="Acknowledge uploading to live Chaoxing account")
+    p_dwu.set_defaults(func=cmd_dowork_upload)
+
+    p_dws = sub.add_parser("dowork-save-draft", parents=[common], help="[Gated HTTP] Save draft (pyFlag=1) on dowork — NEVER final submits")
+    p_dws.add_argument("--url", required=True, help="Direct mooc2/work/dowork URL")
+    p_dws.add_argument("--qid", required=True, help="Question ID from dowork-inspect")
+    p_dws.add_argument("--text", default="", help="Plain text answer content")
+    p_dws.add_argument("--html", default=None, help="Raw HTML answer content")
+    p_dws.add_argument("--file", action="append", default=[], help="Optional local attachment(s) to upload & append")
+    p_dws.add_argument("--ack-risk", action="store_true", help="Acknowledge overwriting draft on Chaoxing")
+    p_dws.set_defaults(func=cmd_dowork_save_draft)
 
     p_ai = sub.add_parser("ai-workbench", parents=[common], help="Read-only inspection of course AI workbench (AI助教)")
     p_ai.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")

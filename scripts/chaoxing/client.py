@@ -22,6 +22,7 @@ import datetime
 import html as html_lib
 import http.cookiejar
 import json
+import mimetypes
 import os
 import re
 import subprocess
@@ -29,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -788,6 +790,290 @@ def parse_activities_json(payload: dict[str, Any]) -> list[ActivityItem]:
             )
         )
     return items
+
+
+def parse_sse_events(raw_text: str) -> list[dict[str, str]]:
+    """Parse Server-Sent Events (SSE) payload into a list of `{event, data}` dicts."""
+    events: list[dict[str, str]] = []
+    cur_event = "message"
+    cur_data: list[str] = []
+
+    for raw_line in raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if raw_line == "":
+            if cur_data:
+                events.append({"event": cur_event, "data": "\n".join(cur_data)})
+            cur_event = "message"
+            cur_data = []
+            continue
+        if raw_line.startswith(":"):
+            continue
+        if raw_line.startswith("event:"):
+            cur_event = raw_line[6:].strip() or "message"
+        elif raw_line.startswith("data:"):
+            val = raw_line[5:]
+            if val.startswith(" "):
+                val = val[1:]
+            cur_data.append(val)
+
+    if cur_data:
+        events.append({"event": cur_event, "data": "\n".join(cur_data)})
+    return events
+
+
+def parse_scene_chat_sse(raw_text: str) -> dict[str, Any]:
+    """Parse `POST /ai-ans/ai-evaluate/v2/scene-chat` SSE stream matching Chaoxing chunk `411`."""
+    events = parse_sse_events(raw_text)
+    chunks: list[str] = []
+    search_events: list[Any] = []
+    for ev in events:
+        payload = ev["data"]
+        if payload == "[DONE]":
+            continue
+        piece = ""
+        try:
+            obj = json.loads(payload)
+            if isinstance(obj, dict) and obj.get("type") == "conversation.search.result":
+                search_events.append(obj)
+                continue
+            if isinstance(obj, (str, int, float)):
+                piece = str(obj)
+            elif isinstance(obj, dict):
+                val = obj.get("content")
+                if val is None:
+                    val = obj.get("scene")
+                if val is None:
+                    val = obj.get("data")
+                if isinstance(val, (str, int, float)):
+                    piece = str(val)
+        except json.JSONDecodeError:
+            piece = payload if payload else "\n\n"
+        if piece:
+            chunks.append(piece)
+
+    return {
+        "reply": "".join(chunks),
+        "event_count": len(events),
+        "search_events": search_events,
+    }
+
+
+def parse_evaluate_stream_sse(raw_text: str) -> dict[str, Any]:
+    """Parse `GET /ai-ans/ai-evaluate/v2/evaluate/stream` SSE events into score & summary."""
+    events = parse_sse_events(raw_text)
+    buffer_parts: list[str] = []
+    statuses: list[str] = []
+    steps: list[str] = []
+    for ev in events:
+        etype = ev["event"]
+        data = ev["data"]
+        if etype == "result_replace":
+            buffer_parts = [data]
+        elif etype == "status":
+            statuses.append(data)
+        elif etype == "step":
+            steps.append(data)
+        elif etype == "message":
+            if data == "[DONE]":
+                continue
+            buffer_parts.append(data)
+
+    merged = "".join(buffer_parts)
+    parsed_result: Any = None
+    score: Any = None
+    if merged:
+        try:
+            parsed_result = json.loads(merged)
+            if isinstance(parsed_result, dict):
+                for key in ("totalScore", "aiScore", "score"):
+                    if parsed_result.get(key) is not None:
+                        score = parsed_result[key]
+                        break
+        except json.JSONDecodeError:
+            parsed_result = None
+
+    return {
+        "score": score,
+        "result": parsed_result,
+        "raw_buffer": merged,
+        "statuses": statuses,
+        "steps": steps,
+        "event_count": len(events),
+    }
+
+
+def format_human_size(num_bytes: int) -> str:
+    """Format byte size matching Chaoxing `uploadCommon.js:getfilesize()`."""
+    if num_bytes < 1024:
+        return f"{num_bytes}B"
+    if num_bytes < 1024 ** 2:
+        return f"{num_bytes / 1024:.2f}K"
+    if num_bytes < 1024 ** 3:
+        return f"{num_bytes / (1024 ** 2):.2f}M"
+    return f"{num_bytes / (1024 ** 3):.2f}G"
+
+
+def multipart_encode(
+    field_name: str, filename: str, content: bytes, content_type: str = "application/octet-stream"
+) -> tuple[bytes, str]:
+    """Pure stdlib multipart/form-data encoder returning `(body_bytes, content_type_header)`."""
+    boundary = f"----nwafu-{uuid.uuid4().hex}"
+    safe_name = filename.replace('"', "_").replace("\r", "").replace("\n", "")
+    body = b"".join(
+        [
+            f"--{boundary}\r\n".encode("utf-8"),
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_name}"\r\n'.encode("utf-8"),
+            f"Content-Type: {content_type}\r\n\r\n".encode("utf-8"),
+            content,
+            f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        ]
+    )
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+def build_insert_attach_html(object_id: str, filename: str, filetype: str, filesize: str) -> str:
+    """Build exact Chaoxing `uploadCommon.js:addFileToEditor` `insertCloud.html` iframe HTML."""
+    ext = filetype.lstrip(".").lower()
+    meta = json.dumps(
+        {"objectid": object_id, "name": filename, "type": ext, "size": filesize},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    encoded_name = base64.b64encode(urllib.parse.quote(meta, safe="!*'()").encode("ascii")).decode("ascii")
+    esc = lambda s: html_lib.escape(str(s), quote=True)
+    return (
+        '<p><br></p>'
+        '<div class="editor-iframe" contenteditable="false">'
+        '<iframe frameborder="0" scrolling="no" src="/ananas/common-modules/attachment/insertCloud.html" '
+        f'class="attach-iframe" module="insertAttach" objectid="{esc(object_id)}" '
+        f'filename="{esc(filename)}" filetype="{esc(ext)}" filesize="{esc(filesize)}" '
+        f'name="{encoded_name}" '
+        'style="display: block; max-width: 620px; width: 100%; height: 74px;"></iframe>'
+        '</div>'
+        '<p><br></p>'
+    )
+
+
+def parse_dowork_html(page_html: str, url: str = "") -> dict[str, Any]:
+    """Parse an unsubmitted `mooc2/work/dowork` page (questions, form tokens, upload tokens)."""
+    hidden = extract_hidden_inputs(page_html)
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", page_html, re.IGNORECASE | re.DOTALL)
+    title = html_to_text(title_m.group(1)) if title_m else ""
+
+    form_m = re.search(r'<form\b([^>]*\bid=["\']submitForm["\'][^>]*)>', page_html, re.IGNORECASE)
+    form_action = ""
+    if form_m:
+        act_m = re.search(r'\baction\s*=\s*["\']([^"\']+)["\']', form_m.group(1), re.IGNORECASE)
+        if act_m:
+            form_action = html_lib.unescape(act_m.group(1))
+
+    questions: list[dict[str, Any]] = []
+    # Split on real question containers (not outer #fanyaMarking.TiMu wrapper)
+    q_matches = list(
+        re.finditer(
+            r'<div\b([^>]*class="[^"]*\bquestionLi\b[^"]*\bsingleQuesId\b[^"]*"[^>]*)>',
+            page_html,
+            re.IGNORECASE,
+        )
+    )
+    for idx, m in enumerate(q_matches):
+        attrs = m.group(1)
+        start = m.start()
+        end = q_matches[idx + 1].start() if idx + 1 < len(q_matches) else len(page_html)
+        block = page_html[start:end]
+
+        data_m = re.search(r'\bdata\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        id_m = re.search(r'\bid\s*=\s*["\']question([^"\']+)["\']', attrs, re.IGNORECASE)
+        qid = (data_m.group(1) if data_m else (id_m.group(1) if id_m else "")).strip()
+        tn_m = re.search(r'\btypename\s*=\s*["\']([^"\']*)["\']', attrs, re.IGNORECASE)
+        typename = html_lib.unescape(tn_m.group(1)).strip() if tn_m else ""
+        answertype = hidden.get(f"answertype{qid}", "")
+
+        ta_m = re.search(
+            rf'<textarea\b[^>]*\bid=["\']answer{re.escape(qid)}["\'][^>]*>([\s\S]*?)</textarea>',
+            block,
+            re.IGNORECASE,
+        )
+        answer_html = html_lib.unescape(ta_m.group(1)) if ta_m else ""
+        prompt_m = re.search(r'<h3[^>]*class="[^"]*mark_name[^"]*"[^>]*>([\s\S]*?)</h3>', block, re.IGNORECASE)
+        if not prompt_m:
+            prompt_m = re.search(r'<div[^>]*class="[^"]*mark_name[^"]*"[^>]*>([\s\S]*?)</div>', block, re.IGNORECASE)
+        prompt_text = html_to_text(prompt_m.group(1)) if prompt_m else html_to_text(block)[:400]
+
+        attachments: list[dict[str, str]] = []
+        for ifr_attrs in re.findall(r'<iframe\b([^>]*attach-iframe[^>]*)>', answer_html, re.IGNORECASE):
+            def _a(key: str) -> str:
+                am = re.search(rf'\b{key}\s*=\s*["\']([^"\']*)["\']', ifr_attrs, re.IGNORECASE)
+                return html_lib.unescape(am.group(1)) if am else ""
+            attachments.append(
+                {
+                    "objectid": _a("objectid"),
+                    "filename": _a("filename"),
+                    "filetype": _a("filetype"),
+                    "filesize": _a("filesize"),
+                }
+            )
+
+        questions.append(
+            {
+                "index": idx + 1,
+                "qid": qid,
+                "typename": typename,
+                "answertype": answertype,
+                "prompt": prompt_text,
+                "answer_length": len(answer_html),
+                "attachments": attachments,
+            }
+        )
+
+    return {
+        "title": title,
+        "url": url,
+        "is_dowork": "/work/dowork" in url or bool(form_action),
+        "form_action": form_action,
+        "upload_ready": bool(hidden.get("uploadEnc") and hidden.get("uploadTimeStamp") and (hidden.get("userId") or hidden.get("uploadUid"))),
+        "has_save_draft_button": bool(re.search(r'onclick\s*=\s*["\'][^"\']*saveWork', page_html, re.IGNORECASE)),
+        "has_submit_button": bool(re.search(r'onclick\s*=\s*["\'][^"\']*submitValidate', page_html, re.IGNORECASE)),
+        "hidden_tokens": {
+            k: hidden.get(k, "")
+            for k in (
+                "courseId", "classId", "knowledgeid", "cpi", "workRelationId", "workAnswerId",
+                "jobid", "standardEnc", "enc_work", "totalQuestionNum", "pyFlag", "answerwqbid",
+                "mooc2", "randomOptions", "workTimesEnc", "uploadEnc", "uploadTimeStamp",
+                "userId", "uploadUid", "uploadtype",
+            )
+            if k in hidden
+        },
+        "question_count": len(questions),
+        "questions": questions,
+    }
+
+
+def _parse_situational_url_params(url: str) -> dict[str, str]:
+    norm_url = upgrade_chaoxing_https(url.strip())
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(norm_url).query)
+
+    def _p(*keys: str) -> str:
+        for k in keys:
+            vals = qs.get(k)
+            if vals and vals[0]:
+                return vals[0]
+        return ""
+
+    course_id = _p("courseid", "courseId")
+    class_id = _p("clazzid", "classId")
+    cpi = _p("cpi")
+    pub_uuid = _p("publishRelationUuid")
+    if not (course_id and class_id and pub_uuid):
+        raise ChaoxingError(
+            "situationalDialogue URL must include courseid, clazzid, and publishRelationUuid query parameters."
+        )
+    return {
+        "url": norm_url,
+        "course_id": course_id,
+        "class_id": class_id,
+        "cpi": cpi,
+        "publish_relation_uuid": pub_uuid,
+    }
 
 
 def extract_attachments_from_html(page_html: str) -> list[AttachmentItem]:
@@ -1686,4 +1972,277 @@ class ChaoxingClient:
             "image_enabled": bool(load_data.get("sceneChatImageEnabled")),
             "model_mode": model_mode,
             "answer_records": load_data.get("answerRecords") or [],
+            "ai_enc": ai_enc,
+        }
+
+    def dialogue_init(self, url: str) -> dict[str, Any]:
+        """Start a new `situationalDialogue` session (POST `/answer/init`, consumes 1 attempt)."""
+        params = _parse_situational_url_params(url)
+        info = self.get_ai_practice_info(params["url"])
+        cpi_eff = params["cpi"] or str(info.get("cpi") or "")
+        body = urllib.parse.urlencode(
+            {
+                "courseid": params["course_id"],
+                "clazzid": params["class_id"],
+                "cpi": cpi_eff,
+                "publishRelationUuid": params["publish_relation_uuid"],
+                "scene": info.get("scene") or "",
+            }
+        ).encode("utf-8")
+        resp = self._request_json_get_or_post(
+            "https://mooc2-ans.chaoxing.com/mooc2-ans/ai-evaluate/v2/answer/init",
+            method="POST",
+            referer=params["url"],
+            data=body,
+            extra_headers={"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
+        )
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        record_uuid = str(data.get("recordUuid") or "")
+        if not record_uuid:
+            raise ChaoxingError(f"dialogue_init returned no recordUuid: {resp}")
+        return {
+            "ok": True,
+            "record_uuid": record_uuid,
+            "title": info.get("title"),
+            "remain_answer_count": info.get("remain_answer_count"),
+            "ai_enc_present": bool(info.get("ai_enc")),
+            "prologue": info.get("prologue"),
+            "response": resp,
+        }
+
+    def dialogue_send(
+        self,
+        url: str,
+        record_uuid: str,
+        text: str,
+        *,
+        attachments: list[str] | None = None,
+        model_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Send one turn to `POST /ai-ans/ai-evaluate/v2/scene-chat` and parse SSE reply."""
+        params = _parse_situational_url_params(url)
+        info = self.get_ai_practice_info(params["url"])
+        ai_enc = str(info.get("ai_enc") or "")
+        if not ai_enc:
+            raise ChaoxingError("Could not obtain aiEnc from load-data.")
+        query_dict: dict[str, str] = {
+            "courseId": params["course_id"],
+            "clazzId": params["class_id"] or "0",
+            "cpi": params["cpi"],
+            "aiEnc": ai_enc,
+            "recordUuid": record_uuid,
+            "isPreview": "0",
+            "isUseJson": "true",
+        }
+        if model_id:
+            query_dict["modelId"] = model_id
+        body_dict: dict[str, str] = {"userMessage": text}
+        if attachments:
+            body_dict["attachment"] = json.dumps(attachments, ensure_ascii=False)
+        endpoint = "https://mooc2-ans.chaoxing.com/ai-ans/ai-evaluate/v2/scene-chat?" + urllib.parse.urlencode(query_dict)
+        _, raw_sse = self.request_text(
+            endpoint,
+            data=urllib.parse.urlencode(body_dict).encode("utf-8"),
+            headers={
+                "Referer": params["url"],
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "Accept": "text/event-stream, */*",
+            },
+        )
+        parsed = parse_scene_chat_sse(raw_sse)
+        return {"ok": True, "record_uuid": record_uuid, **parsed}
+
+    def dialogue_submit(self, url: str, record_uuid: str) -> dict[str, Any]:
+        """Submit a `situationalDialogue` session and parse `evaluate/stream` SSE score."""
+        params = _parse_situational_url_params(url)
+        info = self.get_ai_practice_info(params["url"])
+        ai_enc = str(info.get("ai_enc") or "")
+        if not ai_enc:
+            raise ChaoxingError("Could not obtain aiEnc from load-data.")
+        submit_resp = self._request_json_get_or_post(
+            "https://mooc2-ans.chaoxing.com/mooc2-ans/ai-evaluate/v2/answer/submit",
+            method="POST",
+            referer=params["url"],
+            data=urllib.parse.urlencode(
+                {
+                    "courseid": params["course_id"],
+                    "clazzid": params["class_id"],
+                    "cpi": params["cpi"],
+                    "recordUuid": record_uuid,
+                }
+            ).encode("utf-8"),
+            extra_headers={"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
+        )
+        stream_url = "https://mooc2-ans.chaoxing.com/ai-ans/ai-evaluate/v2/evaluate/stream?" + urllib.parse.urlencode(
+            {
+                "courseId": params["course_id"],
+                "clazzId": params["class_id"] or "0",
+                "cpi": params["cpi"],
+                "aiEnc": ai_enc,
+                "recordUuid": record_uuid,
+                "isPreview": "0",
+                "useJsonScheme": "true",
+            }
+        )
+        _, raw_sse = self.request_text(
+            stream_url,
+            headers={
+                "Referer": params["url"],
+                "Accept": "text/event-stream, */*",
+            },
+        )
+        eval_res = parse_evaluate_stream_sse(raw_sse)
+        return {
+            "ok": True,
+            "record_uuid": record_uuid,
+            "submit_response": submit_resp,
+            "evaluation": eval_res,
+        }
+
+    def inspect_dowork(self, url: str) -> dict[str, Any]:
+        """Fetch an unsubmitted `mooc2/work/dowork` page over HTTP (read-only)."""
+        norm_url = upgrade_chaoxing_https(url.strip())
+        final_url, page_html = self.request_text(
+            norm_url,
+            headers={"Referer": "https://task.chaoxing.com/"},
+        )
+        return parse_dowork_html(page_html, url=final_url)
+
+    def upload_dowork_attachment(self, dowork_url: str, file_path: Path) -> dict[str, Any]:
+        """Pure-stdlib multipart upload to Chaoxing `ueditorupload/attachment`."""
+        target = Path(file_path).expanduser().resolve()
+        if not target.is_file():
+            raise ChaoxingError(f"Attachment file not found: {target}")
+        data = target.read_bytes()
+        if not data:
+            raise ChaoxingError(f"Attachment file is empty: {target}")
+        if len(data) > 500 * 1024 * 1024:
+            raise ChaoxingError(f"Attachment exceeds 500MB limit: {target}")
+        ext = target.suffix.lstrip(".").lower()
+        if ext in ("html", "gif"):
+            raise ChaoxingError(f"Chaoxing local attachment upload blocks .{ext} files.")
+
+        info = self.inspect_dowork(dowork_url)
+        tokens = info.get("hidden_tokens") or {}
+        upload_enc = tokens.get("uploadEnc") or ""
+        upload_ts = tokens.get("uploadTimeStamp") or ""
+        uid = tokens.get("userId") or tokens.get("uploadUid") or ""
+        upload_type = tokens.get("uploadtype") or "work"
+        if not (upload_enc and upload_ts and uid):
+            raise ChaoxingError("Missing uploadEnc/uploadTimeStamp/userId tokens on dowork page.")
+
+        upload_url = "https://mooc1.chaoxing.com/upload-ans/ueditorupload/attachment?" + urllib.parse.urlencode(
+            {
+                "uploadtype": upload_type,
+                "source": "1",
+                "enc2": upload_enc,
+                "t": upload_ts,
+                "uid": uid,
+            }
+        )
+        ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        body, mp_header = multipart_encode("upfile", target.name, data, ctype)
+        _, raw_resp = self.request_text(
+            upload_url,
+            data=body,
+            headers={
+                "Content-Type": mp_header,
+                "Referer": info["url"],
+                "Origin": "https://mooc1.chaoxing.com",
+            },
+            throttle=False,
+        )
+        try:
+            up_json = json.loads(raw_resp)
+        except json.JSONDecodeError as exc:
+            raise ChaoxingError(f"Non-JSON upload response: {raw_resp[:240]}") from exc
+        if up_json.get("state") != "SUCCESS":
+            raise ChaoxingError(f"Upload failed: {up_json}")
+        up_url = str(up_json.get("url") or "")
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(up_url).query)
+        obj_id = (qs.get("objectId") or qs.get("objectid") or [""])[0]
+        if not obj_id:
+            raise ChaoxingError(f"Upload succeeded without objectId: {up_url}")
+        orig_name = str(up_json.get("original") or target.name)
+        up_ext = str(up_json.get("fileType") or ext).lstrip(".").lower() or ext
+        size_str = format_human_size(int(up_json.get("size") or len(data)))
+        return {
+            "ok": True,
+            "objectid": obj_id,
+            "filename": orig_name,
+            "filetype": up_ext,
+            "filesize": size_str,
+            "insert_html": build_insert_attach_html(obj_id, orig_name, up_ext, size_str),
+        }
+
+    def save_dowork_draft(
+        self,
+        dowork_url: str,
+        qid: str,
+        *,
+        text: str = "",
+        html_content: str | None = None,
+        files: list[Path] | None = None,
+    ) -> dict[str, Any]:
+        """Save draft (`pyFlag=1`) on an unsubmitted `dowork` question — NEVER final submits."""
+        info = self.inspect_dowork(dowork_url)
+        action = str(info.get("form_action") or "")
+        if not action:
+            raise ChaoxingError("Could not locate #submitForm action on dowork page.")
+        if action.startswith("/"):
+            action = "https://mooc1.chaoxing.com" + action
+        action = upgrade_chaoxing_https(action)
+
+        uploaded: list[dict[str, Any]] = []
+        attach_html_parts: list[str] = []
+        for fpath in files or []:
+            up = self.upload_dowork_attachment(dowork_url, Path(fpath))
+            uploaded.append({k: v for k, v in up.items() if k != "insert_html"})
+            attach_html_parts.append(up["insert_html"])
+
+        if html_content is not None:
+            answer_html = html_content
+        elif text:
+            esc = html_lib.escape(text).replace("\n", "<br/>")
+            answer_html = f"<p>{esc}</p>"
+        else:
+            answer_html = ""
+        if attach_html_parts:
+            answer_html += "".join(attach_html_parts)
+
+        tokens = dict(info.get("hidden_tokens") or {})
+        form_fields = {
+            k: tokens.get(k, "")
+            for k in (
+                "courseId", "classId", "knowledgeid", "cpi", "workRelationId", "workAnswerId",
+                "jobid", "standardEnc", "enc_work", "totalQuestionNum", "mooc2",
+                "randomOptions", "workTimesEnc",
+            )
+        }
+        form_fields["pyFlag"] = "1"
+        form_fields["answerwqbid"] = f"{qid},"
+        form_fields[f"answertype{qid}"] = tokens.get(f"answertype{qid}") or "4"
+        # Match actual question answertype from parsed questions if available
+        for q in info.get("questions") or []:
+            if q.get("qid") == qid and q.get("answertype"):
+                form_fields[f"answertype{qid}"] = q["answertype"]
+                break
+        form_fields[f"answer{qid}"] = answer_html
+
+        sep = "&" if "?" in action else "?"
+        post_url = f"{action}{sep}pyFlag=1&ua=pc&formType=post&saveStatus=1&version=1"
+        resp = self._request_json_get_or_post(
+            post_url,
+            method="POST",
+            referer=info["url"],
+            data=urllib.parse.urlencode(form_fields).encode("utf-8"),
+            extra_headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"},
+        )
+        return {
+            "ok": bool(resp.get("status")),
+            "saved_draft": bool(resp.get("status")),
+            "submitted": False,
+            "qid": qid,
+            "uploaded_attachments": uploaded,
+            "response": resp,
         }

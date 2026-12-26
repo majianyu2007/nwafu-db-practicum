@@ -38,6 +38,14 @@ python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type
 python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type ai
 python3 scripts/chaoxing/cli.py ai-workbench --course <classId或班级名>
 
+# 6. 纯 HTTP（无需 CDP）AI 实践情景对话 & 未提交作业暂存（均设显式风险门禁，缺旗标退出码 2）
+python3 scripts/chaoxing/cli.py dialogue-init --url "<situationalDialogue_url>" --ack-risk --json
+python3 scripts/chaoxing/cli.py dialogue-send --url "<situationalDialogue_url>" --record-uuid "<uuid>" --text "<单轮发言>" --ack-risk --json
+python3 scripts/chaoxing/cli.py dialogue-submit --url "<situationalDialogue_url>" --record-uuid "<uuid>" --confirm-submit --ack-risk --json
+python3 scripts/chaoxing/cli.py dowork-inspect --url "<dowork_url>" [--json]
+python3 scripts/chaoxing/cli.py dowork-upload --url "<dowork_url>" --file ./out/dfd.edx --ack-risk --json
+python3 scripts/chaoxing/cli.py dowork-save-draft --url "<dowork_url>" --qid <qid> --text "<说明>" --file ./out/dfd.edx --file ./out/dd_tables.xlsx --ack-risk --json  # 仅存草稿，绝不最终提交
+
 # 6. 下载资料或作业附件（自动修复中文文件名 UTF-8 编码）
 python3 scripts/chaoxing/cli.py download --objectid <objectId> --dir /tmp/materials
 python3 scripts/chaoxing/cli.py download --url "<download_url>" --dir /tmp/materials
