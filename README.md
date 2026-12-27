@@ -18,13 +18,13 @@
 
 ```bash
 # macOS / Linux（默认安装到 ~/.agents/skills；支持 --harness antigravity|claude|codex|all、--copy、--update）
-git clone <你的仓库地址> nwafu-db-practicum && cd nwafu-db-practicum
+git clone https://github.com/majianyu2007/nwafu-db-practicum.git nwafu-db-practicum && cd nwafu-db-practicum
 ./scripts/install.sh
 ```
 
 ```powershell
 # Windows PowerShell 5.1+ / 7+
-git clone <你的仓库地址> nwafu-db-practicum; cd nwafu-db-practicum
+git clone https://github.com/majianyu2007/nwafu-db-practicum.git nwafu-db-practicum; cd nwafu-db-practicum
 .\scripts\install.ps1
 ```
 
