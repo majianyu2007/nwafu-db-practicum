@@ -24,6 +24,7 @@ from model import (
     NodeShape,
     ShapeKind,
     build_standard_cpoints,
+    estimate_edge_label_width,
     estimate_text_width,
 )
 
@@ -292,6 +293,78 @@ def _remove_collinear(pts: list[tuple[float, float]]) -> list[tuple[float, float
     if abs(pts[-1][0] - out[-1][0]) >= 1e-3 or abs(pts[-1][1] - out[-1][1]) >= 1e-3:
         out.append(pts[-1])
     return out
+
+
+def _remove_micro_jogs(
+    pts: list[tuple[float, float]],
+    obstacles: list[tuple[float, float, float, float]],
+    *,
+    min_x: float = 0.0,
+    min_y: float = 0.0,
+    max_jog: float = 8.0,
+) -> list[tuple[float, float]]:
+    """Collapse tiny orthogonal staircase steps / hooks (<= max_jog px) in TFD routes."""
+    cur = _remove_collinear(pts)
+    if len(cur) < 4:
+        return cur
+
+    def _is_ortho(poly: list[tuple[float, float]]) -> bool:
+        return all(
+            abs(a[0] - b[0]) < 1.0 or abs(a[1] - b[1]) < 1.0
+            for a, b in zip(poly, poly[1:])
+        )
+
+    for _ in range(10):
+        changed = False
+        n = len(cur)
+        for i in range(1, n - 2):
+            p1, p2 = cur[i], cur[i + 1]
+            dx, dy = abs(p2[0] - p1[0]), abs(p2[1] - p1[1])
+            seg_len = dx + dy
+            if seg_len < 0.05 or seg_len > max_jog:
+                continue
+            cands: list[list[tuple[float, float]]] = []
+            if dx < 1.0:
+                if i + 2 < n - 1:
+                    c = list(cur)
+                    c[i + 1] = (c[i + 1][0], p1[1])
+                    c[i + 2] = (c[i + 2][0], p1[1])
+                    cands.append(c)
+                if i - 1 > 0:
+                    c = list(cur)
+                    c[i - 1] = (c[i - 1][0], p2[1])
+                    c[i] = (c[i][0], p2[1])
+                    cands.append(c)
+            elif dy < 1.0:
+                if i + 2 < n - 1:
+                    c = list(cur)
+                    c[i + 1] = (p1[0], c[i + 1][1])
+                    c[i + 2] = (p1[0], c[i + 2][1])
+                    cands.append(c)
+                if i - 1 > 0:
+                    c = list(cur)
+                    c[i - 1] = (p2[0], c[i - 1][1])
+                    c[i] = (p2[0], c[i][1])
+                    cands.append(c)
+            for cand in cands:
+                simp = _remove_collinear(cand)
+                if len(simp) < 2 or simp[0] != cur[0] or simp[-1] != cur[-1]:
+                    continue
+                if not _is_ortho(simp):
+                    continue
+                if any(px < min_x - 0.1 or py < min_y - 0.1 for px, py in simp[1:-1]):
+                    continue
+                if _segment_hits_any(simp, obstacles):
+                    continue
+                if len(simp) < len(cur):
+                    cur = simp
+                    changed = True
+                    break
+            if changed:
+                break
+        if not changed:
+            break
+    return cur
 
 
 def _compute_columns(
@@ -907,6 +980,11 @@ def _choose_tfd_ports_and_route(
                     best_choice = (score, from_cp, to_cp, pts)
         if best_choice is not None:
             _, from_cp, to_cp, pts = best_choice
+            jog_obs = [_node_box(n, pad=2.0) for n in other_nodes] + [
+                (src_guard_box[0] + 1.0, src_guard_box[1] + 1.0, src_guard_box[2] - 1.0, src_guard_box[3] - 1.0),
+                (dst_guard_box[0] + 1.0, dst_guard_box[1] + 1.0, dst_guard_box[2] - 1.0, dst_guard_box[3] - 1.0),
+            ]
+            pts = _remove_micro_jogs(pts, jog_obs, min_x=min_x, min_y=min_y, max_jog=8.0)
             tracker.register_polyline(pts)
             return (from_cp, to_cp, pts)
 
@@ -943,6 +1021,11 @@ def _choose_tfd_ports_and_route(
                     best_choice = (score, from_cp, to_cp, pts)
         if best_choice is not None:
             _, from_cp, to_cp, pts = best_choice
+            jog_obs = [_node_box(n, pad=2.0) for n in other_nodes] + [
+                (src_guard_box[0] + 1.0, src_guard_box[1] + 1.0, src_guard_box[2] - 1.0, src_guard_box[3] - 1.0),
+                (dst_guard_box[0] + 1.0, dst_guard_box[1] + 1.0, dst_guard_box[2] - 1.0, dst_guard_box[3] - 1.0),
+            ]
+            pts = _remove_micro_jogs(pts, jog_obs, min_x=min_x, min_y=min_y, max_jog=8.0)
             tracker.register_polyline(pts)
             return (from_cp, to_cp, pts)
 
@@ -968,7 +1051,7 @@ def _place_tfd_label(
     other_segs: list[tuple[tuple[float, float], tuple[float, float]]] | None = None,
     prefer_first_seg: bool = False,
 ) -> tuple[float, float]:
-    lw = max(34.0, estimate_text_width(label, 10.0) + 12.0)
+    lw = estimate_edge_label_width(label, 10.0, min_width=40.0)
     lh = 20.0
     f_rects = forbidden_rects or []
     o_segs = other_segs or []
@@ -983,23 +1066,27 @@ def _place_tfd_label(
     segs.sort(key=lambda s: -s[0])
 
     sign_order = (-1.0, 1.0) if pair_idx % 2 == 0 else (1.0, -1.0)
-    candidates: list[tuple[float, float]] = []
-    for _, a, b in segs:
+    candidates: list[tuple[float, float, float]] = []  # (cx, cy, base_pen)
+    for seg_rank, (_, a, b) in enumerate(segs):
         seg_len = abs(b[0] - a[0]) + abs(b[1] - a[1])
-        if seg_len < 12.0:
+        if seg_len < 10.0:
             continue
         is_horiz = abs(b[1] - a[1]) < 1.5
         t_list = (0.35, 0.5, 0.25, 0.65, 0.75, 0.15, 0.85) if prefer_first_seg else (0.5, 0.35, 0.65, 0.25, 0.75, 0.15, 0.85)
         for t in t_list:
             mx = a[0] + (b[0] - a[0]) * t
             my = a[1] + (b[1] - a[1]) * t
+            bp = seg_rank * 8.0 + abs(t - 0.5) * 4.0
             if is_horiz:
-                for sgn in sign_order:
-                    candidates.append((mx, my + sgn * 14.0))
+                for dy, off_p in ((14.0, 0.0), (22.0, 6.0), (34.0, 14.0), (46.0, 22.0)):
+                    for sgn in sign_order:
+                        candidates.append((mx, my + sgn * dy, bp + off_p))
+                candidates.append((mx, my, bp + 28.0))
             else:
                 for sgn in sign_order:
-                    candidates.append((mx + sgn * (lw * 0.5 + 10.0), my))
-                candidates.append((mx, my))
+                    candidates.append((mx + sgn * (lw * 0.5 + 10.0), my, bp))
+                    candidates.append((mx + sgn * (lw * 0.5 + 18.0), my, bp + 6.0))
+                candidates.append((mx, my, bp + 24.0))
 
     def _seg_hits_rect(box: tuple[float, float, float, float], seg_list: list[tuple[tuple[float, float], tuple[float, float]]]) -> int:
         hits = 0
@@ -1010,35 +1097,42 @@ def _place_tfd_label(
 
     best_clean: tuple[float, float] | None = None
     best_clean_cost = 1e9
-    for idx_c, (cx, cy) in enumerate(candidates):
+    for cx, cy, bp in candidates:
         box = (cx - lw * 0.5, cy - lh * 0.5, cx + lw * 0.5, cy + lh * 0.5)
-        if any(_rect_intersects(box, nb, pad=6.0) for nb in node_boxes):
+        if any(_rect_intersects(box, nb, pad=4.0) for nb in node_boxes):
             continue
-        if any(_rect_intersects(box, fb, pad=4.0) for fb in f_rects):
+        if any(_rect_intersects(box, fb, pad=3.0) for fb in f_rects):
             continue
-        if any(_rect_intersects(box, lb, pad=4.0) for lb in placed_labels):
+        if any(_rect_intersects(box, lb, pad=3.0) for lb in placed_labels):
             continue
-        seg_pen = _seg_hits_rect(box, o_segs) * 20.0 + idx_c * 0.1
+        seg_pen = _seg_hits_rect(box, o_segs) * 20.0 + bp
         if seg_pen < best_clean_cost:
             best_clean_cost = seg_pen
             best_clean = (cx, cy)
-            if seg_pen < 1.0:
+            if seg_pen < 4.0:
                 break
 
     if best_clean is not None:
         placed_labels.append((best_clean[0] - lw * 0.5, best_clean[1] - lh * 0.5, best_clean[0] + lw * 0.5, best_clean[1] + lh * 0.5))
         return best_clean
 
-    best = candidates[0] if candidates else (pts[0][0], pts[0][1] - 11.0)
-    best_cost = 1e9
-    for cx, cy in candidates:
+    best = (candidates[0][0], candidates[0][1]) if candidates else (pts[0][0], pts[0][1] - 11.0)
+    best_cost = 1e18
+    for cx, cy, bp in candidates:
         box = (cx - lw * 0.5, cy - lh * 0.5, cx + lw * 0.5, cy + lh * 0.5)
-        cost = (
-            sum(10 for nb in node_boxes if _rect_intersects(box, nb, pad=2.0))
-            + sum(12 for fb in f_rects if _rect_intersects(box, fb, pad=2.0))
-            + sum(6 for lb in placed_labels if _rect_intersects(box, lb, pad=2.0))
-            + _seg_hits_rect(box, o_segs) * 2
-        )
+        cost = bp
+        for nb in node_boxes:
+            if _rect_intersects(box, nb, pad=2.0):
+                ox = max(0.0, min(box[2], nb[2]) - max(box[0], nb[0]))
+                oy = max(0.0, min(box[3], nb[3]) - max(box[1], nb[1]))
+                cost += (12000.0 + ox * oy * 20.0) if (ox > 0.0 and oy > 0.0) else 2000.0
+        for fb in f_rects:
+            if _rect_intersects(box, fb, pad=2.0):
+                cost += 12000.0
+        for lb in placed_labels:
+            if _rect_intersects(box, lb, pad=2.0):
+                cost += 7000.0
+        cost += _seg_hits_rect(box, o_segs) * 400.0
         if cost < best_cost:
             best_cost = cost
             best = (cx, cy)

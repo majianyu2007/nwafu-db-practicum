@@ -5,7 +5,7 @@
 ## 1. Edraw 7.0 格式规格
 
 1. **扩展名须为 `.edx`（非 `.eddx`）**：Edraw 7.0 仅打开 `.edx`/`.edxz`，不支持 EdrawMax 8+ 的 `.eddx`；仅支持导出 SVG/PDF，不支持导入 SVG。
-2. **XML 与单位**：根元素 `<Document Version="6.6">`，支持多页 `<Page>`；`4 Edraw units = 1 mm`（A4 横向 `297×210 mm` 对应 `1188×840`），左上原点，Y 向下。
+2. **明文 XML（非 ZIP 容器）与单位**：`.edx` 是 UTF-8 **明文 XML** 文件（根元素 `<Document Version="6.6">`，支持多页 `<Page>`），**不是** `.zip` 压缩包（不同于 `.eddx`/`.docx`/`.xlsx`），切勿用 `unzip` 或 `zipfile` 校验 `.edx`（应使用 XML 解析器校验）；`4 Edraw units = 1 mm`（A4 横向 `297×210 mm` 对应 `1188×840`），左上原点，Y 向下。
 3. **中文与下划线**：`<Text Rtf="..."/>` 按 `\ansicpg936` + `\fcharset134`（宋体）+ GBK 十六进制转义；Chen E-R 主码同时写 RTF `\ul...\ulnone` 与 `<FontUnderline>TRUE</FontUnderline>`。
 4. **连线吸附**：数据流（`ConnectLine`）与 E-R 边（`Line`）写 `<Connects>` 与 `Parent.LOCALX/Y(ShapeN.WORLDX/Y(...))`，拖动节点时自动跟随。
 
@@ -57,16 +57,16 @@ TFD (tfd_*.json)
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `title` / `page_name` | 否 | 图标题 / 页签名称 |
+| `title` / `page_name` | 否 | 图标题 / 页签名称。**口径必须统一**：推荐全套图件统一使用 `0层 DFD` / `1层 DFD` / `2层 DFD-P<n>`（或统一用 `第一层/第二层/第三层`），严禁页签写“第一/二/三层”而图题写“0/1/2层” |
 | `process_style` | 否 | `"rounded"`（默认）或 `"circle"` |
-| `duplicate_stores` | 否 | `true`（默认）：跨行/多加工共享存储自动生成教材双左竖线 `||` 重复副本（也可加 `--no-dup-stores` 全局关闭） |
+| `duplicate_stores` | 否 | `true`（默认，**按需收敛**）：仅当某数据存储连接 `>= 3` 个处理，或连接 2 个处理且行/秩跨距 `>= 2` 时，才自动生成教材双左竖线 `||` 重复副本；相邻 2 个处理默认保持单份共享（也可加 `--no-dup-stores` 全局关闭） |
 | `boundary` | 否 | 父加工虚线框：`{"id": "P0", "label": "P0 系统名"}` |
 | `externals` | 是 | `{"id": "E1", "name": "供应商", "side": "left\|right"}`（可选 `x`/`y`） |
 | `processes` | 是 | `{"id": "P1", "name": "采购管理"}`（可选 `x`/`y`） |
-| `stores` | 否 | `{"id": "S1", "name": "库存账目", "inside_boundary": true}`（可选 `x`/`y`） |
+| `stores` | 否 | `{"id": "S1", "name": "库存账目", "inside_boundary": false}`（可选 `x`/`y`）。L2 子图引用外层/上级已有数据存储时**必须写 `false`**（画在父处理虚线框外）；仅当存储真正隶属当前父处理内部时才写 `true` |
 | `flows` | 是 | `{"id": "F1", "from": "P1", "to": "E1", "label": "采购订货单"}`（可选 `bidirectional`, `dashed`） |
 
-自动拦截违反红线 1（两端均非 `P`）及悬空引用；告警黑洞/无源处理框（红线 3）。连线采用独立正交轨道（最小间距 `16px`），SVG 预览在垂直交叉点自动绘制白色断口（crossing gap-break）以便逐线追踪；重复数据存储（`||`）在 `.edx` 与 `.svg` 中均同步渲染双左竖线符号并保持相同可见编号与名称。
+自动拦截违反红线 1（两端均非 `P`）及悬空引用；告警黑洞/无源处理框（红线 3）。连线采用独立正交轨道（最小间距 `14px`）并自动清理 `<= 8px` 微抖回折，SVG 预览在垂直交叉点自动绘制白色断口（crossing gap-break）以便逐线追踪；重复数据存储（`||`）在 `.edx` 与 `.svg` 中均同步渲染 `#FDE68A` 黄色双左竖线标识并保持相同可见编号与名称。
 
 ### 3.2 `--mode er`
 
@@ -90,8 +90,9 @@ TFD (tfd_*.json)
 
 `nodes[].type` 映射：`action`（别名 `process`/`step`，独立矩形）、`decision`（`check`/`branch`，菱形）、`document`（`form`/`report`/`doc`，波浪底单据）、`ledger`（`archive`/`store`/`file`，右敞口台账）、`card`（`stat`/`stats`，左上切角卡片）、`actor`（`role`/`unit`/`department`，圆圈单位）。缺少独立 `action` 框或箭头标签 >14 字符时告警。示例见 [`scripts/edraw/examples/sample_tfd.json`](../../scripts/edraw/examples/sample_tfd.json)。
 
-## 4. 机房协作流
+## 4. 机房协作流与全页视觉验收
 
 1. 由 JSON 生成 `.edx` 与 `.svg`。
-2. 先检查 `.svg`（无重叠、箭头/基数/下划线正确），可直接嵌入 Typst/PPT。
-3. 需微调或提交源文件时，用机房 **Edraw 7.0** 直接打开 `.edx` 编辑并导出 PNG/SVG/PDF。
+2. **必须逐页全检所有生成的 `.svg`（严禁抽检）**：检查无文字压框、无标签互叠、无折线微抖/穿透、箭头方向/基数/下划线正确、L2 外部存储位于虚线框外、页签与图题层级口径一致。若预览/渲染工具报错，须换工具复核，**严禁拿正则 bbox 校验替代视觉验收**。
+3. 校验 `.edx` 容器时使用 XML 解析器（如 `xml.etree.ElementTree.parse`），**不要将其当作 `.zip` 压缩包**。
+4. 需微调或提交源文件时，用机房 **Edraw 7.0** 直接打开 `.edx` 编辑并导出 PNG/SVG/PDF（`.edx` 已设 `ConLineFixCode=1` 尽量保持路由折线，`ScrollX=0`/`ScrollY=0` 从左上角标题处打开）。

@@ -152,6 +152,28 @@ def estimate_text_width(text: str, font_pt: float = 10.5) -> float:
     return max_w
 
 
+def estimate_edge_label_width(
+    text: str,
+    font_pt: float = 10.0,
+    *,
+    min_width: float = 48.0,
+    pad: float = 14.0,
+) -> float:
+    """Single-source-of-truth width estimate for edge labels across layout and .edx export.
+
+    Always covers both font-scaled estimate_text_width() and Edraw 7.0's CJK/ASCII
+    TextBox fallback so laid-out label boxes never silently expand into nearby nodes.
+    """
+    if not text:
+        return 0.0
+    scaled = estimate_text_width(text, font_pt)
+    edx_max_line = max(
+        (sum(13.8 if ord(ch) >= 0x2E80 else 8.0 for ch in line) for line in text.splitlines()),
+        default=0.0,
+    )
+    return max(min_width, max(scaled, edx_max_line) + pad)
+
+
 def build_standard_cpoints(width: float, height: float, kind: ShapeKind) -> list[CPoint]:
     """Create well-positioned Edraw CPoints with formulas matching Edraw 7.0 stencils."""
     if kind in ("er_relationship", "tfd_decision"):

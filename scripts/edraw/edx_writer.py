@@ -17,7 +17,7 @@ import math
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-from model import CPoint, DiagramPage, EdgeConnector, NodeShape
+from model import CPoint, DiagramPage, EdgeConnector, NodeShape, estimate_edge_label_width
 
 # Minimal valid 1x1 white GIF (base64) for <Preview> thumbnail slot
 _MINIMAL_PREVIEW_GIF_B64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
@@ -793,6 +793,49 @@ def _glue_formula(axis: str, shape_id: int, cp_id: int) -> str:
     )
 
 
+def _serialize_duplicate_store_bar(node: NodeShape, aux_id: int) -> str:
+    """Companion #FDE68A yellow accent bar for duplicate data stores (||).
+
+    Matches svg_writer.py's 10px #FDE68A left bar 1:1 while keeping the Data Store
+    shape itself at exactly 4 <Geometry> elements for Edraw 7.0 compatibility.
+    """
+    dup_bar = 10.0
+    h = node.height
+    cx = node.left + dup_bar * 0.5
+    cy = node.y
+    transform = (
+        "<Transform>"
+        f"<Width>{_fmt(dup_bar)}</Width><Height>{_fmt(h)}</Height>"
+        "<Angle>0</Angle>"
+        f"<GPinX>{_fmt(cx)}</GPinX><GPinY>{_fmt(cy)}</GPinY>"
+        f'<LocPinX FW="Width*0.5">{_fmt(dup_bar * 0.5)}</LocPinX>'
+        f'<LocPinY FH="Height*0.5">{_fmt(h * 0.5)}</LocPinY>'
+        "<FlipX>FALSE</FlipX><FlipY>FALSE</FlipY>"
+        "</Transform>"
+    )
+    sfmt = _shape_format_xml(
+        fill="#FDE68A",
+        stroke=node.stroke,
+        stroke_width=max(node.stroke_width, 1.8),
+        line_pattern=1,
+    )
+    misc = (
+        "<Misc>"
+        "<HideText>FALSE</HideText><HideShape>FALSE</HideShape>"
+        "<NoObjHandles>TRUE</NoObjHandles><NoCtrlHandles>TRUE</NoCtrlHandles>"
+        "<NoAlignBox>TRUE</NoAlignBox><ObjectType>1</ObjectType>"
+        "<FillAlternate>FALSE</FillAlternate><DrawScale>1</DrawScale>"
+        "</Misc>"
+        "<Events><EventDrop>0</EventDrop><EventDbClick>0</EventDbClick></Events>"
+    )
+    geom = "<Geometries>" + _rect_geometry(dup_bar, h, no_fill=False, no_line=False) + "</Geometries>"
+    return (
+        f'<Shape Type="Shape" Version="5.7" NameU="Duplicate store bar" Name="重复存储黄条" ID="{aux_id}">'
+        f"{transform}{_protection_xml()}{misc}{sfmt}{geom}"
+        "</Shape>"
+    )
+
+
 def _serialize_edge(edge: EdgeConnector) -> str:
     bx, by = edge.points[0]
     ex, ey = edge.points[-1]
@@ -919,7 +962,7 @@ def _serialize_edge(edge: EdgeConnector) -> str:
             p1 = edge.points[mid_idx]
             lx = (p0[0] + p1[0]) * 0.5 - bx
             ly = (p0[1] + p1[1]) * 0.5 - by - 12.0
-        est_w = max(40.0, sum(13.8 if ord(c) >= 0x2E80 else 8.0 for c in edge.label) + 14.0)
+        est_w = estimate_edge_label_width(edge.label, edge.font_size, min_width=40.0)
         controls_xml = (
             "<Controls>"
             '<Control Name="TextPos1" ID="1">'
@@ -987,7 +1030,7 @@ def _serialize_edge(edge: EdgeConnector) -> str:
     texts_xml = "<Texts>" + "".join(texts) + "</Texts>" if texts else ""
     layout_xml = (
         "<ShapeLayout>"
-        "<ConLineJumpStyle>0</ConLineJumpStyle><ConLineFixCode>0</ConLineFixCode>"
+        "<ConLineJumpStyle>1</ConLineJumpStyle><ConLineFixCode>1</ConLineFixCode>"
         "<ConLineJumpCode>0</ConLineJumpCode><ConLineJumpDirX>0</ConLineJumpDirX>"
         "<ConLineJumpDirY>0</ConLineJumpDirY><ConLineType>2</ConLineType>"
         "</ShapeLayout>"
@@ -1008,10 +1051,10 @@ def _doc_props_xml() -> str:
         "<ConLineJumpDirX>1</ConLineJumpDirX><ConLineJumpDirY>2</ConLineJumpDirY>"
         "<ConLineJumpSize>6</ConLineJumpSize><DefaultQuickFmt>22</DefaultQuickFmt>"
         "<SolMask>0</SolMask><ShowGrid>TRUE</ShowGrid><ShowRuler>TRUE</ShowRuler>"
-        "<ShowGuideline>TRUE</ShowGuideline><ShowPageBreak>TRUE</ShowPageBreak>"
-        "<AutoPageSize>TRUE</AutoPageSize><PageScale>1</PageScale>"
-        "<PageMarginLeft>5</PageMarginLeft><PageMarginRight>5</PageMarginRight>"
-        "<PageMarginTop>5</PageMarginTop><PageMarginBottom>5</PageMarginBottom>"
+        "<ShowGuideline>TRUE</ShowGuideline><ShowPageBreak>FALSE</ShowPageBreak>"
+        "<AutoPageSize>FALSE</AutoPageSize><PageScale>1</PageScale>"
+        "<PageMarginLeft>10</PageMarginLeft><PageMarginRight>10</PageMarginRight>"
+        "<PageMarginTop>10</PageMarginTop><PageMarginBottom>10</PageMarginBottom>"
         "<PageMarginUnit>10001</PageMarginUnit>"
         "</DocConfig>"
         "<OrgAutoLayout>TRUE</OrgAutoLayout>"
@@ -1019,7 +1062,7 @@ def _doc_props_xml() -> str:
         "<PrintConfig>"
         "<Name>A4 sheet, 210 mm x 297 mm</Name><Portrait>FALSE</Portrait>"
         "<ShowGrid>FALSE</ShowGrid><ShowGuideline>FALSE</ShowGuideline>"
-        "<FittoSheet>FALSE</FittoSheet><Zoom>1</Zoom>"
+        "<FittoSheet>TRUE</FittoSheet><Zoom>1</Zoom>"
         "<SheetNumX>1</SheetNumX><SheetNumY>1</SheetNumY><AutoFitPage>TRUE</AutoFitPage>"
         "</PrintConfig>"
         '<Theme Name="General" PreDefine="TRUE" Default="TRUE">'
@@ -1070,8 +1113,8 @@ def _serialize_page(page: DiagramPage, page_idx: int) -> str:
         f"<PageBreakHeight>{_fmt(page.height)}</PageBreakHeight>"
         "<PageBreakLeft>0</PageBreakLeft><PageBreakTop>0</PageBreakTop>"
         "<PageBreakRight>1</PageBreakRight><PageBreakBottom>1</PageBreakBottom>"
-        f"<ScrollX>{_fmt(page.width * 0.5)}</ScrollX>"
-        f"<ScrollY>{_fmt(page.height * 0.5)}</ScrollY>"
+        "<ScrollX>0</ScrollX>"
+        "<ScrollY>0</ScrollY>"
         "<BackColor>#FFFFFFFF</BackColor><GridColor>#FFB4B4B4</GridColor>"
         "<GridSpace>1</GridSpace><GridRealSpace>20</GridRealSpace>"
         "<GridSubGrid>2</GridSubGrid><GridStyle>3</GridStyle>"
@@ -1088,13 +1131,21 @@ def _serialize_page(page: DiagramPage, page_idx: int) -> str:
         "<HpScale>50</HpScale><HpPrecistion>00</HpPrecistion></Layout>"
     )
 
-    # Order: boundaries & swimlanes first (behind), then regular nodes, then edges on top
+    # Order: boundaries & swimlanes first (behind), then regular nodes (+ duplicate bar accents), then edges on top
     bg_kinds = ("dfd_boundary", "tfd_lane")
     backgrounds = [n for n in page.nodes if n.kind in bg_kinds]
     others = [n for n in page.nodes if n.kind not in bg_kinds]
+    existing_ids = [n.edraw_id for n in page.nodes] + [e.edraw_id for e in page.edges]
+    next_aux_id = max(existing_ids, default=page_id + 10) + 100
+    other_xml_parts: list[str] = []
+    for n in others:
+        other_xml_parts.append(_serialize_node(n))
+        if n.kind == "dfd_store" and n.is_duplicate:
+            other_xml_parts.append(_serialize_duplicate_store_bar(n, next_aux_id))
+            next_aux_id += 1
     shapes_xml = (
         "".join(_serialize_node(n) for n in backgrounds)
-        + "".join(_serialize_node(n) for n in others)
+        + "".join(other_xml_parts)
         + "".join(_serialize_edge(e) for e in page.edges)
     )
 

@@ -24,6 +24,7 @@ from model import (
     EdgeConnector,
     NodeShape,
     build_standard_cpoints,
+    estimate_edge_label_width,
     estimate_text_width,
 )
 
@@ -180,6 +181,88 @@ def _segment_crosses_any(
         for i in range(len(pts) - 1)
         for ob in boxes
     )
+
+
+def _remove_micro_jogs(
+    pts: list[tuple[float, float]],
+    obstacles: list[tuple[float, float, float, float]],
+    *,
+    max_jog: float = 8.0,
+) -> list[tuple[float, float]]:
+    """Collapse tiny orthogonal staircase steps / backtrack hooks (<= max_jog px).
+
+    Preserves exact start/end CPoint anchors, strict orthogonality, and zero
+    penetration into any obstacle box.
+    """
+    cur = _simplify_polyline(pts)
+    if len(cur) < 4:
+        return cur
+
+    def _is_ortho(poly: list[tuple[float, float]]) -> bool:
+        return all(
+            abs(a[0] - b[0]) < 1.0 or abs(a[1] - b[1]) < 1.0
+            for a, b in zip(poly, poly[1:])
+        )
+
+    for _ in range(10):
+        changed = False
+        n = len(cur)
+        for i in range(1, n - 2):
+            p1, p2 = cur[i], cur[i + 1]
+            dx, dy = abs(p2[0] - p1[0]), abs(p2[1] - p1[1])
+            seg_len = dx + dy
+            if seg_len < 0.05 or seg_len > max_jog:
+                continue
+
+            cands: list[list[tuple[float, float]]] = []
+            if dx < 1.0:
+                # Tiny vertical jog: slide adjacent horizontal segment to absorb dy
+                if i + 2 < n - 1:
+                    c = list(cur)
+                    c[i + 1] = (c[i + 1][0], p1[1])
+                    c[i + 2] = (c[i + 2][0], p1[1])
+                    cands.append(c)
+                if i - 1 > 0:
+                    c = list(cur)
+                    c[i - 1] = (c[i - 1][0], p2[1])
+                    c[i] = (c[i][0], p2[1])
+                    cands.append(c)
+            elif dy < 1.0:
+                # Tiny horizontal jog: slide adjacent vertical segment to absorb dx
+                if i + 2 < n - 1:
+                    c = list(cur)
+                    c[i + 1] = (p1[0], c[i + 1][1])
+                    c[i + 2] = (p1[0], c[i + 2][1])
+                    cands.append(c)
+                if i - 1 > 0:
+                    c = list(cur)
+                    c[i - 1] = (p2[0], c[i - 1][1])
+                    c[i] = (p2[0], c[i][1])
+                    cands.append(c)
+
+            for cand in cands:
+                simp = _simplify_polyline(cand)
+                if len(simp) < 2:
+                    continue
+                if simp[0] != cur[0] or simp[-1] != cur[-1]:
+                    continue
+                if not _is_ortho(simp):
+                    continue
+                if _segment_crosses_any(simp, obstacles):
+                    continue
+                if len(simp) < len(cur) or (
+                    len(simp) == len(cur)
+                    and sum(abs(b[0] - a[0]) + abs(b[1] - a[1]) for a, b in zip(simp, simp[1:]))
+                    < sum(abs(b[0] - a[0]) + abs(b[1] - a[1]) for a, b in zip(cur, cur[1:])) - 0.1
+                ):
+                    cur = simp
+                    changed = True
+                    break
+            if changed:
+                break
+        if not changed:
+            break
+    return cur
 
 
 class _TrackReservation:
@@ -348,8 +431,8 @@ def _place_flow_label(
     title_box: tuple[float, float, float, float] | None = None,
 ) -> tuple[float, float]:
     """Anchor a flow label tightly to its own clearest straight segment with global collision avoidance."""
-    lw = max(48.0, estimate_text_width(label, 10.0) + 10.0)
-    lh = 18.0
+    lw = estimate_edge_label_width(label, 10.0, min_width=48.0)
+    lh = 20.0
     b_strips = boundary_strips or []
     o_segs = other_edge_segs or []
 
@@ -502,13 +585,17 @@ def _expand_duplicate_stores(
             if pid == owner:
                 continue
             should_dup = False
-            if mode == "row":
-                # In row-oriented L1/L2 diagrams, every non-owner P<->S access gets a local || store
-                # so zero vertical wires ever cut across process rows!
+            if len(connected) >= 3:
+                # Hub store shared by 3+ processes: duplicate locally to prevent long cross-diagram wires
                 should_dup = True
+            elif mode == "row":
+                # In row layout, only duplicate a 2-process store when rows are non-adjacent (span >= 2)
+                span = abs(proc_idx.get(pid, 0) - proc_idx.get(owner, 0))
+                should_dup = span >= 2
             else:
-                # In multi-rank L2 diagrams, duplicate when store connects across different ranks/processes
-                should_dup = True
+                # In multi-rank layout, only duplicate a 2-process store across non-adjacent ranks (span >= 2)
+                rank_span = abs(ranks.get(pid, 0) - ranks.get(owner, 0))
+                should_dup = rank_span >= 2
 
             if should_dup:
                 dup_uid = f"{sid}__dup_{pid}"
@@ -727,6 +814,8 @@ def _layout_row_oriented_dfd(
     next_id: int,
     warnings: list[str],
     errors: list[str],
+    *,
+    inside_boundary_uids: set[str] | None = None,
 ) -> DiagramPage:
     """Crisp swimband row layout for flat L1/L2 DFDs with zero P<->S crossings.
 
@@ -740,11 +829,20 @@ def _layout_row_oriented_dfd(
       boundary.left and P.left.
     """
     proc_set = set(proc_ids)
+    proc_idx = {pid: i for i, pid in enumerate(proc_ids)}
     left_ext_set = set(left_exts)
     right_ext_set = set(right_exts)
+    effective_inside = (
+        set(inside_boundary_uids)
+        if inside_boundary_uids is not None
+        else (proc_set | set(store_uids))
+    )
+    inner_store_uids = [s for s in store_uids if s in effective_inside]
+    outer_store_uids = [s for s in store_uids if s not in effective_inside]
 
     # Index flows by category
     ps_flows_by_store: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    cross_ps_flows: list[tuple[str, str, dict[str, Any]]] = []  # (non_owner_pid, store_uid, flow)
     left_flows_by_proc: dict[str, list[dict[str, Any]]] = defaultdict(list)
     right_flows_by_proc: dict[str, list[dict[str, Any]]] = defaultdict(list)
     left_flows_by_ext: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -758,8 +856,13 @@ def _layout_row_oriented_dfd(
             continue
         uk, vk = kind_by_uid[u], kind_by_uid[v]
         if {uk, vk} == {"process", "store"}:
+            pu = u if uk == "process" else v
             su = v if uk == "process" else u
-            ps_flows_by_store[su].append(f)
+            owner_p = owner_by_store.get(su)
+            if owner_p is not None and pu != owner_p:
+                cross_ps_flows.append((pu, su, f))
+            else:
+                ps_flows_by_store[su].append(f)
         elif u in left_ext_set and v in proc_set:
             left_flows_by_proc[v].append(f)
             left_flows_by_ext[u].append(f)
@@ -775,15 +878,28 @@ def _layout_row_oriented_dfd(
         elif u in proc_set and v in proc_set:
             pp_flows.append(f)
 
-    # Group stores per owner process (primaries first, then duplicates in natural ID order)
+    # Group stores per owner process; place stores shared with adjacent rows at the nearest seam
+    shared_with_prev: set[str] = set()
+    shared_with_next: set[str] = set()
+    cross_ps_by_proc: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
+    for pu, su, f in cross_ps_flows:
+        cross_ps_by_proc[pu].append((su, f))
+        op = owner_by_store.get(su, pu)
+        if proc_idx.get(pu, 0) < proc_idx.get(op, 0):
+            shared_with_prev.add(su)
+        else:
+            shared_with_next.add(su)
+
     stores_by_proc: dict[str, list[str]] = defaultdict(list)
     for su in store_uids:
         if su in owner_by_store:
             stores_by_proc[owner_by_store[su]].append(su)
     for pid in stores_by_proc:
-        stores_by_proc[pid].sort(
-            key=lambda su: (nodes_by_uid[su].is_duplicate, _natural_key(nodes_by_uid[su].code or su))
-        )
+        def _store_sort_key(su: str) -> tuple[Any, ...]:
+            # Shared-with-prev stores first (top seam), regular stores middle, shared-with-next last (bottom seam)
+            seam = 0 if su in shared_with_prev else (2 if su in shared_with_next else 1)
+            return (seam, nodes_by_uid[su].is_duplicate, _natural_key(nodes_by_uid[su].code or su))
+        stores_by_proc[pid].sort(key=_store_sort_key)
 
     # Uniform widths for crisp textbook alignment
     proc_w = max((nodes_by_uid[p].width for p in proc_ids), default=156.0)
@@ -794,7 +910,7 @@ def _layout_row_oriented_dfd(
     for su in store_uids:
         nodes_by_uid[su].width = store_w
 
-    # Compute horizontal gap widths from actual label widths (compact, no wasted blank space)
+    # Compute horizontal gap widths using unified label width estimator (matches edx_writer.py)
     col1_lbl_max = 104.0
     col2_lbl_max = 104.0
     for pid in proc_ids:
@@ -802,24 +918,31 @@ def _layout_row_oriented_dfd(
         split_idx = (len(rst) + 1) // 2 if len(rst) >= 5 else len(rst)
         for su in rst[:split_idx]:
             for f in ps_flows_by_store[su]:
-                col1_lbl_max = max(col1_lbl_max, estimate_text_width(_flow_full_label(f), 10.0))
+                col1_lbl_max = max(col1_lbl_max, estimate_edge_label_width(_flow_full_label(f), 10.0, min_width=48.0))
         for su in rst[split_idx:]:
             for f in ps_flows_by_store[su]:
-                col2_lbl_max = max(col2_lbl_max, estimate_text_width(_flow_full_label(f), 10.0))
+                col2_lbl_max = max(col2_lbl_max, estimate_edge_label_width(_flow_full_label(f), 10.0, min_width=48.0))
+    for _, _, f in cross_ps_flows:
+        col1_lbl_max = max(col1_lbl_max, estimate_edge_label_width(_flow_full_label(f), 10.0, min_width=48.0))
+    for fls in right_flows_by_proc.values():
+        for f in fls:
+            col1_lbl_max = max(col1_lbl_max, estimate_edge_label_width(_flow_full_label(f), 10.0, min_width=48.0))
 
-    col1_gap_x = max(130.0, col1_lbl_max + 24.0)
-    col2_gap_x = max(130.0, col2_lbl_max + 24.0)
+    # Extra clearance when outer stores sit to the right of the dashed parent boundary
+    outer_boundary_extra = 32.0 if (boundary_spec and outer_store_uids) else 0.0
+    col1_gap_x = max(136.0, col1_lbl_max + 26.0 + outer_boundary_extra)
+    col2_gap_x = max(136.0, col2_lbl_max + 26.0)
 
     left_lbl_max = max(
-        (estimate_text_width(_flow_full_label(f), 10.0) for fls in left_flows_by_proc.values() for f in fls),
+        (estimate_edge_label_width(_flow_full_label(f), 10.0, min_width=48.0) for fls in left_flows_by_proc.values() for f in fls),
         default=100.0,
     )
     right_lbl_max = max(
-        (estimate_text_width(_flow_full_label(f), 10.0) for fls in right_flows_by_proc.values() for f in fls),
+        (estimate_edge_label_width(_flow_full_label(f), 10.0, min_width=48.0) for fls in right_flows_by_proc.values() for f in fls),
         default=100.0,
     )
     # Clean label lane strictly between boundary.left and proc.left (NO vertical wires here!)
-    left_label_lane_w = max(134.0, left_lbl_max + 26.0)
+    left_label_lane_w = max(138.0, left_lbl_max + 28.0)
 
     # First pass: compute local vertical geometry (relative y=0) for each process row band
     # storing exact anchor Ys for every P<->S flow and every right-exit external flow
@@ -928,18 +1051,30 @@ def _layout_row_oriented_dfd(
             cluster_bottom = y_cursor
 
         # Dedicated open horizontal right-exit corridor strictly below the row's store cluster
+        # (with shared-with-next-row seam stores positioned below right-exit flows to keep 0 crossings)
         right_exit_ys: list[tuple[dict[str, Any], float]] = []
         right_bottom = cluster_bottom
+        cross_here = cross_ps_by_proc[pid]
+        cross_local_ys: list[tuple[str, dict[str, Any], float]] = []
         if r_ext_fls:
-            last_st_pad = 28.0 if (rst and len(ps_flows_by_store[rst[-1]]) >= 2) else 20.0
-            exit_start = (cluster_bottom + last_st_pad) if rst else 20.0
+            last_st_pad = 28.0 if (rst and len(ps_flows_by_store[rst[-1]]) >= 2) else 22.0
+            exit_start = (cluster_bottom + last_st_pad) if rst else 22.0
             for k, f in enumerate(r_ext_fls):
-                right_exit_ys.append((f, exit_start + k * 23.0))
-            right_bottom = exit_start + (len(r_ext_fls) - 1) * 23.0 + 12.0
+                right_exit_ys.append((f, exit_start + k * 27.0))
+            right_bottom = exit_start + (len(r_ext_fls) - 1) * 27.0 + 14.0
+        if cross_here:
+            c_start = (right_bottom + 24.0) if (r_ext_fls or rst) else 22.0
+            for k, (su, f) in enumerate(cross_here):
+                cross_local_ys.append((su, f, c_start + k * 27.0))
+            right_bottom = c_start + (len(cross_here) - 1) * 27.0 + 14.0
 
         # Ensure process box is tall enough for header + left ports + right ports (without giant empty blue bands)
-        right_arrow_ys = [y for _, _, y in store_flow_y] + [y for _, y in right_exit_ys]
-        left_min_h = max(60.0, len(l_ext_fls) * 23.0 + 26.0)
+        right_arrow_ys = (
+            [y for _, _, y in store_flow_y]
+            + [y for _, y in right_exit_ys]
+            + [y for _, _, y in cross_local_ys]
+        )
+        left_min_h = max(62.0, len(l_ext_fls) * 27.0 + 28.0)
         if right_arrow_ys:
             ry_min = min(right_arrow_ys)
             ry_max = max(right_arrow_ys)
@@ -965,8 +1100,11 @@ def _layout_row_oriented_dfd(
             "store_col": store_col,
             "store_flow_y": [(su, f, y + offset) for su, f, y in store_flow_y],
             "right_exit_ys": [(f, y + offset) for f, y in right_exit_ys],
+            "cross_flow_ys": [(su, f, y + offset) for su, f, y in cross_local_ys],
         })
-        cur_y += (band_bottom - band_top) + row_band_gap
+        # Give extra vertical gap below a row that contains shared-with-next-row stores
+        has_seam_bot = any(su in shared_with_next for su in rst)
+        cur_y += (band_bottom - band_top) + (row_band_gap + 14.0 if has_seam_bot else row_band_gap)
 
     # Assign exact Y positions for processes and stores
     proc_row_cy: dict[str, float] = {}
@@ -1072,7 +1210,7 @@ def _layout_row_oriented_dfd(
 
     # Count left bending flows so the vertical track bundle outside boundary.left stays cleanly separated
     n_left_flows = sum(len(v) for v in left_flows_by_ext.values())
-    track_pitch_x = 12.0
+    track_pitch_x = _MIN_TRACK_PITCH
     left_track_bundle_w = max(62.0, n_left_flows * track_pitch_x + 34.0) if left_exts else 0.0
 
     # Horizontal X layout
@@ -1089,6 +1227,16 @@ def _layout_row_oriented_dfd(
         nodes_by_uid[pid].x = proc_left_x + proc_w * 0.5
     proc_right_x = proc_left_x + proc_w
 
+    b_label = ""
+    if boundary_spec:
+        b_label = (
+            str(boundary_spec.get("label", "")).strip()
+            if isinstance(boundary_spec, dict)
+            else str(boundary_spec).strip()
+        )
+    b_left = proc_left_x - (left_label_lane_w if left_exts else 34.0)
+    b_right_pad = 32.0
+
     col1_left_x = proc_right_x + col1_gap_x
     col2_left_x = col1_left_x + store_w + col2_gap_x
     for rs in row_specs:
@@ -1096,12 +1244,29 @@ def _layout_row_oriented_dfd(
             sn = nodes_by_uid[su]
             sn.x = (col1_left_x if col_i == 1 else col2_left_x) + store_w * 0.5
 
-    inner_right_x = max(
-        [proc_right_x] + [nodes_by_uid[su].right for su in store_uids],
+    # Boundary right edge encloses ONLY inner nodes (processes + inner_store_uids);
+    # outer stores (inside_boundary: false) sit strictly OUTSIDE the dashed boundary box!
+    if inner_store_uids:
+        b_right = max([proc_right_x] + [nodes_by_uid[su].right for su in inner_store_uids]) + b_right_pad
+    else:
+        b_right = proc_right_x + b_right_pad
+        # If there are outer stores to the right, keep boundary right edge clear of col1_left_x
+        if outer_store_uids and col1_left_x < b_right + 24.0:
+            col1_shift = (b_right + 24.0) - col1_left_x
+            col1_left_x += col1_shift
+            col2_left_x += col1_shift
+            for su in outer_store_uids:
+                nodes_by_uid[su].x += col1_shift
+
+    # Ensure boundary is wide enough for its top-left title label without pulling outer stores inside
+    if boundary_spec and b_label:
+        bt_w = estimate_text_width(b_label, 11.5)
+        if b_right - b_left < bt_w + 36.0:
+            b_left = b_right - (bt_w + 36.0)
+
+    all_right_edge = max(
+        [proc_right_x, b_right] + [nodes_by_uid[su].right for su in store_uids],
     )
-    b_right_pad = 32.0
-    b_left = proc_left_x - left_label_lane_w
-    b_right = inner_right_x + b_right_pad
 
     if left_exts:
         lx = b_left - left_track_bundle_w - left_ext_w * 0.5
@@ -1111,26 +1276,21 @@ def _layout_row_oriented_dfd(
     right_track_bundle_w = (
         44.0
         if all(right_ext_straight.get(e, False) for e in right_exts)
-        else max(86.0, sum(len(v) for v in right_flows_by_ext.values()) * 14.0 + 36.0)
+        else max(86.0, sum(len(v) for v in right_flows_by_ext.values()) * track_pitch_x + 36.0)
     )
     if right_exts:
-        rx = b_right + right_track_bundle_w + right_ext_w * 0.5
+        rx = max(b_right, all_right_edge) + right_track_bundle_w + right_ext_w * 0.5
         for eid in right_exts:
             nodes_by_uid[eid].x = rx
 
-    # Build dashed parent-process boundary strictly containing all P and S nodes
+    # Build dashed parent-process boundary strictly containing only inner nodes (respects inside_boundary: false!)
     boundary_node: NodeShape | None = None
-    inner_nodes = [nodes_by_uid[p] for p in proc_ids] + [nodes_by_uid[s] for s in store_uids]
+    inner_nodes = [nodes_by_uid[p] for p in proc_ids] + [nodes_by_uid[s] for s in inner_store_uids]
     if boundary_spec and inner_nodes:
         bt = min(n.top for n in inner_nodes) - 38.0
         bb = max(n.bottom for n in inner_nodes) + 28.0
         bl = b_left
         br = b_right
-        b_label = (
-            str(boundary_spec.get("label", "")).strip()
-            if isinstance(boundary_spec, dict)
-            else str(boundary_spec).strip()
-        )
         boundary_node = NodeShape(
             uid="__boundary__",
             edraw_id=next_id,
@@ -1166,6 +1326,7 @@ def _layout_row_oriented_dfd(
     for rs in row_specs:
         rs["store_flow_y"] = [(su, f, y + shift_y) for su, f, y in rs["store_flow_y"]]
         rs["right_exit_ys"] = [(f, y + shift_y) for f, y in rs["right_exit_ys"]]
+        rs["cross_flow_ys"] = [(su, f, y + shift_y) for su, f, y in rs["cross_flow_ys"]]
     exit_y_by_flow_id = {k: v + shift_y for k, v in exit_y_by_flow_id.items()}
 
     edges: list[EdgeConnector] = []
@@ -1189,13 +1350,12 @@ def _layout_row_oriented_dfd(
             pts = [(bx, by), (ex, ey)]
             tracker.register_polyline(pts)
 
-            # Place label cleanly inside the gap right in front of the store (col1 or col2!)
+            # Preferred label anchor cleanly inside the gap right in front of the store
             col_i = rs["store_col"][su]
             n_st_flows = len(ps_flows_by_store[su])
             if col_i == 1:
                 lx = (pn.right + sn.left) * 0.5
             else:
-                # Place cleanly in the wide gap between col1.right and col2.left
                 col1_right = max(
                     nodes_by_uid[s1].right
                     for s1, c1 in rs["store_col"].items()
@@ -1203,7 +1363,6 @@ def _layout_row_oriented_dfd(
                 )
                 lx = (col1_right + sn.left) * 0.5
             if n_st_flows == 2:
-                # First flow label above top arrow, second flow label below bottom arrow!
                 idx_in_store = ps_flows_by_store[su].index(f)
                 ly = by - 10.5 if idx_in_store == 0 else by + 10.5
             else:
@@ -1232,8 +1391,76 @@ def _layout_row_oriented_dfd(
             )
             next_id += 1
 
+    # 1b. Route single un-duplicated stores shared by 2 adjacent rows (clean L-bend to top/bottom port)
+    cross_tap_used: dict[str, int] = defaultdict(int)
+    for rs in row_specs:
+        pid = rs["pid"]
+        pn = nodes_by_uid[pid]
+        for su, f, wy in rs["cross_flow_ys"]:
+            sn = nodes_by_uid[su]
+            u = str(f.get("from", "")).strip()
+            v = str(f.get("to", "")).strip()
+            full_label = _flow_full_label(f)
+            owner_p = owner_by_store.get(su, pid)
+            tap_side = "top" if proc_idx.get(pid, 0) < proc_idx.get(owner_p, 0) else "bottom"
+            tap_idx = cross_tap_used[su]
+            cross_tap_used[su] += 1
+            tap_x = sn.left + max(28.0, min(sn.width - 28.0, sn.width * 0.5 + (tap_idx - 0.0) * 26.0))
+            # Check if another store sits vertically between wy and sn
+            y_lo_c, y_hi_c = min(wy, sn.y), max(wy, sn.y)
+            blocked_by_store = any(
+                s_other != su
+                and nodes_by_uid[s_other].left - 6.0 < tap_x < nodes_by_uid[s_other].right + 6.0
+                and nodes_by_uid[s_other].bottom > y_lo_c
+                and nodes_by_uid[s_other].top < y_hi_c
+                for s_other in store_uids
+            )
+            p_cp = _add_exact_cpoint(pn, "right", wy)
+            if not blocked_by_store:
+                s_cp = _add_exact_cpoint(sn, tap_side, tap_x)
+                from_cp, to_cp = (p_cp, s_cp) if u == pid else (s_cp, p_cp)
+                bx, by = nodes_by_uid[u].cpoint_world(from_cp)
+                ex, ey = nodes_by_uid[v].cpoint_world(to_cp)
+                pts = [(bx, by), (tap_x, by), (tap_x, ey)] if u == pid else [(bx, by), (bx, ey), (ex, ey)]
+            else:
+                # Bypass cleanly on the right side of the blocking column
+                s_cp = _add_exact_cpoint(sn, "right", sn.y)
+                from_cp, to_cp = (p_cp, s_cp) if u == pid else (s_cp, p_cp)
+                bx, by = nodes_by_uid[u].cpoint_world(from_cp)
+                ex, ey = nodes_by_uid[v].cpoint_world(to_cp)
+                tx = tracker.reserve_x(sn.right + 22.0, by, ey)
+                pts = [(bx, by), (tx, by), (tx, ey), (ex, ey)]
+            pts = _simplify_polyline(pts)
+            tracker.register_polyline(pts)
+            edges.append(
+                EdgeConnector(
+                    edraw_id=next_id,
+                    from_uid=u,
+                    to_uid=v,
+                    from_shape_id=nodes_by_uid[u].edraw_id,
+                    to_shape_id=nodes_by_uid[v].edraw_id,
+                    from_cp_id=from_cp,
+                    to_cp_id=to_cp,
+                    points=pts,
+                    style="orthogonal",
+                    label=full_label,
+                    label_pos=((pn.right + sn.left) * 0.5, wy - 10.5) if full_label else None,
+                    end_arrow=True,
+                    begin_arrow=bool(f.get("bidirectional", False)),
+                    dashed=bool(f.get("dashed", False)),
+                    stroke=_STROKE_FLOW,
+                    stroke_width=_FLOW_STROKE_WIDTH,
+                    font_size=10.0,
+                )
+            )
+            next_id += 1
+
     # 2. Route ALL right-side external flows (dead-straight inside their own open row corridor!)
-    right_gutter_lo = (boundary_node.right + 22.0) if boundary_node else (inner_right_x + 40.0)
+    right_gutter_lo = max(
+        (boundary_node.right if boundary_node else 0.0),
+        max((nodes_by_uid[s].right for s in store_uids), default=0.0),
+        max((nodes_by_uid[p].right for p in proc_ids), default=0.0),
+    ) + 24.0
     right_gutter_hi = min((nodes_by_uid[e].left - 22.0 for e in right_exts), default=right_gutter_lo + 80.0)
     right_track_idx = 0
     for rs in row_specs:
@@ -1463,12 +1690,84 @@ def _layout_row_oriented_dfd(
         )
         next_id += 1
 
+    # Re-place ALL flow labels through collision-aware _place_flow_label (prevents chain overlaps
+    # like F4/F5/F14/F15 and guarantees zero node box penetration using unified label widths).
+    shape_node_boxes = [
+        (n.left, n.top, n.right, n.bottom)
+        for n in all_nodes
+        if n.kind not in ("label", "dfd_boundary")
+    ]
+    b_strips_row: list[tuple[float, float, float, float]] = []
+    if boundary_node is not None:
+        bl_w, bt_w, br_w, bb_w = boundary_node.left, boundary_node.top, boundary_node.right, boundary_node.bottom
+        b_strips_row = [
+            (bl_w, bt_w - 5.0, br_w, bt_w + 26.0),
+            (bl_w, bb_w - 5.0, br_w, bb_w + 5.0),
+            (bl_w - 5.0, bt_w, bl_w + 5.0, bb_w),
+            (br_w - 5.0, bt_w, br_w + 5.0, bb_w),
+        ]
+    row_title_box = None
+    if title:
+        tw_t = max(420.0, estimate_text_width(title, 15.5) + 40.0)
+        cx_t = sum(n.x for n in nodes_by_uid.values()) / max(1, len(nodes_by_uid))
+        row_title_box = (cx_t - tw_t * 0.5, 8.0, cx_t + tw_t * 0.5, 50.0)
+
+    placed_row_labels: list[tuple[float, float, float, float]] = []
+    all_row_segs = [list(zip(e.points, e.points[1:])) for e in edges]
+    for e_idx, e in enumerate(edges):
+        if not e.label:
+            continue
+        lw_e = estimate_edge_label_width(e.label, e.font_size, min_width=48.0)
+        lh_e = 20.0
+        # Keep the initial fast-path placement when it is already completely conflict-free!
+        keep_initial = False
+        if e.label_pos is not None:
+            lx0, ly0 = e.label_pos
+            box0 = (lx0 - lw_e * 0.5, ly0 - lh_e * 0.5, lx0 + lw_e * 0.5, ly0 + lh_e * 0.5)
+            hits_node = any(_rect_intersects(box0, nb, pad=2.0) for nb in shape_node_boxes)
+            hits_lbl = any(_rect_intersects(box0, lb, pad=2.0) for lb in placed_row_labels)
+            hits_title = row_title_box is not None and _rect_intersects(box0, row_title_box, pad=2.0)
+            if not (hits_node or hits_lbl or hits_title):
+                placed_row_labels.append(box0)
+                keep_initial = True
+        if not keep_initial:
+            other_segs = [seg for j, segs in enumerate(all_row_segs) if j != e_idx for seg in segs]
+            e.label_pos = _place_flow_label(
+                e.points,
+                e.label,
+                shape_node_boxes,
+                placed_row_labels,
+                e_idx,
+                boundary_strips=b_strips_row,
+                other_edge_segs=other_segs,
+                title_box=row_title_box,
+            )
+
+    # Fallback shift to keep all nodes, routed wires, and labels strictly positive & below title band
+    all_edge_xs = [p[0] for e in edges for p in e.points] + [b[0] for b in placed_row_labels]
+    all_edge_ys = [p[1] for e in edges for p in e.points] + [b[1] for b in placed_row_labels]
+    extra_dx = max(0.0, 28.0 - min(all_edge_xs)) if all_edge_xs else 0.0
+    extra_dy = max(0.0, (top_margin - 12.0) - min(all_edge_ys)) if (title and all_edge_ys) else 0.0
+    if extra_dx > 0.0 or extra_dy > 0.0:
+        for n in all_nodes:
+            n.x += extra_dx
+            n.y += extra_dy
+        for e in edges:
+            e.points = [(x + extra_dx, y + extra_dy) for x, y in e.points]
+            if e.label_pos is not None:
+                e.label_pos = (e.label_pos[0] + extra_dx, e.label_pos[1] + extra_dy)
+        placed_row_labels = [(l + extra_dx, t + extra_dy, r + extra_dx, b + extra_dy) for l, t, r, b in placed_row_labels]
+
     max_x = max(
-        [n.right for n in all_nodes] + [p[0] for e in edges for p in e.points],
+        [n.right for n in all_nodes]
+        + [p[0] for e in edges for p in e.points]
+        + [b[2] for b in placed_row_labels],
         default=720.0,
     )
     max_y = max(
-        [n.bottom for n in all_nodes] + [p[1] for e in edges for p in e.points],
+        [n.bottom for n in all_nodes]
+        + [p[1] for e in edges for p in e.points]
+        + [b[3] for b in placed_row_labels],
         default=420.0,
     )
     page_w = max(720.0, max_x + 32.0)
@@ -1561,12 +1860,20 @@ def _route_orthogonal_reserved(
                 return pts
 
     # Build a compact orthogonal Hanan/corridor grid from obstacle edges + stub coords + tracks
-    def _dedup_coords(vals: list[float], tol: float = 2.0) -> list[float]:
-        s = sorted(vals)
+    def _dedup_coords(
+        vals: list[float],
+        tol: float = 2.0,
+        pinned: list[float] | None = None,
+    ) -> list[float]:
+        # Always preserve pinned stub coordinates first so _nearest_idx never introduces 0.5-3px jogs
         out: list[float] = []
-        for v in s:
-            if not out or abs(v - out[-1]) > tol:
+        for pv in (pinned or []):
+            if not any(abs(pv - existing) < 0.25 for existing in out):
+                out.append(pv)
+        for v in sorted(vals):
+            if not any(abs(v - existing) <= tol for existing in out):
                 out.append(v)
+        out.sort()
         return out
 
     xs_raw: list[float] = [bx, ex, sp[0], ep[0], (bx + ex) * 0.5]
@@ -1599,8 +1906,8 @@ def _route_orthogonal_reserved(
     for hy, _, _ in tracker.h_tracks:
         ys_raw.extend([hy - _MIN_TRACK_PITCH, hy + _MIN_TRACK_PITCH])
 
-    xs = _dedup_coords(xs_raw, tol=3.0)
-    ys = _dedup_coords(ys_raw, tol=3.0)
+    xs = _dedup_coords(xs_raw, tol=3.0, pinned=[sp[0], ep[0]])
+    ys = _dedup_coords(ys_raw, tol=3.0, pinned=[sp[1], ep[1]])
 
     def _nearest_idx(arr: list[float], val: float) -> int:
         best_i = 0
@@ -1733,6 +2040,16 @@ def _route_orthogonal_reserved(
         # Last resort: pure L-bend avoiding crash
         pts = [(bx, by), (sp[0], by), (sp[0], ep[1]), (ep[0], ep[1]), (ex, ey)]
         pts = _simplify_polyline(pts)
+
+    # Clean up any residual <= 8px orthogonal micro-jogs / backtrack hooks while keeping full clearance.
+    # Inset endpoint boxes by 1px so boundary-touching exit/entry segments don't false-positive.
+    src_guard = (src.left + 1.0, src.top + 1.0, src.right - 1.0, src.bottom - 1.0)
+    dst_guard = (dst.left + 1.0, dst.top + 1.0, dst.right - 1.0, dst.bottom - 1.0)
+    jog_obstacles = [
+        (ob[0] + 15.0, ob[1] + 15.0, ob[2] - 15.0, ob[3] - 15.0)
+        for ob in other_boxes
+    ] + extra_hard + [src_guard, dst_guard]
+    pts = _remove_micro_jogs(pts, jog_obstacles, max_jog=8.0)
 
     tracker.register_polyline(pts)
     return pts
@@ -2469,6 +2786,7 @@ def build_dfd_page(
             title, page_name, boundary_spec, proc_ids, left_exts, right_exts,
             [str(s["_uid"]) for s in store_specs], owner_by_store,
             nodes_by_uid, kind_by_uid, eff_flows, next_id, warnings, errors,
+            inside_boundary_uids=inside_boundary_uids,
         )
 
     return _layout_multi_rank_dfd(

@@ -113,8 +113,9 @@ SCAFFOLD_READMES: tuple[tuple[str, str], ...] = (
         "specs/dfd/README.md",
         """# DFD 数据流程图规格目录 (`specs/dfd/`)
 
-在此放置顶层（0层）、1层与2层 DFD 的 `*.json` 文件（如 `dfd_l0.json`、`dfd_l1.json`、`dfd_l2_p1.json`）。
-运行 `build` 后，多份单页规格会按 `第一层 → 第二层 → 第三层` 自动在 `diagrams/dfd/` 下合成单个多页签 `dfd_all_tabs.edx` 及各页 `.svg` 预览（自动忽略目录内 `*_bundle.json` 包装文件）；运行 `check` 会自动核验层次平衡与红线。
+在此放置 0层（顶层）、1层与 2层 DFD 的 `*.json` 文件（如 `dfd_l0.json`、`dfd_l1.json`、`dfd_l2_p1.json`）。
+请统一 `page_name` 与 `title` 的层级编号口径（推荐统一使用 `0层 DFD`、`1层 DFD`、`2层 DFD-P<n>`，勿一处写“第一/二/三层”另一处写“0/1/2层”）；L2 子图引用外层存储时请显式填写 `"inside_boundary": false`。
+运行 `build` 后，多份单页规格会按 `0层 → 1层 → 2层` 自动在 `diagrams/dfd/` 下合成单个多页签 `dfd_all_tabs.edx`（明文 XML，非 zip）及各页 `.svg` 预览（自动忽略目录内 `*_bundle.json` 包装文件）；运行 `check` 会自动核验层次平衡与红线。
 """,
     ),
     (

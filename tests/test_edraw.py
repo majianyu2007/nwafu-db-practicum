@@ -236,6 +236,15 @@ class TestEdrawRound2Fixes(unittest.TestCase):
             if sh.attrib.get("NameU") == "Data Store" and len(sh.findall("./Geometries/Geometry")) == 4
         ]
         self.assertEqual(len(dup_geoms), sum(1 for st in stores if st.is_duplicate))
+        dup_bars = [
+            sh for sh in root.iter("Shape")
+            if sh.attrib.get("NameU") == "Duplicate store bar"
+        ]
+        self.assertEqual(len(dup_bars), sum(1 for st in stores if st.is_duplicate))
+        for bar in dup_bars:
+            fill_color = bar.find("./ShapeFormat/FillFormat/Color")
+            self.assertIsNotNone(fill_color)
+            self.assertEqual(fill_color.attrib.get("Value"), "#FFFDE68A")
 
     def test_er_global_aspect_ratio_orthogonal_and_cardinality(self) -> None:
         page = build_er_page(_sample_er_global_rich())
@@ -524,7 +533,8 @@ class TestEdrawRound2Fixes(unittest.TestCase):
             "externals": [{"id": "E1", "name": "用户", "side": "left"}],
             "processes": [
                 {"id": "P1", "name": "登记"},
-                {"id": "P2", "name": "汇总"},
+                {"id": "P2", "name": "审核"},
+                {"id": "P3", "name": "汇总"},
             ],
             "stores": [
                 {"id": "S1", "name": "共享档案"},
@@ -533,9 +543,10 @@ class TestEdrawRound2Fixes(unittest.TestCase):
             "flows": [
                 {"id": "F1", "from": "E1", "to": "P1", "label": "录入"},
                 {"id": "F2", "from": "P1", "to": "S1", "label": "写入档案"},
-                {"id": "F3", "from": "S1", "to": "P2", "label": "读取档案"},
-                {"id": "F4", "from": "P2", "to": "S10", "label": "写入汇总"},
-                {"id": "F5", "from": "S10", "to": "P2", "label": "读取汇总"},
+                {"id": "F3", "from": "S1", "to": "P2", "label": "审核读取"},
+                {"id": "F4", "from": "S1", "to": "P3", "label": "汇总读取"},
+                {"id": "F5", "from": "P3", "to": "S10", "label": "写入汇总"},
+                {"id": "F6", "from": "S10", "to": "P3", "label": "读取汇总"},
             ],
         }
         page = build_dfd_page(spec)
