@@ -46,7 +46,7 @@ def _svg_text_lines(
     bold: bool = False,
     weight: str | None = None,
     underline: bool = False,
-    color: str = "#0F172A",
+    color: str = "#000000",
     anchor: str = "middle",
     halo: bool = False,
 ) -> str:
@@ -54,7 +54,6 @@ def _svg_text_lines(
     line_h = font_px * 1.32
     start_y = y - (len(lines) - 1) * line_h * 0.5
     fw = weight if weight is not None else ("700" if bold else "400")
-    deco = ' text-decoration="underline"' if underline else ""
 
     out: list[str] = []
     for i, line in enumerate(lines):
@@ -80,17 +79,21 @@ def _svg_text_lines(
             f'<text x="{_fmt(x)}" y="{_fmt(ly)}" text-anchor="{anchor}" '
             f'dominant-baseline="central" font-family="{_CJK_FONT_STACK}" '
             f'font-size="{_fmt(font_px)}" font-weight="{fw}" '
-            f'fill="{color}"{deco}>{xml_escape(line)}</text>'
+            f'fill="{color}">{xml_escape(line)}</text>'
         )
         if underline and line:
-            # Draw explicit crisp underline for viewers (e.g. Typst/resvg) with subtle underline metrics
+            # Single explicit crisp underline for consistent metrics across browsers/Typst/resvg
             tw = _svg_text_width_px(line, font_px)
-            ux0 = x - tw * 0.5 if anchor == "middle" else x
-            ux1 = x + tw * 0.5 if anchor == "middle" else x + tw
+            if anchor == "start":
+                ux0, ux1 = x, x + tw
+            elif anchor == "end":
+                ux0, ux1 = x - tw, x
+            else:
+                ux0, ux1 = x - tw * 0.5, x + tw * 0.5
             uy = ly + font_px * 0.56
             out.append(
                 f'<line x1="{_fmt(ux0)}" y1="{_fmt(uy)}" x2="{_fmt(ux1)}" y2="{_fmt(uy)}" '
-                f'stroke="{color}" stroke-width="1.65"/>'
+                f'stroke="{color}" stroke-width="1.5"/>'
             )
     return "\n  ".join(out)
 
@@ -119,6 +122,19 @@ def _render_node(node: NodeShape) -> str:
         parts.append(
             f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
             f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
+        )
+        # Gane-Sarson outer top-left L-corner bracket (stays clear of top CPoints and left-edge flows >= 16.5px)
+        gap = 6.0
+        leg_x = min(22.0, w * 0.22)
+        leg_y = min(10.0, h * 0.16)
+        corner_d = (
+            f"M {_fmt(l - gap)} {_fmt(t + leg_y)} "
+            f"L {_fmt(l - gap)} {_fmt(t - gap)} "
+            f"L {_fmt(l + leg_x)} {_fmt(t - gap)}"
+        )
+        parts.append(
+            f'  <path d="{corner_d}" fill="none" stroke="{node.stroke}" '
+            f'stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         full_txt = f"{node.code}\n{node.label}" if node.code else node.label
         parts.append("  " + _svg_text_lines(node.x, node.y, full_txt, font_px=font_px, bold=node.bold))
@@ -164,11 +180,6 @@ def _render_node(node: NodeShape) -> str:
             f'fill="{node.fill}" stroke="none"/>'
         )
         dup_bar = 10.0 if node.is_duplicate else 0.0
-        if node.is_duplicate:
-            parts.append(
-                f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(dup_bar)}" height="{_fmt(h)}" '
-                f'fill="#FDE68A" stroke="none"/>'
-            )
         d = f"M {_fmt(l + w)} {_fmt(t)} L {_fmt(l)} {_fmt(t)} L {_fmt(l)} {_fmt(t + h)} L {_fmt(l + w)} {_fmt(t + h)}"
         parts.append(
             f'  <path d="{d}" fill="none" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
@@ -214,26 +225,26 @@ def _render_node(node: NodeShape) -> str:
             parts.append(
                 "  " + _svg_text_lines(
                     l + 14.0, t + 16.0, node.label,
-                    font_px=font_px, bold=True, color="#334155", anchor="start", halo=True,
+                    font_px=font_px, bold=True, color="#000000", anchor="start", halo=True,
                 )
             )
 
     elif node.kind == "er_entity":
         parts.append(
             f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
-            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         if node.double_border:
             parts.append(
                 f'  <rect x="{_fmt(l + 4.5)}" y="{_fmt(t + 4.5)}" width="{_fmt(w - 9.0)}" height="{_fmt(h - 9.0)}" '
-                f'fill="none" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.85)}"/>'
+                f'fill="none" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.85)}"{dash}/>'
             )
         parts.append("  " + _svg_text_lines(node.x, node.y, node.label, font_px=font_px, bold=node.bold))
 
     elif node.kind == "er_relationship":
         pts = f"{_fmt(l)},{_fmt(node.y)} {_fmt(node.x)},{_fmt(t)} {_fmt(l + w)},{_fmt(node.y)} {_fmt(node.x)},{_fmt(t + h)}"
         parts.append(
-            f'  <polygon points="{pts}" fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+            f'  <polygon points="{pts}" fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         if node.double_border:
             ix, iy = 7.0, 4.5
@@ -242,7 +253,7 @@ def _render_node(node: NodeShape) -> str:
                 f"{_fmt(l + w - ix)},{_fmt(node.y)} {_fmt(node.x)},{_fmt(t + h - iy)}"
             )
             parts.append(
-                f'  <polygon points="{ipts}" fill="none" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.85)}"/>'
+                f'  <polygon points="{ipts}" fill="none" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.85)}"{dash}/>'
             )
         parts.append("  " + _svg_text_lines(node.x, node.y, node.label, font_px=font_px, bold=node.bold))
 
@@ -268,41 +279,41 @@ def _render_node(node: NodeShape) -> str:
         hw = node.header_width if node.header_width > 0 else min(120.0, w * 0.16)
         parts.append(
             f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
-            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         parts.append(
             f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(hw)}" height="{_fmt(h)}" '
-            f'fill="#E2E8F0" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+            f'fill="#FFFFFF" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         parts.append(
             "  " + _svg_text_lines(
                 l + hw * 0.5, node.y, node.label,
-                font_px=font_px, bold=True, color="#0F172A",
+                font_px=font_px, bold=True, color="#000000",
             )
         )
 
     elif node.kind == "tfd_actor":
         parts.append(
             f'  <ellipse cx="{_fmt(node.x)}" cy="{_fmt(node.y)}" rx="{_fmt(w * 0.5)}" ry="{_fmt(h * 0.5)}" '
-            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         parts.append("  " + _svg_text_lines(node.x, node.y, node.label, font_px=font_px, bold=node.bold))
 
     elif node.kind == "tfd_action":
         parts.append(
             f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
-            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         if node.code:
             band_h = max(17.0, min(22.0, h * node.header_ratio))
             parts.append(
                 f'  <line x1="{_fmt(l)}" y1="{_fmt(t + band_h)}" x2="{_fmt(l + w)}" y2="{_fmt(t + band_h)}" '
-                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.85)}"/>'
+                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.85)}"{dash}/>'
             )
             parts.append(
                 "  " + _svg_text_lines(
                     node.x, t + band_h * 0.5, node.code,
-                    font_px=max(10.0, font_px - 1.5), bold=True, color="#334155",
+                    font_px=max(10.0, font_px - 1.5), bold=True, color="#000000",
                 )
             )
             parts.append(
@@ -317,7 +328,7 @@ def _render_node(node: NodeShape) -> str:
     elif node.kind == "tfd_decision":
         pts = f"{_fmt(l)},{_fmt(node.y)} {_fmt(node.x)},{_fmt(t)} {_fmt(l + w)},{_fmt(node.y)} {_fmt(node.x)},{_fmt(t + h)}"
         parts.append(
-            f'  <polygon points="{pts}" fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+            f'  <polygon points="{pts}" fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         parts.append("  " + _svg_text_lines(node.x, node.y, node.label, font_px=font_px, bold=node.bold))
 
@@ -327,12 +338,12 @@ def _render_node(node: NodeShape) -> str:
             d_back = _wavy_doc_svg_path(l + k * 4.5, t - k * 4.0, w, h)
             parts.append(
                 f'  <path d="{d_back}" fill="{node.fill}" stroke="{node.stroke}" '
-                f'stroke-width="{_fmt(node.stroke_width * 0.92)}"/>'
+                f'stroke-width="{_fmt(node.stroke_width * 0.92)}"{dash}/>'
             )
         d_front = _wavy_doc_svg_path(l, t, w, h)
         parts.append(
             f'  <path d="{d_front}" fill="{node.fill}" stroke="{node.stroke}" '
-            f'stroke-width="{_fmt(node.stroke_width)}"/>'
+            f'stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         amp = min(5.5, h * 0.11)
         base_y = h - amp - 1.0
@@ -345,13 +356,13 @@ def _render_node(node: NodeShape) -> str:
         )
         d = f"M {_fmt(l + w)} {_fmt(t)} L {_fmt(l)} {_fmt(t)} L {_fmt(l)} {_fmt(t + h)} L {_fmt(l + w)} {_fmt(t + h)}"
         parts.append(
-            f'  <path d="{d}" fill="none" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+            f'  <path d="{d}" fill="none" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         if node.code:
             id_w = max(26.0, min(38.0, w * 0.28))
             parts.append(
                 f'  <line x1="{_fmt(l + id_w)}" y1="{_fmt(t)}" x2="{_fmt(l + id_w)}" y2="{_fmt(t + h)}" '
-                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.9)}"/>'
+                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.9)}"{dash}/>'
             )
             parts.append(
                 "  " + _svg_text_lines(
@@ -366,14 +377,9 @@ def _render_node(node: NodeShape) -> str:
                 )
             )
         else:
-            accent_x = 10.0
-            parts.append(
-                f'  <line x1="{_fmt(l + accent_x)}" y1="{_fmt(t)}" x2="{_fmt(l + accent_x)}" y2="{_fmt(t + h)}" '
-                f'stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width * 0.9)}"/>'
-            )
             parts.append(
                 "  " + _svg_text_lines(
-                    l + accent_x + (w - accent_x) * 0.5, node.y, node.label,
+                    node.x, node.y, node.label,
                     font_px=font_px, bold=node.bold,
                 )
             )
@@ -385,7 +391,7 @@ def _render_node(node: NodeShape) -> str:
             f"{_fmt(l + w)},{_fmt(t + h)} {_fmt(l)},{_fmt(t + h)} {_fmt(l)},{_fmt(t + cut)}"
         )
         parts.append(
-            f'  <polygon points="{pts}" fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"/>'
+            f'  <polygon points="{pts}" fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         parts.append(
             "  " + _svg_text_lines(
@@ -535,11 +541,11 @@ def build_svg(page: DiagramPage) -> str:
         "<defs>\n"
         '  <marker id="edraw-arrow" viewBox="0 0 10 10" refX="9" refY="5" '
         'markerWidth="7.5" markerHeight="7.5" orient="auto">\n'
-        '    <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>\n'
+        '    <path d="M 0 1 L 10 5 L 0 9 z" fill="#000000"/>\n'
         "  </marker>\n"
         '  <marker id="edraw-arrow-start" viewBox="0 0 10 10" refX="1" refY="5" '
         'markerWidth="7.5" markerHeight="7.5" orient="auto">\n'
-        '    <path d="M 10 1 L 0 5 L 10 9 z" fill="#334155"/>\n'
+        '    <path d="M 10 1 L 0 5 L 10 9 z" fill="#000000"/>\n'
         "  </marker>\n"
         "</defs>\n"
         f'<rect x="0" y="0" width="{_fmt(w)}" height="{_fmt(h)}" fill="#FFFFFF"/>\n'

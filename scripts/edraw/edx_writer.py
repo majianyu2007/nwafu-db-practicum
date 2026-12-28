@@ -17,7 +17,7 @@ import math
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-from model import CPoint, DiagramPage, EdgeConnector, NodeShape, estimate_edge_label_width
+from model import CPoint, DiagramPage, EdgeConnector, NodeShape, estimate_edge_label_width, estimate_text_width
 
 # Minimal valid 1x1 white GIF (base64) for <Preview> thumbnail slot
 _MINIMAL_PREVIEW_GIF_B64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
@@ -163,7 +163,7 @@ def _misc_xml() -> str:
 def _shape_format_xml(
     *,
     fill: str | None = "#FFFFFF",
-    stroke: str = "#1E293B",
+    stroke: str = "#000000",
     stroke_width: float = 1.4,
     line_pattern: int = 1,
     begin_arrow_id: int = 0,
@@ -467,11 +467,23 @@ def _serialize_node(node: NodeShape) -> str:
 
     if node.kind == "dfd_external":
         geoms.append(_rect_geometry(w, h))
+        # Gane-Sarson outer top-left L-corner bracket (stays clear of top CPoints and left-edge flows >= 16.5px)
+        gap = 6.0
+        leg_x = min(22.0, w * 0.22)
+        leg_y = min(10.0, h * 0.16)
+        geoms.append(
+            "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
+            "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
+            f'<MoveTo JointType="0"><X>{_fmt(-gap)}</X><Y>{_fmt(leg_y)}</Y></MoveTo>'
+            f'<LineTo JointType="0"><X>{_fmt(-gap)}</X><Y>{_fmt(-gap)}</Y></LineTo>'
+            f'<LineTo JointType="0"><X>{_fmt(leg_x)}</X><Y>{_fmt(-gap)}</Y></LineTo>'
+            "</Geometry>"
+        )
         full_txt = f"{node.code}\n{node.label}" if node.code else node.label
         texts.append(
             _text_block_xml(
                 1, full_txt, width=w - 8, height=h - 6, gpin_x=w * 0.5, gpin_y=h * 0.5,
-                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                font_pt=node.font_size, bold=node.bold, color="#000000",
             )
         )
     elif node.kind == "dfd_process":
@@ -490,14 +502,14 @@ def _serialize_node(node: NodeShape) -> str:
                 _text_block_xml(
                     1, node.code, width=w - 8, height=band_h - 2,
                     gpin_x=w * 0.5, gpin_y=band_h * 0.5,
-                    font_pt=max(9.5, node.font_size - 0.5), bold=True, color="#0F172A",
+                    font_pt=max(9.5, node.font_size - 0.5), bold=True, color="#000000",
                 )
             )
             texts.append(
                 _text_block_xml(
                     2, node.label, width=w - 10, height=h - band_h - 4,
                     gpin_x=w * 0.5, gpin_y=band_h + (h - band_h) * 0.5,
-                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                    font_pt=node.font_size, bold=node.bold, color="#000000",
                 )
             )
         else:
@@ -505,7 +517,7 @@ def _serialize_node(node: NodeShape) -> str:
                 _text_block_xml(
                     1, node.label, width=w - 10, height=h - 8,
                     gpin_x=w * 0.5, gpin_y=h * 0.5,
-                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                    font_pt=node.font_size, bold=node.bold, color="#000000",
                 )
             )
     elif node.kind == "dfd_process_circle":
@@ -515,7 +527,7 @@ def _serialize_node(node: NodeShape) -> str:
             _text_block_xml(
                 1, full_txt, width=w * 0.84, height=h * 0.78,
                 gpin_x=w * 0.5, gpin_y=h * 0.5,
-                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                font_pt=node.font_size, bold=node.bold, color="#000000",
             )
         )
     elif node.kind == "dfd_store":
@@ -553,14 +565,14 @@ def _serialize_node(node: NodeShape) -> str:
                 _text_block_xml(
                     1, node.code, width=id_w - 4, height=h - 4,
                     gpin_x=dup_bar + id_w * 0.5, gpin_y=h * 0.5,
-                    font_pt=max(9.5, node.font_size - 0.5), bold=True, color="#0F172A",
+                    font_pt=max(9.5, node.font_size - 0.5), bold=True, color="#000000",
                 )
             )
             texts.append(
                 _text_block_xml(
                     2, node.label, width=w - div_x - 8, height=h - 4,
                     gpin_x=div_x + (w - div_x) * 0.5, gpin_y=h * 0.5,
-                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                    font_pt=node.font_size, bold=node.bold, color="#000000",
                 )
             )
         else:
@@ -568,18 +580,19 @@ def _serialize_node(node: NodeShape) -> str:
                 _text_block_xml(
                     1, node.label, width=w - dup_bar - 10, height=h - 4,
                     gpin_x=dup_bar + (w - dup_bar) * 0.5, gpin_y=h * 0.5,
-                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                    font_pt=node.font_size, bold=node.bold, color="#000000",
                 )
             )
     elif node.kind == "dfd_boundary":
         geoms.append(_rect_geometry(w, h, no_fill=True, no_line=False))
         if node.label:
+            lbl_w = min(w - 20.0, max(120.0, estimate_text_width(node.label, node.font_size) + 18.0))
             texts.append(
                 _text_block_xml(
-                    1, node.label, width=min(w - 20, 320.0), height=24.0,
-                    gpin_x=min(w - 20, 320.0) * 0.5 + 12.0, gpin_y=16.0,
-                    font_pt=node.font_size, bold=True, color="#334155",
-                    align_h="Left", align_v="Middle",
+                    1, node.label, width=lbl_w, height=24.0,
+                    gpin_x=lbl_w * 0.5 + 12.0, gpin_y=16.0,
+                    font_pt=node.font_size, bold=True, color="#000000",
+                    align_h="Left", align_v="Middle", back_halo=True,
                 )
             )
     elif node.kind == "er_entity":
@@ -590,7 +603,7 @@ def _serialize_node(node: NodeShape) -> str:
             _text_block_xml(
                 1, node.label, width=w - 10, height=h - 8,
                 gpin_x=w * 0.5, gpin_y=h * 0.5,
-                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                font_pt=node.font_size, bold=node.bold, color="#000000",
             )
         )
     elif node.kind == "er_relationship":
@@ -601,7 +614,7 @@ def _serialize_node(node: NodeShape) -> str:
             _text_block_xml(
                 1, node.label, width=w * 0.72, height=h * 0.62,
                 gpin_x=w * 0.5, gpin_y=h * 0.5,
-                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                font_pt=node.font_size, bold=node.bold, color="#000000",
             )
         )
     elif node.kind == "er_attribute":
@@ -613,12 +626,12 @@ def _serialize_node(node: NodeShape) -> str:
                 1, node.label, width=w * 0.88, height=h * 0.78,
                 gpin_x=w * 0.5, gpin_y=h * 0.5,
                 font_pt=node.font_size, bold=node.bold, underline=node.underline,
-                color="#0F172A",
+                color="#000000",
             )
         )
     elif node.kind == "tfd_lane":
         geoms.append(_rect_geometry(w, h))
-        hw = node.header_width if node.header_width > 0 else min(102.0, w * 0.14)
+        hw = node.header_width if node.header_width > 0 else min(120.0, w * 0.16)
         geoms.append(
             "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
             "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
@@ -630,7 +643,7 @@ def _serialize_node(node: NodeShape) -> str:
             _text_block_xml(
                 1, node.label, width=hw - 10.0, height=h - 10.0,
                 gpin_x=hw * 0.5, gpin_y=h * 0.5,
-                font_pt=node.font_size, bold=True, color="#0F172A",
+                font_pt=node.font_size, bold=True, color="#000000",
             )
         )
     elif node.kind == "tfd_actor":
@@ -639,7 +652,7 @@ def _serialize_node(node: NodeShape) -> str:
             _text_block_xml(
                 1, node.label, width=w * 0.84, height=h * 0.78,
                 gpin_x=w * 0.5, gpin_y=h * 0.5,
-                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                font_pt=node.font_size, bold=node.bold, color="#000000",
             )
         )
     elif node.kind == "tfd_action":
@@ -657,14 +670,14 @@ def _serialize_node(node: NodeShape) -> str:
                 _text_block_xml(
                     1, node.code, width=w - 8, height=band_h - 2,
                     gpin_x=w * 0.5, gpin_y=band_h * 0.5,
-                    font_pt=max(8.5, node.font_size - 1.0), bold=True, color="#334155",
+                    font_pt=max(8.5, node.font_size - 1.0), bold=True, color="#000000",
                 )
             )
             texts.append(
                 _text_block_xml(
                     2, node.label, width=w - 10, height=h - band_h - 4,
                     gpin_x=w * 0.5, gpin_y=band_h + (h - band_h) * 0.5,
-                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                    font_pt=node.font_size, bold=node.bold, color="#000000",
                 )
             )
         else:
@@ -672,7 +685,7 @@ def _serialize_node(node: NodeShape) -> str:
                 _text_block_xml(
                     1, node.label, width=w - 10, height=h - 8,
                     gpin_x=w * 0.5, gpin_y=h * 0.5,
-                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                    font_pt=node.font_size, bold=node.bold, color="#000000",
                 )
             )
     elif node.kind == "tfd_decision":
@@ -681,7 +694,7 @@ def _serialize_node(node: NodeShape) -> str:
             _text_block_xml(
                 1, node.label, width=w * 0.72, height=h * 0.62,
                 gpin_x=w * 0.5, gpin_y=h * 0.5,
-                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                font_pt=node.font_size, bold=node.bold, color="#000000",
             )
         )
     elif node.kind == "tfd_document":
@@ -695,7 +708,7 @@ def _serialize_node(node: NodeShape) -> str:
             _text_block_xml(
                 1, node.label, width=w - 12, height=base_y - 6,
                 gpin_x=w * 0.5, gpin_y=base_y * 0.5,
-                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                font_pt=node.font_size, bold=node.bold, color="#000000",
             )
         )
     elif node.kind == "tfd_ledger":
@@ -722,30 +735,22 @@ def _serialize_node(node: NodeShape) -> str:
                 _text_block_xml(
                     1, node.code, width=id_w - 4, height=h - 4,
                     gpin_x=id_w * 0.5, gpin_y=h * 0.5,
-                    font_pt=max(8.5, node.font_size - 0.5), bold=True, color="#0F172A",
+                    font_pt=max(8.5, node.font_size - 0.5), bold=True, color="#000000",
                 )
             )
             texts.append(
                 _text_block_xml(
                     2, node.label, width=w - id_w - 8, height=h - 4,
                     gpin_x=id_w + (w - id_w) * 0.5, gpin_y=h * 0.5,
-                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                    font_pt=node.font_size, bold=node.bold, color="#000000",
                 )
             )
         else:
-            accent_x = 10.0
-            geoms.append(
-                "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
-                "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
-                f'<MoveTo JointType="0"><X>{_fmt(accent_x)}</X><Y>0</Y></MoveTo>'
-                f'<LineTo JointType="0"><X>{_fmt(accent_x)}</X><Y>{_fmt(h)}</Y></LineTo>'
-                "</Geometry>"
-            )
             texts.append(
                 _text_block_xml(
-                    1, node.label, width=w - accent_x - 8, height=h - 4,
-                    gpin_x=accent_x + (w - accent_x) * 0.5, gpin_y=h * 0.5,
-                    font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                    1, node.label, width=w - 12, height=h - 4,
+                    gpin_x=w * 0.5, gpin_y=h * 0.5,
+                    font_pt=node.font_size, bold=node.bold, color="#000000",
                 )
             )
     elif node.kind == "tfd_card":
@@ -755,7 +760,7 @@ def _serialize_node(node: NodeShape) -> str:
             _text_block_xml(
                 1, node.label, width=w - cut * 0.6 - 10, height=h - 8,
                 gpin_x=w * 0.5 + cut * 0.15, gpin_y=h * 0.5,
-                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                font_pt=node.font_size, bold=node.bold, color="#000000",
             )
         )
     elif node.kind == "label":
@@ -764,7 +769,7 @@ def _serialize_node(node: NodeShape) -> str:
             _text_block_xml(
                 1, node.label, width=w, height=h,
                 gpin_x=w * 0.5, gpin_y=h * 0.5,
-                font_pt=node.font_size, bold=node.bold, color="#0F172A",
+                font_pt=node.font_size, bold=node.bold, color="#000000",
             )
         )
 
@@ -790,49 +795,6 @@ def _glue_formula(axis: str, shape_id: int, cp_id: int) -> str:
         f"Parent.LOCAL{axis}("
         f"{s}.WORLDX({s}.CPoints.X{cp_id},{s}.CPoints.Y{cp_id}),"
         f"{s}.WORLDY({s}.CPoints.X{cp_id},{s}.CPoints.Y{cp_id}))"
-    )
-
-
-def _serialize_duplicate_store_bar(node: NodeShape, aux_id: int) -> str:
-    """Companion #FDE68A yellow accent bar for duplicate data stores (||).
-
-    Matches svg_writer.py's 10px #FDE68A left bar 1:1 while keeping the Data Store
-    shape itself at exactly 4 <Geometry> elements for Edraw 7.0 compatibility.
-    """
-    dup_bar = 10.0
-    h = node.height
-    cx = node.left + dup_bar * 0.5
-    cy = node.y
-    transform = (
-        "<Transform>"
-        f"<Width>{_fmt(dup_bar)}</Width><Height>{_fmt(h)}</Height>"
-        "<Angle>0</Angle>"
-        f"<GPinX>{_fmt(cx)}</GPinX><GPinY>{_fmt(cy)}</GPinY>"
-        f'<LocPinX FW="Width*0.5">{_fmt(dup_bar * 0.5)}</LocPinX>'
-        f'<LocPinY FH="Height*0.5">{_fmt(h * 0.5)}</LocPinY>'
-        "<FlipX>FALSE</FlipX><FlipY>FALSE</FlipY>"
-        "</Transform>"
-    )
-    sfmt = _shape_format_xml(
-        fill="#FDE68A",
-        stroke=node.stroke,
-        stroke_width=max(node.stroke_width, 1.8),
-        line_pattern=1,
-    )
-    misc = (
-        "<Misc>"
-        "<HideText>FALSE</HideText><HideShape>FALSE</HideShape>"
-        "<NoObjHandles>TRUE</NoObjHandles><NoCtrlHandles>TRUE</NoCtrlHandles>"
-        "<NoAlignBox>TRUE</NoAlignBox><ObjectType>1</ObjectType>"
-        "<FillAlternate>FALSE</FillAlternate><DrawScale>1</DrawScale>"
-        "</Misc>"
-        "<Events><EventDrop>0</EventDrop><EventDbClick>0</EventDbClick></Events>"
-    )
-    geom = "<Geometries>" + _rect_geometry(dup_bar, h, no_fill=False, no_line=False) + "</Geometries>"
-    return (
-        f'<Shape Type="Shape" Version="5.7" NameU="Duplicate store bar" Name="重复存储黄条" ID="{aux_id}">'
-        f"{transform}{_protection_xml()}{misc}{sfmt}{geom}"
-        "</Shape>"
     )
 
 
@@ -888,33 +850,53 @@ def _serialize_edge(edge: EdgeConnector) -> str:
             f'<LineTo JointType="0"><X FW="Width*1">{_fmt(length)}</X><Y>0</Y></LineTo>'
             "</Geometry></Geometries>"
         )
+        rad = math.atan2(dy, dx) if length > 1e-6 else 0.0
+        cos_a, sin_a = math.cos(rad), math.sin(rad)
+
+        def _world_to_local(pos: tuple[float, float]) -> tuple[float, float]:
+            dvx, dvy = pos[0] - bx, pos[1] - by
+            return (dvx * cos_a + dvy * sin_a, -dvx * sin_a + dvy * cos_a)
+
         texts: list[str] = []
         if edge.begin_label:
+            if edge.begin_label_pos is not None:
+                blx, bly = _world_to_local(edge.begin_label_pos)
+            else:
+                blx, bly = min(length * 0.30, 30.0), -15.0
             texts.append(
                 _text_block_xml(
                     1, edge.begin_label, width=30.0, height=20.0,
-                    gpin_x=min(length * 0.30, 30.0), gpin_y=-15.0,
-                    font_pt=edge.font_size, bold=True, color="#0F172A",
+                    gpin_x=blx, gpin_y=bly,
+                    font_pt=edge.font_size, bold=True, color="#000000",
                     angle_formula="-Angle", angle_val=-angle,
                     extend_mode=2, back_halo=True,
                 )
             )
         if edge.label:
+            if edge.label_pos is not None:
+                lx, ly = _world_to_local(edge.label_pos)
+            else:
+                lx, ly = length * 0.5, -15.0
+            est_w = estimate_edge_label_width(edge.label, edge.font_size, min_width=40.0)
             texts.append(
                 _text_block_xml(
-                    2, edge.label, width=max(44.0, len(edge.label) * 14.5), height=22.0,
-                    gpin_x=length * 0.5, gpin_y=-15.0,
-                    font_pt=edge.font_size, color="#0F172A",
+                    2, edge.label, width=est_w, height=22.0,
+                    gpin_x=lx, gpin_y=ly,
+                    font_pt=edge.font_size, color="#000000",
                     angle_formula="-Angle", angle_val=-angle,
                     extend_mode=2, back_halo=True,
                 )
             )
         if edge.end_label:
+            if edge.end_label_pos is not None:
+                elx, ely = _world_to_local(edge.end_label_pos)
+            else:
+                elx, ely = max(length * 0.70, length - 30.0), -15.0
             texts.append(
                 _text_block_xml(
                     3, edge.end_label, width=30.0, height=20.0,
-                    gpin_x=max(length * 0.70, length - 30.0), gpin_y=-15.0,
-                    font_pt=edge.font_size, bold=True, color="#0F172A",
+                    gpin_x=elx, gpin_y=ely,
+                    font_pt=edge.font_size, bold=True, color="#000000",
                     angle_formula="-Angle", angle_val=-angle,
                     extend_mode=2, back_halo=True,
                 )
@@ -980,7 +962,7 @@ def _serialize_edge(edge: EdgeConnector) -> str:
             _text_block_xml(
                 1, edge.label, width=est_w, height=20.0,
                 gpin_x=lx, gpin_y=ly,
-                font_pt=edge.font_size, color="#0F172A",
+                font_pt=edge.font_size, color="#000000",
                 extend_mode=2, back_halo=True,
                 w_formula="GUARD(TEXTWIDTH(Text.T1))",
                 h_formula="GUARD(TEXTHEIGHT(Text.T1))",
@@ -1003,7 +985,7 @@ def _serialize_edge(edge: EdgeConnector) -> str:
             _text_block_xml(
                 2, edge.begin_label, width=28.0, height=20.0,
                 gpin_x=blx, gpin_y=bly,
-                font_pt=edge.font_size, bold=True, color="#0F172A",
+                font_pt=edge.font_size, bold=True, color="#000000",
                 extend_mode=2, back_halo=True,
             )
         )
@@ -1022,7 +1004,7 @@ def _serialize_edge(edge: EdgeConnector) -> str:
             _text_block_xml(
                 3, edge.end_label, width=28.0, height=20.0,
                 gpin_x=elx, gpin_y=ely,
-                font_pt=edge.font_size, bold=True, color="#0F172A",
+                font_pt=edge.font_size, bold=True, color="#000000",
                 extend_mode=2, back_halo=True,
             )
         )
@@ -1050,7 +1032,7 @@ def _doc_props_xml() -> str:
         "<ConLineJumpCode>7</ConLineJumpCode><ConLineJumpStyle>1</ConLineJumpStyle>"
         "<ConLineJumpDirX>1</ConLineJumpDirX><ConLineJumpDirY>2</ConLineJumpDirY>"
         "<ConLineJumpSize>6</ConLineJumpSize><DefaultQuickFmt>22</DefaultQuickFmt>"
-        "<SolMask>0</SolMask><ShowGrid>TRUE</ShowGrid><ShowRuler>TRUE</ShowRuler>"
+        "<SolMask>0</SolMask><ShowGrid>FALSE</ShowGrid><ShowRuler>TRUE</ShowRuler>"
         "<ShowGuideline>TRUE</ShowGuideline><ShowPageBreak>FALSE</ShowPageBreak>"
         "<AutoPageSize>FALSE</AutoPageSize><PageScale>1</PageScale>"
         "<PageMarginLeft>10</PageMarginLeft><PageMarginRight>10</PageMarginRight>"
@@ -1067,16 +1049,16 @@ def _doc_props_xml() -> str:
         "</PrintConfig>"
         '<Theme Name="General" PreDefine="TRUE" Default="TRUE">'
         '<ThemeColor Name="General" PreDefine="TRUE" White="#FFFFFFFF" Black="#FF000000" '
-        'Background="#FFFFFFFF" Fill="#FFFFFFFF" Line="#FF334155" Accent1="#FF2563EB" '
-        'Accent2="#FF0F766E" Accent3="#FF7C3AED" Accent4="#FFD97706" Accent5="#FFDC2626" '
-        'Shadow="#66000000" Text="#FF000000"/>'
+        'Background="#FFFFFFFF" Fill="#FFFFFFFF" Line="#FF000000" Accent1="#FF000000" '
+        'Accent2="#FF000000" Accent3="#FF000000" Accent4="#FF000000" Accent5="#FF000000" '
+        'Shadow="#FF000000" Text="#FF000000"/>'
         '<ThemeEffect Name="General" PreDefine="TRUE">'
         '<ShapeFormat QuickMask="-1">'
         '<FillFormat Type="Solid"><Color Value="#FFFFFFFF"/></FillFormat>'
         "<LineFormat><LineWeight>1.7</LineWeight><LineCap>0</LineCap><LinePattern>1</LinePattern>"
         "<Rounding>0</Rounding><BeginArrowID>0</BeginArrowID><BeginArrowSize>3</BeginArrowSize>"
         "<EndArrowID>0</EndArrowID><EndArrowSize>3</EndArrowSize>"
-        '<LineFill Type="Solid"><Color Value="#FF1E293B"/></LineFill></LineFormat>'
+        '<LineFill Type="Solid"><Color Value="#FF000000"/></LineFill></LineFormat>'
         '<EffectFormat><Shadow Mode="0"/></EffectFormat>'
         "</ShapeFormat>"
         "</ThemeEffect>"
@@ -1115,7 +1097,7 @@ def _serialize_page(page: DiagramPage, page_idx: int) -> str:
         "<PageBreakRight>1</PageBreakRight><PageBreakBottom>1</PageBreakBottom>"
         "<ScrollX>0</ScrollX>"
         "<ScrollY>0</ScrollY>"
-        "<BackColor>#FFFFFFFF</BackColor><GridColor>#FFB4B4B4</GridColor>"
+        "<BackColor>#FFFFFFFF</BackColor><GridColor>#FFFFFFFF</GridColor>"
         "<GridSpace>1</GridSpace><GridRealSpace>20</GridRealSpace>"
         "<GridSubGrid>2</GridSubGrid><GridStyle>3</GridStyle>"
         "</PageProps>"
@@ -1131,21 +1113,13 @@ def _serialize_page(page: DiagramPage, page_idx: int) -> str:
         "<HpScale>50</HpScale><HpPrecistion>00</HpPrecistion></Layout>"
     )
 
-    # Order: boundaries & swimlanes first (behind), then regular nodes (+ duplicate bar accents), then edges on top
+    # Order: boundaries & swimlanes first (behind), then regular nodes, then edges on top
     bg_kinds = ("dfd_boundary", "tfd_lane")
     backgrounds = [n for n in page.nodes if n.kind in bg_kinds]
     others = [n for n in page.nodes if n.kind not in bg_kinds]
-    existing_ids = [n.edraw_id for n in page.nodes] + [e.edraw_id for e in page.edges]
-    next_aux_id = max(existing_ids, default=page_id + 10) + 100
-    other_xml_parts: list[str] = []
-    for n in others:
-        other_xml_parts.append(_serialize_node(n))
-        if n.kind == "dfd_store" and n.is_duplicate:
-            other_xml_parts.append(_serialize_duplicate_store_bar(n, next_aux_id))
-            next_aux_id += 1
     shapes_xml = (
         "".join(_serialize_node(n) for n in backgrounds)
-        + "".join(other_xml_parts)
+        + "".join(_serialize_node(n) for n in others)
         + "".join(_serialize_edge(e) for e in page.edges)
     )
 

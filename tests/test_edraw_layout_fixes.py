@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import unittest
 import xml.etree.ElementTree as ET
@@ -225,12 +226,30 @@ class TestEdrawLayoutFixes(unittest.TestCase):
         all_ids = [sh.attrib["ID"] for sh in root.iter("Shape")]
         self.assertEqual(len(all_ids), len(set(all_ids)), "Duplicate Shape IDs in .edx XML")
 
-        # Duplicate store yellow bar parity between .edx and .svg
+        # Duplicate store monochrome double-left-bar (||) parity between .edx and .svg
         dup_count = sum(1 for n in page.nodes if n.kind == "dfd_store" and n.is_duplicate)
         self.assertGreaterEqual(dup_count, 2)
         edx_bars = [sh for sh in root.iter("Shape") if sh.attrib.get("NameU") == "Duplicate store bar"]
-        self.assertEqual(len(edx_bars), dup_count)
-        self.assertEqual(svg.count('fill="#FDE68A"'), dup_count)
+        self.assertEqual(edx_bars, [])
+        edx_dup_stores = [
+            sh for sh in root.iter("Shape")
+            if sh.attrib.get("NameU") == "Data Store" and len(sh.findall("./Geometries/Geometry")) == 4
+        ]
+        self.assertEqual(len(edx_dup_stores), dup_count)
+        svg_dup_lines = sum(
+            1
+            for m in re.finditer(r'<g data-uid="[^"]+" data-kind="dfd_store">(.*?)</g>', svg, re.S)
+            if len(re.findall(r"<line\b[^>]*>", m.group(1))) == 2
+        )
+        self.assertEqual(svg_dup_lines, dup_count)
+        # Strict monochrome check on both .svg and .edx
+        for kind, content in (("svg", svg), ("edx", edx_xml)):
+            bad = sorted({
+                m.group(0)
+                for m in re.finditer(r"#[0-9A-Fa-f]{6,8}\b", content)
+                if m.group(0)[-6:].upper() not in {"000000", "FFFFFF"}
+            })
+            self.assertEqual(bad, [], f"Non-monochrome hex colors in {kind}: {bad}")
 
         # DocConfig & PrintConfig & PageProps scroll
         doc_cfg = root.find("./DocProps/DocConfig")

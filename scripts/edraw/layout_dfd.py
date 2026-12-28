@@ -28,13 +28,13 @@ from model import (
     estimate_text_width,
 )
 
-# Palette: crisp, academic, print-safe (high contrast in B&W and color)
-_FILL_EXTERNAL = "#F8FAFC"
-_FILL_PROCESS = "#EFF6FF"
-_FILL_STORE = "#FFFBEB"
-_STROKE_DARK = "#1E293B"
-_STROKE_FLOW = "#334155"
-_STROKE_BOUNDARY = "#475569"
+# Palette: strict monochrome black-and-white engineering style (zero color fills)
+_FILL_EXTERNAL = "#FFFFFF"
+_FILL_PROCESS = "#FFFFFF"
+_FILL_STORE = "#FFFFFF"
+_STROKE_DARK = "#000000"
+_STROKE_FLOW = "#000000"
+_STROKE_BOUNDARY = "#000000"
 
 _MIN_TRACK_PITCH = 14.0
 _FLOW_STROKE_WIDTH = 1.7
@@ -609,7 +609,7 @@ def _expand_duplicate_stores(
                 dup_uid_map[(sid, pid)] = dup_uid
 
     # Mark ALL occurrences (including the primary) of any store appearing >= 2 times on this page;
-    # single-occurrence stores must NEVER be flagged as duplicates (|| / yellow marker bar).
+    # single-occurrence stores must NEVER be flagged as duplicates (|| double left bar).
     store_counts: dict[str, int] = defaultdict(int)
     for sc in expanded_stores:
         store_counts[str(sc["_code"])] += 1
@@ -1068,7 +1068,7 @@ def _layout_row_oriented_dfd(
                 cross_local_ys.append((su, f, c_start + k * 27.0))
             right_bottom = c_start + (len(cross_here) - 1) * 27.0 + 14.0
 
-        # Ensure process box is tall enough for header + left ports + right ports (without giant empty blue bands)
+        # Ensure process box is tall enough for header + left ports + right ports (without excess blank vertical space)
         right_arrow_ys = (
             [y for _, _, y in store_flow_y]
             + [y for _, y in right_exit_ys]
@@ -2089,7 +2089,7 @@ def _layout_multi_rank_dfd(
         by_rank[ranks[pid]].append(pid)
 
     # Pre-expand process heights based on per-side fanout (not raw total fanout)
-    # so balanced 4-5 flow hubs don't stretch into giant empty blue boxes.
+    # so balanced 4-5 flow hubs don't stretch into overly tall boxes.
     pre_fanout: dict[str, int] = defaultdict(int)
     for f in flows:
         u = str(f.get("from", "")).strip()

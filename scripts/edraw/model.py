@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 ShapeKind = Literal[
-    "dfd_external",      # Rectangle (E1 供应商)
+    "dfd_external",      # Rectangle with outer top-left L-corner bracket (E1 供应商)
     "dfd_process",       # Gane-Sarson rounded rectangle with top ID band (P1 / 采购管理)
     "dfd_process_circle",# Yourdon-DeMarco circle process
     "dfd_store",         # Open-ended right rectangle with left ID compartment (S1 | 库存账目)
@@ -53,7 +53,7 @@ class NodeShape:
     label: str               # Main display label
     code: str = ""           # Optional prefix ID (e.g., "P1.1", "S1", "E1")
     fill: str = "#FFFFFF"
-    stroke: str = "#1E293B"
+    stroke: str = "#000000"
     stroke_width: float = 1.8
     dashed: bool = False
     double_border: bool = False
@@ -110,7 +110,7 @@ class EdgeConnector:
     end_label_pos: tuple[float, float] | None = None
     end_arrow: bool = True
     begin_arrow: bool = False
-    stroke: str = "#334155"
+    stroke: str = "#000000"
     stroke_width: float = 1.7
     dashed: bool = False
     font_size: float = 10.0

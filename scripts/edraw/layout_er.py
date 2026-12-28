@@ -23,11 +23,11 @@ from model import (
     estimate_text_width,
 )
 
-_FILL_ENTITY = "#EFF6FF"
-_FILL_REL = "#FEF3C7"
+_FILL_ENTITY = "#FFFFFF"
+_FILL_REL = "#FFFFFF"
 _FILL_ATTR = "#FFFFFF"
-_FILL_ATTR_PK = "#F0FDF4"
-_STROKE_DARK = "#1E293B"
+_FILL_ATTR_PK = "#FFFFFF"
+_STROKE_DARK = "#000000"
 
 
 def _size_entity(name: str) -> tuple[float, float]:
@@ -1418,7 +1418,7 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
                 begin_label_pos=card_pos,
                 end_arrow=False,
                 begin_arrow=False,
-                stroke="#334155",
+                stroke="#000000",
                 stroke_width=1.7,
                 font_size=10.5,
             )
@@ -1442,7 +1442,7 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
                 style="straight",
                 end_arrow=False,
                 begin_arrow=False,
-                stroke="#64748B",
+                stroke="#000000",
                 stroke_width=1.4,
             )
         )

@@ -26,7 +26,7 @@
 - **工具**：[`../edraw/README.md`](../edraw/README.md)（`generate_edraw.py --mode tfd|dfd`）、[`../qa/README.md`](../qa/README.md)（`check_artifacts.py`）、[`../render/README.md`](../render/README.md)（`render_tables.py`）。
 - **阶段 1 提交红线（`需求分析阶段成果提交`）**：
   > **交截图或 Word 文档直接 0 分！** 必须提交**两个源文件附件**：
-  1. **单文件多页签 Edraw 源文件（`*.edx` 或 `*.eddx`）**：页签命名 `第一层数据流程图`、`第二层数据流程图`，每张第三层图一个页签（如 `第三层——销售`）；
+  1. **单文件多页签 Edraw 源文件（`*.edx` 或 `*.eddx`）**：页签与图题层级口径须全文统一（可选 `第一层数据流程图` / `第二层数据流程图` / `第三层——销售`，或统一采用 `0层DFD` / `1层DFD` / `2层DFD-P<n>`，严禁混用）。**教师硬性要求**：所有 TFD / DFD / E-R 亿图图件一律采用纯黑白（黑线白底 `#000000`/`#FFFFFF`、不加彩色填充或底纹），重复数据存储仅用黑白双左竖线 `||` 标识，DFD 外部实体 `E` 带左上 L 形折角；
   2. **单文件 5-Sheet Excel（`*.xlsx`）**：固定工作表 `数据项`、`数据结构`、`数据流`、`数据存储`、`数据处理`（`数据项` 7 列：`数据项编号 | 数据项名 | 数据项含义 | 与其它数据项关系 | 类型 | 长度 | 取值范围`）。生成命令：
      ```bash
      python3 scripts/render/render_tables.py --dd dd.json --format xlsx --out-dir out/xlsx/

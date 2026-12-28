@@ -158,6 +158,26 @@ def _sample_tfd_dual(include_reject: bool = True) -> dict:
     }
 
 
+def _assert_strict_monochrome(testcase: unittest.TestCase, svg: str, edx: str, label: str) -> None:
+    """Assert .svg and .edx contain zero color/gray hex values outside pure B&W."""
+    allowed_rgb = {"000000", "FFFFFF"}
+    for kind, content in (("svg", svg), ("edx", edx)):
+        bad = sorted({
+            m.group(0)
+            for m in re.finditer(r"#[0-9A-Fa-f]{3,8}\b", content)
+            if (
+                (len(m.group(0)) == 7 and m.group(0)[1:].upper() not in allowed_rgb)
+                or (len(m.group(0)) == 9 and m.group(0)[3:].upper() not in allowed_rgb)
+                or (len(m.group(0)) == 4 and (m.group(0)[1] * 2 + m.group(0)[2] * 2 + m.group(0)[3] * 2).upper() not in allowed_rgb)
+            )
+        })
+        testcase.assertEqual(bad, [], f"{label} ({kind}) contains non-monochrome hex colors: {bad}")
+    # Also verify RTF colortbl entries in .edx are strictly black (0,0,0) or white (255,255,255)
+    for m in re.finditer(r"\\red(\d+)\\green(\d+)\\blue(\d+)", edx):
+        rgb = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        testcase.assertIn(rgb, {(0, 0, 0), (255, 255, 255)}, f"{label} RTF color {rgb} is not monochrome")
+
+
 class TestEdrawRound2Fixes(unittest.TestCase):
     def test_readability_defaults_and_xml_validity(self) -> None:
         dfd_page = build_dfd_page(_sample_dfd_multi_store())
@@ -170,6 +190,7 @@ class TestEdrawRound2Fixes(unittest.TestCase):
             edx = build_edx_xml([page])
             ET.fromstring(svg)
             ET.fromstring(edx)
+            _assert_strict_monochrome(self, svg, edx, page.name)
 
             # Node titles >= 11pt (renders >= 14px in SVG) and strokes >= 1.6px (except lane border/title)
             for node in page.nodes:
@@ -220,8 +241,8 @@ class TestEdrawRound2Fixes(unittest.TestCase):
                 self.assertFalse(st.is_duplicate, f"Single store {st.code} should not carry || flag")
 
         svg = build_svg(page)
-        self.assertIn('fill="#FDE68A"', svg)
         edx = build_edx_xml([page])
+        _assert_strict_monochrome(self, svg, edx, "DFD-dup")
         root = ET.fromstring(edx)
         for sh in root.iter("Shape"):
             if sh.attrib.get("NameU") == "Data Store":
@@ -236,15 +257,25 @@ class TestEdrawRound2Fixes(unittest.TestCase):
             if sh.attrib.get("NameU") == "Data Store" and len(sh.findall("./Geometries/Geometry")) == 4
         ]
         self.assertEqual(len(dup_geoms), sum(1 for st in stores if st.is_duplicate))
+        # No colored companion overlay bar should be emitted in .edx
         dup_bars = [
             sh for sh in root.iter("Shape")
             if sh.attrib.get("NameU") == "Duplicate store bar"
         ]
-        self.assertEqual(len(dup_bars), sum(1 for st in stores if st.is_duplicate))
-        for bar in dup_bars:
-            fill_color = bar.find("./ShapeFormat/FillFormat/Color")
-            self.assertIsNotNone(fill_color)
-            self.assertEqual(fill_color.attrib.get("Value"), "#FFFDE68A")
+        self.assertEqual(dup_bars, [])
+        # SVG must render pure black double-left-bar lines (||) for every duplicate store (no yellow rect)
+        for st in stores:
+            blk = re.search(rf'<g data-uid="{re.escape(st.uid)}" data-kind="dfd_store">(.*?)</g>', svg, re.S)
+            self.assertIsNotNone(blk)
+            lines = re.findall(r"<line\b[^>]*>", blk.group(1))
+            if st.is_duplicate:
+                # 1 dup bar line (x=left+10) + 1 ID divider line
+                self.assertEqual(len(lines), 2, f"Duplicate store {st.uid} expected 2 inner <line> elements")
+                m_x1 = re.search(r'x1="([^"]+)"', lines[0])
+                self.assertIsNotNone(m_x1)
+                self.assertAlmostEqual(float(m_x1.group(1)), st.left + 10.0, places=1)
+            else:
+                self.assertEqual(len(lines), 1, f"Single store {st.uid} expected 1 inner <line> element")
 
     def test_er_global_aspect_ratio_orthogonal_and_cardinality(self) -> None:
         page = build_er_page(_sample_er_global_rich())
@@ -322,6 +353,7 @@ class TestEdrawRound2Fixes(unittest.TestCase):
             self.assertEqual(page.errors, [], f"Errors in {name}: {page.errors}")
             ET.fromstring(build_svg(page))
             ET.fromstring(build_edx_xml([page]))
+            _assert_strict_monochrome(self, build_svg(page), build_edx_xml([page]), name)
 
     def test_dfd_l2_zero_pierce_and_zero_label_node_overlap(self) -> None:
         # Topology stressing high-fanout process + stacked external stores + bidirectional store (mirrors P2/P4/P5)
@@ -560,13 +592,197 @@ class TestEdrawRound2Fixes(unittest.TestCase):
         self.assertTrue(all(n.is_duplicate for n in s1_nodes))
 
         svg = build_svg(page)
+        edx = build_edx_xml([page])
+        _assert_strict_monochrome(self, svg, edx, "single-vs-dup")
         s10_block = re.search(r'<g data-uid="S10" data-kind="dfd_store">(.*?)</g>', svg, re.S)
         self.assertIsNotNone(s10_block)
-        self.assertNotIn("#FDE68A", s10_block.group(1))
+        self.assertEqual(len(re.findall(r"<line\b[^>]*>", s10_block.group(1))), 1)
         for n in s1_nodes:
             blk = re.search(rf'<g data-uid="{re.escape(n.uid)}" data-kind="dfd_store">(.*?)</g>', svg, re.S)
             self.assertIsNotNone(blk)
-            self.assertIn("#FDE68A", blk.group(1))
+            self.assertEqual(len(re.findall(r"<line\b[^>]*>", blk.group(1))), 2)
+
+    def test_dfd_external_has_top_left_corner_bracket(self) -> None:
+        page = build_dfd_page(_sample_dfd_multi_store())
+        externals = [n for n in page.nodes if n.kind == "dfd_external"]
+        self.assertGreater(len(externals), 0)
+
+        svg = build_svg(page)
+        edx = build_edx_xml([page])
+        _assert_strict_monochrome(self, svg, edx, "DFD-external-bracket")
+
+        # SVG: every dfd_external group has 1 <rect> + 1 outer top-left L-bracket <path>
+        for ext in externals:
+            blk = re.search(rf'<g data-uid="{re.escape(ext.uid)}" data-kind="dfd_external">(.*?)</g>', svg, re.S)
+            self.assertIsNotNone(blk)
+            self.assertEqual(len(re.findall(r"<rect\b[^>]*>", blk.group(1))), 1)
+            paths = re.findall(r'<path\b[^>]*d="([^"]+)"[^>]*stroke="#000000"', blk.group(1))
+            self.assertEqual(len(paths), 1, f"External {ext.uid} missing top-left L-bracket <path>")
+            coords = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", paths[0])]
+            self.assertEqual(len(coords), 6)
+            # (x0, y0) -> (x1, y1) -> (x2, y2): x0 == x1 == left-6, y1 == y2 == top-6
+            self.assertAlmostEqual(coords[0], ext.left - 6.0, places=1)
+            self.assertAlmostEqual(coords[2], ext.left - 6.0, places=1)
+            self.assertAlmostEqual(coords[3], ext.top - 6.0, places=1)
+            self.assertAlmostEqual(coords[5], ext.top - 6.0, places=1)
+            self.assertGreater(coords[1], ext.top)
+            self.assertGreater(coords[4], ext.left)
+            # Stays strictly inside canvas and clear of CPoints (0.28w, 0.38h)
+            self.assertGreaterEqual(coords[2], 0.0)
+            self.assertGreaterEqual(coords[3], 0.0)
+            self.assertLess(coords[1] - ext.top, ext.height * 0.38)
+            self.assertLess(coords[4] - ext.left, ext.width * 0.28)
+
+        # EDX: every External entity shape has 2 geometries (rect + outer top-left L-bracket)
+        root = ET.fromstring(edx)
+        edx_exts = [sh for sh in root.iter("Shape") if sh.attrib.get("NameU") == "External entity"]
+        self.assertEqual(len(edx_exts), len(externals))
+        for sh in edx_exts:
+            geoms = sh.findall("./Geometries/Geometry")
+            self.assertEqual(len(geoms), 2, "EDX External entity must contain rect + top-left L-bracket geometry")
+            bracket = geoms[1]
+            self.assertEqual(bracket.findtext("NoFill"), "TRUE")
+            self.assertEqual(bracket.findtext("NoLine"), "FALSE")
+            self.assertEqual(bracket.findtext("Closed"), "FALSE")
+            mv = bracket.find("MoveTo")
+            lns = bracket.findall("LineTo")
+            self.assertIsNotNone(mv)
+            self.assertEqual(len(lns), 2)
+            self.assertAlmostEqual(float(mv.findtext("X")), -6.0, places=2)
+            self.assertAlmostEqual(float(lns[0].findtext("X")), -6.0, places=2)
+            self.assertAlmostEqual(float(lns[0].findtext("Y")), -6.0, places=2)
+            self.assertAlmostEqual(float(lns[1].findtext("Y")), -6.0, places=2)
+            self.assertGreater(float(mv.findtext("Y")), 0.0)
+            self.assertGreater(float(lns[1].findtext("X")), 0.0)
+            self.assertLessEqual(float(mv.findtext("Y")), 10.0 + 1e-3)
+
+    def test_dfd_external_bracket_clears_left_edge_arrows_on_examples(self) -> None:
+        spec_paths = [
+            *sorted((EDRAW_DIR / "examples").glob("sample_dfd_*.json")),
+            *sorted((ROOT / "scripts" / "qa" / "examples" / "valid_project").glob("dfd_*.json")),
+        ]
+        self.assertGreaterEqual(len(spec_paths), 5)
+        for sp in spec_paths:
+            spec = json.loads(sp.read_text(encoding="utf-8"))
+            # Verify page_name & title do not mix 第一层/第二层/第三层 with 0层/1层/2层
+            pn, tt = spec.get("page_name", ""), spec.get("title", "")
+            if "0层" in pn or "1层" in pn or "2层" in pn:
+                for bad_tok in ("第一层", "第二层", "第三层"):
+                    self.assertNotIn(bad_tok, tt, f"{sp.name} mixes page_name='{pn}' with title='{tt}'")
+
+            page = build_dfd_page(spec)
+            nodes = {n.uid: n for n in page.nodes}
+            for e in page.edges:
+                for uid, pt in ((e.from_uid, e.points[0]), (e.to_uid, e.points[-1])):
+                    n = nodes.get(uid)
+                    if n and n.kind == "dfd_external" and abs(pt[0] - n.left) < 1.0:
+                        leg_y = min(10.0, n.height * 0.16)
+                        bracket_bottom = n.top + leg_y
+                        self.assertGreaterEqual(
+                            pt[1] - bracket_bottom, 5.0,
+                            f"{sp.name} {uid} flow '{e.label}' y={pt[1]:.1f} too close to L-bracket bottom {bracket_bottom:.1f}",
+                        )
+
+    def test_spec_parity_fixes_boundary_straight_underline_dashed_lane_ledger(self) -> None:
+        from model import DiagramPage, EdgeConnector, NodeShape, build_standard_cpoints
+        from svg_writer import _svg_text_lines
+
+        # 1. Long dfd_boundary title in .edx gets back_halo and is not capped at 320.0
+        long_title = "P1 非常长的父处理模块名称用于验证边界标题不会被三百二十像素截断"
+        bnode = NodeShape(
+            uid="P1", edraw_id=10, kind="dfd_boundary", x=400.0, y=220.0,
+            width=700.0, height=360.0, label=long_title, font_size=12.0, bold=True,
+        )
+        # 2. Code-less tfd_ledger has NO extra x=10 bar (distinct from dup dfd_store ||)
+        ledger = NodeShape(
+            uid="L1", edraw_id=11, kind="tfd_ledger", x=200.0, y=160.0,
+            width=120.0, height=52.0, label="台账存档",
+            cpoints=build_standard_cpoints(120.0, 52.0, "tfd_ledger"),
+        )
+        # 3. Default header_width tfd_lane matches between .edx and .svg (min(120, w*0.16))
+        lane = NodeShape(
+            uid="LN1", edraw_id=12, kind="tfd_lane", x=400.0, y=340.0,
+            width=600.0, height=100.0, label="业务科室", header_width=0.0,
+        )
+        # 4. Dashed nodes render stroke-dasharray in SVG across all kinds
+        dashed_nodes = [
+            NodeShape(uid=f"D_{k}", edraw_id=20 + i, kind=k, x=150.0 + i * 80.0, y=500.0,
+                      width=64.0, height=42.0, label=k, dashed=True,
+                      cpoints=build_standard_cpoints(64.0, 42.0, k))
+            for i, k in enumerate(("er_entity", "er_relationship", "tfd_actor", "tfd_action", "tfd_decision", "tfd_document", "tfd_ledger", "tfd_card", "tfd_lane"))
+        ]
+        # 5. PK attribute renders single explicit underline (no text-decoration="underline")
+        pk_attr = NodeShape(
+            uid="A_pk", edraw_id=40, kind="er_attribute", x=200.0, y=260.0,
+            width=96.0, height=42.0, label="会员编号", underline=True,
+            cpoints=build_standard_cpoints(96.0, 42.0, "er_attribute"),
+        )
+        # 6. Straight connector in .edx respects label_pos/begin_label_pos/end_label_pos
+        straight_edge = EdgeConnector(
+            edraw_id=50, from_uid="L1", to_uid="A_pk", from_shape_id=11, to_shape_id=40,
+            from_cp_id=3, to_cp_id=1, points=[(200.0, 186.0), (200.0, 239.0)],
+            style="straight", label="关联标签说明文字", begin_label="1", end_label="n",
+            label_pos=(230.0, 212.5), begin_label_pos=(218.0, 195.0), end_label_pos=(222.0, 230.0),
+        )
+        page = DiagramPage(
+            name="parity", title="parity", width=1188.0, height=840.0,
+            nodes=[bnode, ledger, lane, pk_attr, *dashed_nodes],
+            edges=[straight_edge],
+        )
+        svg = build_svg(page)
+        edx = build_edx_xml([page])
+        _assert_strict_monochrome(self, svg, edx, "parity")
+        root = ET.fromstring(edx)
+
+        # Boundary checks
+        sh_b = next(sh for sh in root.iter("Shape") if sh.attrib.get("ID") == "10")
+        b_txt = sh_b.find("./Texts/Text[@ID='1']")
+        self.assertEqual(b_txt.findtext("./TextFormat/TextFormatMask"), "32768")
+        self.assertEqual(b_txt.findtext("./TextFormat/FontBackColor"), "#FFFFFFFF")
+        self.assertGreater(float(b_txt.findtext("./Transform/Width")), 320.0)
+
+        # Code-less ledger checks (2 geoms in edx: fill + U-frame; 0 inner <line> in svg)
+        sh_l = next(sh for sh in root.iter("Shape") if sh.attrib.get("ID") == "11")
+        self.assertEqual(len(sh_l.findall("./Geometries/Geometry")), 2)
+        l_blk = re.search(r'<g data-uid="L1" data-kind="tfd_ledger">(.*?)</g>', svg, re.S)
+        self.assertEqual(re.findall(r"<line\b[^>]*>", l_blk.group(1)), [])
+
+        # Lane default header_width matches (min(120, 600*0.16) == 96.0)
+        sh_ln = next(sh for sh in root.iter("Shape") if sh.attrib.get("ID") == "12")
+        ln_x = float(sh_ln.findall("./Geometries/Geometry")[1].findtext("./MoveTo/X"))
+        self.assertAlmostEqual(ln_x, 96.0, places=2)
+        ln_blk = re.search(r'<g data-uid="LN1" data-kind="tfd_lane">(.*?)</g>', svg, re.S)
+        self.assertIn('width="96"', ln_blk.group(1))
+
+        # Dashed rendering across all kinds in SVG
+        for dn in dashed_nodes:
+            blk = re.search(rf'<g data-uid="{re.escape(dn.uid)}" data-kind="{dn.kind}">(.*?)</g>', svg, re.S)
+            self.assertIsNotNone(blk)
+            self.assertIn('stroke-dasharray="6,4"', blk.group(1), f"{dn.kind} missing stroke-dasharray")
+
+        # Single underline for PK in SVG + anchor="end" check
+        pk_blk = re.search(r'<g data-uid="A_pk" data-kind="er_attribute">(.*?)</g>', svg, re.S)
+        self.assertNotIn('text-decoration="underline"', pk_blk.group(1))
+        self.assertEqual(len(re.findall(r"<line\b[^>]*>", pk_blk.group(1))), 1)
+        end_svg = _svg_text_lines(100.0, 50.0, "主码", font_px=14.0, underline=True, anchor="end")
+        self.assertNotIn('text-decoration="underline"', end_svg)
+        m_ul = re.search(r'<line x1="([^"]+)" y1="[^"]+" x2="([^"]+)"', end_svg)
+        self.assertIsNotNone(m_ul)
+        self.assertAlmostEqual(float(m_ul.group(2)), 100.0, places=1)
+        self.assertLess(float(m_ul.group(1)), 100.0)
+
+        # Straight edge local coordinates in .edx (bx=200, by=186, angle=+90 deg -> (wx-200, wy-186) rotated -90: local_x=wy-186, local_y=-(wx-200))
+        sh_e = next(sh for sh in root.iter("Shape") if sh.attrib.get("ID") == "50")
+        t1 = sh_e.find("./Texts/Text[@ID='1']")
+        t2 = sh_e.find("./Texts/Text[@ID='2']")
+        t3 = sh_e.find("./Texts/Text[@ID='3']")
+        self.assertAlmostEqual(float(t1.findtext("./Transform/GPinX")), 9.0, places=1)
+        self.assertAlmostEqual(float(t1.findtext("./Transform/GPinY")), -18.0, places=1)
+        self.assertAlmostEqual(float(t2.findtext("./Transform/GPinX")), 26.5, places=1)
+        self.assertAlmostEqual(float(t2.findtext("./Transform/GPinY")), -30.0, places=1)
+        self.assertAlmostEqual(float(t3.findtext("./Transform/GPinX")), 44.0, places=1)
+        self.assertAlmostEqual(float(t3.findtext("./Transform/GPinY")), -22.0, places=1)
+        self.assertGreater(float(t2.findtext("./Transform/Width")), 100.0)
 
     def test_dfd_l2_boundary_title_box_not_pierced(self) -> None:
         # Mirror P1/P2 topologies where top-mounted stores sit directly above the parent title bar
