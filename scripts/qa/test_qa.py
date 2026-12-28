@@ -1007,10 +1007,10 @@ class TestCrossArtifactConsistencyT15(unittest.TestCase):
                         "id": f"DI-{next_id}",
                         "name": extra_col,
                         "meaning": f"测试字段{extra_col}",
-                        "relation": "—",
+                        "relation": f"与业务表字段 {extra_col} 对应",
                         "type": "VARCHAR2",
                         "length": 20,
-                        "range": "非空",
+                        "range": "非空，长度1-20字符",
                     })
                     dd_aligned["data_structures"][0]["composition"].append(f"DI-{next_id}")
                     next_id += 1

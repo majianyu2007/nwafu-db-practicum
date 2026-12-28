@@ -49,9 +49,10 @@ TABLE_SPECS: dict[str, tuple[str, re.Pattern[str], tuple[str, ...]]] = {
     ),
 }
 
-# Columns allowed to be blank/dash without raising empty-value errors
+# Columns allowed to be blank/dash without raising empty-value errors.
+# Note: data_items.length is validated conditionally by Oracle data type.
 OPTIONAL_BLANK_COLS: dict[str, set[str]] = {
-    "data_items": {"relation", "length"},
+    "data_items": {"relation"},
     "data_structures": set(),
     "data_flows": set(),
     "processes": set(),
@@ -61,9 +62,57 @@ OPTIONAL_BLANK_COLS: dict[str, set[str]] = {
 # Accepted column-name aliases matching official XLSX headers
 COL_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     "data_items": {
-        "relation": ("relation", "constraints", "约束规则"),
+        "relation": ("relation", "constraints", "constraint", "约束规则"),
     },
 }
+
+# Placeholder tokens treated as empty in required columns
+_PLACEHOLDER_LOWER: frozenset[str] = frozenset({
+    "n/a", "na", "none", "null", "nil", "tbd", "todo", "无", "暂无", "待定", "略", "空",
+})
+_DASH_ONLY_RE = re.compile(r"^[-–—−‐‑―\s]+$")
+
+# Oracle types that REQUIRE explicit length/precision when not embedded as TYPE(n)
+_LENGTH_REQUIRED_TYPES: frozenset[str] = frozenset({
+    "CHAR", "VARCHAR", "VARCHAR2", "NCHAR", "NVARCHAR2",
+    "NUMBER", "NUMERIC", "DECIMAL", "RAW",
+})
+
+# Oracle character types subject to UTF-8 byte-length overflow check
+_CHAR_BYTE_TYPES: frozenset[str] = frozenset({"CHAR", "VARCHAR", "VARCHAR2"})
+
+_INLINE_TYPE_RE = re.compile(
+    r"^\s*([A-Za-z][A-Za-z0-9_ ]*?)\s*\(\s*(\d+)(?:\s*,\s*\d+)?(?:\s+(BYTE|CHAR))?\s*\)\s*$",
+    re.IGNORECASE,
+)
+_LEN_SPEC_RE = re.compile(r"^\s*(\d+)(?:\s+(BYTE|CHAR))?\s*$", re.IGNORECASE)
+
+_QUOTED_LITERAL_RE = re.compile(r"""['"“‘]([^'"”’\r\n]{1,32})['"”’]""")
+_ENUM_MARKER_RE = re.compile(
+    r"(?:取值(?:范围)?|枚举(?:值)?|选项|可选(?:值)?|状态|类型|如|例如|包括|包含|仅限|限定为|限定|分为)"
+    r"\s*[:：=是为]?\s*([^\n。；;!！?？]{1,80})"
+)
+_ENUM_SPLIT_RE = re.compile(r"[、/|｜,，]|或")
+_PROSE_STOP_RE = re.compile(
+    r"(?:大于|小于|等于|不早于|不晚于|不超过|不低于|高于|低于|晚于|早于|"
+    r"范围|区间|格式|正则|位数字|字母|前缀|后缀|编码|组成|规则|默认|"
+    r"非空|唯一|有效|其他|其它|根据|计算|汇总|统计|记录|必须|不得|不能|允许|可选|空值|NULL|"
+    r"YYYY|HH24|MM-DD|MI|SS|^[A-Za-z0-9_]+$)",
+    re.IGNORECASE,
+)
+_PURE_FORMAT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_:.\-\[\]^$+*?\\{}()/]+$")
+
+# Anti-laziness thresholds and generic range vocabulary
+_MIN_ITEMS_FOR_QUALITY_GATE = 15
+_RELATION_SPARSE_THRESHOLD = 0.80
+_GENERIC_RANGE_RATIO_THRESHOLD = 0.50
+_GENERIC_RANGE_TOKENS: frozenset[str] = frozenset({
+    "非空", "非空唯一", "唯一", "有效日期", "有效日期时间", "有效时间",
+    "大于0", "大于等于0", ">0", ">=0", "大于零", "大于等于零",
+    "正整数", "非负整数", "非负数", "正数",
+    "字符串", "文本", "数字", "整数", "日期", "日期时间", "布尔", "布尔值",
+    "无限制", "任意", "任意字符", "不限",
+})
 
 
 @dataclass
@@ -76,14 +125,208 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", "", text or "")
 
 
+def _is_placeholder_str(val: str) -> bool:
+    s = val.strip()
+    if not s:
+        return True
+    if _DASH_ONLY_RE.match(s):
+        return True
+    return s.lower() in _PLACEHOLDER_LOWER
+
+
 def _is_empty_val(val: Any) -> bool:
     if val is None:
         return True
     if isinstance(val, str):
-        return val.strip() == ""
+        return _is_placeholder_str(val)
     if isinstance(val, list):
-        return len(val) == 0
+        return len(val) == 0 or all(_is_empty_val(x) for x in val)
     return False
+
+
+def _parse_oracle_type_length(raw_type: Any, raw_length: Any) -> tuple[str, int | None, str]:
+    """Return (base_type_upper, char_or_byte_limit, semantics) where semantics in {'BYTE', 'CHAR'}."""
+    t_str = str(raw_type or "").strip()
+    m = _INLINE_TYPE_RE.match(t_str)
+    if m:
+        base_type = re.sub(r"\s+", " ", m.group(1).strip().upper())
+        limit = int(m.group(2))
+        sem = (m.group(3) or "BYTE").upper()
+        return base_type, limit, sem
+
+    base_type = re.sub(r"\s+", " ", t_str.upper())
+    if isinstance(raw_length, int) and not isinstance(raw_length, bool):
+        return base_type, raw_length, "BYTE"
+    if isinstance(raw_length, str):
+        lm = _LEN_SPEC_RE.match(raw_length)
+        if lm:
+            return base_type, int(lm.group(1)), (lm.group(2) or "BYTE").upper()
+    return base_type, None, "BYTE"
+
+
+def _has_inline_length(raw_type: Any) -> bool:
+    return "(" in str(raw_type or "")
+
+
+def _extract_enum_literals(row: dict[str, Any]) -> list[str]:
+    """Extract plausible discrete enum/example literals from range/constraints/description."""
+    texts: list[str] = []
+    for key in ("range", "constraints", "constraint", "约束规则"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            texts.append(val.strip())
+        elif isinstance(val, list):
+            texts.extend(str(x).strip() for x in val if isinstance(x, str) and x.strip())
+
+    desc = row.get("description")
+    if isinstance(desc, str) and desc.strip():
+        # From prose description, only extract explicitly quoted literals to avoid false positives.
+        for qm in _QUOTED_LITERAL_RE.finditer(desc):
+            cand = qm.group(1).strip()
+            if cand and not _PROSE_STOP_RE.search(cand) and re.search(r"[\u4e00-\u9fff]", cand):
+                texts.append(f"'{cand}'")
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        t = tok.strip().strip("'\"“”‘’()（）")
+        if not t or t in seen or len(t) > 16:
+            return
+        if _is_placeholder_str(t):
+            return
+        if re.search(r"[\s。；;!！?？=<>]", t):
+            return
+        # Skip pure ASCII format/regex descriptors (e.g. HH24:MI, YYYY-MM-DD, SUP00001)
+        if _PURE_FORMAT_TOKEN_RE.match(t) and not re.search(r"[\u4e00-\u9fff]", t):
+            return
+        # Only inspect non-ASCII (CJK) literals or explicitly quoted items; handled by callers
+        if _PROSE_STOP_RE.search(t):
+            return
+        seen.add(t)
+        candidates.append(t)
+
+    for text in texts:
+        # 1. Explicitly quoted literals (highest confidence)
+        quoted_hits = [m.group(1).strip() for m in _QUOTED_LITERAL_RE.finditer(text)]
+        for q in quoted_hits:
+            if q and not _PROSE_STOP_RE.search(q) and not _PURE_FORMAT_TOKEN_RE.match(q):
+                _add(q)
+
+        # 2. Marker-introduced lists (e.g., "取值：待处理、维修中、已完成")
+        for mm in _ENUM_MARKER_RE.finditer(text):
+            seg = mm.group(1).strip()
+            parts = [p.strip() for p in _ENUM_SPLIT_RE.split(seg) if p.strip()]
+            if len(parts) >= 2:
+                for p in parts:
+                    if re.search(r"[\u4e00-\u9fff]", p) and len(p) <= 10:
+                        _add(p)
+
+        # 3. Direct short enum expression covering the entire field
+        #    (e.g., "男或女", "团课、私教课", "会员签到、访客体验", "正常、故障、维修中、报废")
+        stripped = text.strip().rstrip("。；;.")
+        if not any(ch in stripped for ch in "。；;"):
+            parts = [p.strip() for p in _ENUM_SPLIT_RE.split(stripped) if p.strip()]
+            if len(parts) >= 2 and all(len(p) <= 12 for p in parts):
+                for p in parts:
+                    # Must contain CJK and must not look like a generic rule/comparison phrase
+                    if re.search(r"[\u4e00-\u9fff]", p) and not _PROSE_STOP_RE.search(p):
+                        _add(p)
+
+    return candidates
+
+
+def _check_oracle_byte_overflow(data_items: dict[str, dict[str, Any]], issues: list[Issue]) -> None:
+    """DD-BYTE-OVERFLOW: detect CHAR/VARCHAR2 UTF-8 byte-length overflow under Oracle 19c default BYTE semantics."""
+    for did, row in data_items.items():
+        base_type, limit, sem = _parse_oracle_type_length(row.get("type"), row.get("length"))
+        if base_type not in _CHAR_BYTE_TYPES or limit is None or limit <= 0:
+            continue
+        literals = _extract_enum_literals(row)
+        if not literals:
+            continue
+        overflows: list[str] = []
+        for lit in literals:
+            if sem == "CHAR":
+                size = len(lit)
+                unit = "字符"
+            else:
+                size = len(lit.encode("utf-8"))
+                unit = "B"
+            if size > limit:
+                overflows.append(f"'{lit}'({size}{unit})")
+        if overflows:
+            dname = str(row.get("name", "")).strip()
+            label = f"{did} ({dname})" if dname else did
+            sem_note = "CHAR 语义" if sem == "CHAR" else "Oracle 默认 BYTE 语义，UTF-8 中文 3B/字"
+            issues.append(
+                Issue(
+                    "error",
+                    "DD-BYTE-OVERFLOW",
+                    f"data_items {label} type {base_type}({limit}{' CHAR' if sem == 'CHAR' else ''}) cannot hold literal(s) {', '.join(overflows)} ({sem_note})",
+                    did,
+                )
+            )
+
+
+def _check_data_item_quality_gates(data_items: dict[str, dict[str, Any]], issues: list[Issue]) -> None:
+    """Anti-laziness gates for data_items relation completeness and generic range wording."""
+    total = len(data_items)
+    if total < _MIN_ITEMS_FOR_QUALITY_GATE:
+        return
+
+    # 1. Relation completeness gate
+    blank_rel_ids: list[str] = []
+    for did, row in data_items.items():
+        rel_val = None
+        for alias in ("relation", "constraints", "constraint", "约束规则"):
+            if alias in row and not _is_empty_val(row[alias]):
+                rel_val = row[alias]
+                break
+        if rel_val is None:
+            blank_rel_ids.append(did)
+
+    blank_ratio = len(blank_rel_ids) / total
+    if len(blank_rel_ids) == total:
+        issues.append(
+            Issue(
+                "error",
+                "DD-RELATION-ALL-EMPTY",
+                f"All {total}/{total} data_items have empty/placeholder 'relation' ('—' or blank); document real derivation/FK/business relationships",
+                "data_items",
+            )
+        )
+    elif blank_ratio > _RELATION_SPARSE_THRESHOLD:
+        issues.append(
+            Issue(
+                "warning",
+                "DD-RELATION-SPARSE",
+                f"{len(blank_rel_ids)}/{total} ({blank_ratio:.0%}) data_items have empty/placeholder 'relation' (threshold: <={_RELATION_SPARSE_THRESHOLD:.0%})",
+                "data_items",
+            )
+        )
+
+    # 2. Generic/templated range gate
+    generic_items: list[tuple[str, str]] = []
+    for did, row in data_items.items():
+        raw_rng = row.get("range")
+        if not isinstance(raw_rng, str):
+            continue
+        norm_rng = re.sub(r"[\s,，。；;]+", "", raw_rng)
+        if norm_rng in _GENERIC_RANGE_TOKENS:
+            generic_items.append((did, raw_rng.strip()))
+
+    generic_ratio = len(generic_items) / total
+    if generic_ratio >= _GENERIC_RANGE_RATIO_THRESHOLD:
+        sample = ", ".join(f"{did}:{val}" for did, val in generic_items[:6])
+        issues.append(
+            Issue(
+                "warning",
+                "DD-RANGE-GENERIC",
+                f"{len(generic_items)}/{total} ({generic_ratio:.0%}) data_items use generic/templated 'range' values (e.g. {sample}); add encoding rules, formats, defaults, or concrete bounds",
+                "data_items",
+            )
+        )
 
 
 def _detect_ds_cycles(ds_map: dict[str, list[str]], ds_by_name: dict[str, str], issues: list[Issue]) -> None:
@@ -305,9 +548,20 @@ def check_dd(dd_path: Path, dfd: DfdSummary | None = None) -> DdSummary:
                     summary.issues.append(
                         Issue("error", "DD-COL-MISSING", f"{key} entry '{rid}' missing required column '{col}'", rid)
                     )
+                elif key == "data_items" and col == "length":
+                    base_type, _, _ = _parse_oracle_type_length(row.get("type"), row.get(matched_col))
+                    if base_type in _LENGTH_REQUIRED_TYPES and not _has_inline_length(row.get("type")) and _is_empty_val(row[matched_col]):
+                        summary.issues.append(
+                            Issue(
+                                "error",
+                                "DD-COL-EMPTY",
+                                f"{key} entry '{rid}' type '{row.get('type')}' requires non-empty '{matched_col}'",
+                                rid,
+                            )
+                        )
                 elif col not in opt_blank and _is_empty_val(row[matched_col]):
                     summary.issues.append(
-                        Issue("error", "DD-COL-EMPTY", f"{key} entry '{rid}' has empty value for required column '{matched_col}'", rid)
+                        Issue("error", "DD-COL-EMPTY", f"{key} entry '{rid}' has empty/placeholder value for required column '{matched_col}'", rid)
                     )
                 elif col in ("description", "logic", "meaning") and isinstance(row[matched_col], str):
                     txt_val = row[matched_col].rstrip()
@@ -404,7 +658,9 @@ def check_dd(dd_path: Path, dfd: DfdSummary | None = None) -> DdSummary:
                     )
                 )
 
-    # 3b. DD internal quality & bidirectional consistency checks
+    # 3b. DD internal quality, Oracle UTF-8 byte-overflow & bidirectional consistency checks
+    _check_oracle_byte_overflow(tables["data_items"], summary.issues)
+    _check_data_item_quality_gates(tables["data_items"], summary.issues)
     _check_flow_gaps(dd_flow_ids, summary.issues)
     _check_orphan_data_items(
         tables["data_items"],

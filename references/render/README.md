@@ -17,8 +17,8 @@ python3 scripts/render/render_tables.py --dd dd.json --format xlsx --out-dir out
 # 全部输出（Typst + MD + XLSX）
 python3 scripts/render/render_tables.py --dd dd.json --relations relations.json --format all --out-dir out/all/
 
-# DD 组成列展开编号名称
-python3 scripts/render/render_tables.py --dd dd.json --format md --expand-refs --out-dir out/md/
+# DD 组成列默认已展开编号名称；如需仅保留裸 ID 可传 --no-expand-refs
+python3 scripts/render/render_tables.py --dd dd.json --format md --no-expand-refs --out-dir out/md/
 
 # 单元测试
 python3 scripts/render/test_render.py
@@ -34,7 +34,7 @@ python3 scripts/render/test_render.py
 | `--out-dir <dir>` | 是 | — | 输出目录（自动创建） |
 | `--standalone-typst` | 否 | `false` | 输出可单独 `typst compile` 的 `.typ`；默认输出供 `#include` 的片段 |
 | `--platform macos\|windows\|linux\|source-han` | 否 | `macos` | 仅 `--standalone-typst` 默认字体预设 |
-| `--expand-refs` | 否 | `false` | 把 `DI-1` 展开为 `DI-1（SupNo）` |
+| `--expand-refs` / `--no-expand-refs` | 否 | `true` | 默认把 `DI-1` 展开为 `DI-1（SupNo）`，避免 Excel/MD/Typst 出现难以直读的裸编号串；显式传 `--no-expand-refs` 可关闭 |
 
 ## 3. 输出文件
 
@@ -45,7 +45,8 @@ python3 scripts/render/test_render.py
 | `--relations` | `schema_tables.typ` / `schema_tables.md` | 关系模式概览（PK 下划线、FK 上标）、逐表物理结构表、FD 与 3NF 判定汇总 |
 
 ### `dd.json` 字段映射（`与其它数据项关系` 与约束信息）
-- **Excel / Typst / Markdown 三端一致（`数据项` 第 4 列 `与其它数据项关系`）**：统一使用官方 7 列表头（`数据项编号 | 数据项名 | 数据项含义 | 与其它数据项关系 | 类型 | 长度 | 取值范围`），按顺序读取 `relation` 以及显式约束字段 `约束规则` / `constraints` / `constraint`（支持字符串或数组）和布尔标志（`primary_key` → `主键`、`nullable: false` → `非空`、`unique` → `唯一`）；两者并存时以 `；` 分隔，显式约束去重后以 `、` 连接，避免跨格式丢失约束信息。
+- **Excel / Typst / Markdown 三端一致（`数据项` 第 4 列 `与其它数据项关系`）**：统一使用官方 7 列表头（`数据项编号 | 数据项名 | 数据项含义 | 与其它数据项关系 | 类型 | 长度 | 取值范围`），按顺序读取 `relation` 以及显式约束字段 `约束规则` / `constraints` / `constraint`（均支持字符串或字符串数组，与 `schemas/dd.schema.json` 一致）和布尔标志（`primary_key` → `主键`、`nullable: false` → `非空`、`unique` → `唯一`）；两者并存时以 `；` 分隔，显式约束去重后以 `、` 连接，避免跨格式丢失约束信息。
+- **默认展开引用（`expand_refs=True`）**：`render_dd_xlsx()` / `render_dd_markdown()` / `render_dd_typst()` 及 CLI 默认展开 `数据结构`、`数据流`、`数据存储`、`数据处理` 中的 `DI`/`DS`/`F`/`P`/`S` 编号为 `ID（名称）`，让表格可脱离 JSON 源直接审阅。
 
 ### Typst 排版与防重叠策略
 - 默认片段内部函数前缀为 `_ssot-`，可直接 `#include`：

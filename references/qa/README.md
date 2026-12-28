@@ -39,7 +39,15 @@ python3 scripts/qa/test_qa.py
 4. `processes`（`Pn.m`，**仅叶子**）：`id`, `name`, `description`, `inputs`, `logic`, `outputs`, `frequency`
 5. `data_stores`（`Sn`）：`id`, `name`, `description`, `composition`, `related_processes`
 
-带 `*` 允许空串或 `"—"`。校验 `DI`/`DS` 引用与无环（`DD-DS-CYCLE`）、禁止截断省略号（`DD-TRUNCATED`：`description`/`logic`/`meaning` 不得含 `…` 或末尾 `...`），以及与 DFD 的 `Fn`/`Sn`/叶子 `Pn.m`（禁非叶子 `X-DFD-DD-PROC-NONLEAF`）和输入输出流集合双向一致。
+带 `*` 的 `relation` 允许单行留空（但禁止大面积敷衍，见下方质量门禁）；**其余必填列（含 `range`/`volume`/`peak_volume`/`description`/`logic`/`meaning`）填 `"—"`、`"-"`、`"N/A"`、`"无"` 等占位符均判为 `DD-COL-EMPTY` 错误**。`length` 按 Oracle 类型条件必填：`DATE`/`TIMESTAMP`/`CLOB`/`BLOB` 等可留空或 `"—"`，而 `CHAR`/`VARCHAR2`/`NUMBER` 等未内联 `(n)` 时必须填写有效长度/精度。
+
+**新增质量与 Oracle 19c 字节长度校验**：
+- `DD-BYTE-OVERFLOW`（error）：解析 `CHAR(n)` / `VARCHAR2(n)`（默认 `BYTE` 语义下 UTF-8 中文占 **3 字节/字**；显式 `CHAR` 语义按字符数计算），若 `range`/`constraints`/`description` 中的枚举或示例字面量超出字节/字符上限则报错（例如 `CHAR(1)` 存 `'男'` 3B、`VARCHAR2(8)` 存 `'私教课'` 9B 或 `'会员签到'` 12B）。
+- `DD-RELATION-ALL-EMPTY`（error）/ `DD-RELATION-SPARSE`（warning）：当 `data_items >= 15` 且 `relation`（含约束别名）100% 为空/`—` 时报错，空白率 `> 80%` 时告警。
+- `DD-RANGE-GENERIC`（warning）：当 `data_items >= 15` 且 `>= 50%` 的 `range` 仅填“非空”“非空唯一”“有效日期”“大于等于0”等模板空话时告警，督促补充编码规则、格式、默认值或上下界。
+- `.xlsx` 完整性校验（`scripts/core/integrity.py`）：除 ZIP 结构检查外，解析 `xl/workbook.xml` 与各工作表 XML，校验 DD 工作簿包含 5 个预期页签、无空表/仅表头表或全破折号占位数据行。
+
+同时校验 `DI`/`DS` 引用与无环（`DD-DS-CYCLE`）、禁止截断省略号（`DD-TRUNCATED`：`description`/`logic`/`meaning` 不得含 `…` 或末尾 `...`），以及与 DFD 的 `Fn`/`Sn`/叶子 `Pn.m`（禁非叶子 `X-DFD-DD-PROC-NONLEAF`）和输入输出流集合双向一致。
 
 ### 2.3 E-R → 关系模式与 3NF
 - 全局 E-R 须连通：`ER-ISOLATED-ENTITY`（warning：零联系的孤立实体）、`ER-DISCONNECTED-COMP`（warning：存在多个不连通分量）。
@@ -57,7 +65,7 @@ python3 scripts/qa/test_qa.py
 ```text
 dfd_*.json     : externals*[id,name], processes*[id,name], flows*[id,from,to,label] | stores[id,name,inside_boundary], boundary({id,label}|str), pages([...])
 er_global.json : entities*[id,name], relationships*[id,name,ends[{entity,card}]] | show_attributes, pages([...])
-dd.json        : data_items*[id,name,meaning,type,range | relation/constraints/约束规则, length]
+dd.json        : data_items*[id,name,meaning,type,range | relation, constraints/constraint/约束规则(str|list[str]), primary_key, nullable, unique, length]
                  data_structures*[id,name,meaning,composition(list)]
                  data_flows*[id,name,description,source,target,composition(list),volume,peak_volume]
                  processes*[id(叶子),name,description,inputs(list),logic,outputs(list),frequency]

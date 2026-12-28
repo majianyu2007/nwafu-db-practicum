@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections.abc import Mapping
@@ -92,6 +94,156 @@ def verify_zip_integrity(path: Path) -> str | None:
                 return f"Corrupt ZIP member '{bad_member}' (CRC mismatch)"
     except (zipfile.BadZipFile, OSError, zlib.error, ValueError) as exc:
         return f"ZIP integrity check failed: {exc}"
+    return None
+
+
+_XLSX_PLACEHOLDER_RE = re.compile(r"^[-–—−\s]+$")
+_DD_EXPECTED_SHEETS: tuple[str, ...] = ("数据项", "数据结构", "数据流", "数据存储", "数据处理")
+_DD_XLSX_FILENAMES: frozenset[str] = frozenset({"数据字典.xlsx", "dd_tables.xlsx"})
+
+
+def _xml_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _load_xlsx_shared_strings(zf: zipfile.ZipFile) -> list[str]:
+    if "xl/sharedStrings.xml" not in zf.namelist():
+        return []
+    try:
+        root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+    except (ET.ParseError, KeyError):
+        return []
+    strings: list[str] = []
+    for si in root:
+        if _xml_local_name(si.tag) != "si":
+            continue
+        texts = [elem.text or "" for elem in si.iter() if _xml_local_name(elem.tag) == "t"]
+        strings.append("".join(texts))
+    return strings
+
+
+def _extract_xlsx_cell_text(cell: ET.Element, shared_strings: list[str]) -> str:
+    ctype = cell.attrib.get("t", "")
+    if ctype == "inlineStr":
+        return "".join(elem.text or "" for elem in cell.iter() if _xml_local_name(elem.tag) == "t")
+    if ctype == "s":
+        for child in cell:
+            if _xml_local_name(child.tag) == "v" and child.text is not None:
+                raw = child.text.strip()
+                if raw.isdigit():
+                    idx = int(raw)
+                    if 0 <= idx < len(shared_strings):
+                        return shared_strings[idx]
+                return raw
+        return ""
+    for child in cell:
+        ln = _xml_local_name(child.tag)
+        if ln in ("v", "f") and child.text is not None:
+            return child.text
+    return ""
+
+
+def _resolve_xlsx_sheets(zf: zipfile.ZipFile) -> tuple[list[tuple[str, str]], str | None]:
+    names = set(zf.namelist())
+    if "xl/workbook.xml" not in names:
+        return [], "XLSX missing required xl/workbook.xml"
+    try:
+        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+    except ET.ParseError as exc:
+        return [], f"XLSX xl/workbook.xml is malformed XML: {exc}"
+
+    rels_map: dict[str, str] = {}
+    if "xl/_rels/workbook.xml.rels" in names:
+        try:
+            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rels_root:
+                if _xml_local_name(rel.tag) != "Relationship":
+                    continue
+                rid = rel.attrib.get("Id", "")
+                target = rel.attrib.get("Target", "").lstrip("/")
+                if rid and target:
+                    rels_map[rid] = target if target.startswith("xl/") else f"xl/{target}"
+        except ET.ParseError as exc:
+            return [], f"XLSX xl/_rels/workbook.xml.rels is malformed XML: {exc}"
+
+    sheets: list[tuple[str, str]] = []
+    sheet_idx = 0
+    for elem in wb_root.iter():
+        if _xml_local_name(elem.tag) != "sheet":
+            continue
+        sheet_idx += 1
+        sname = elem.attrib.get("name", f"Sheet{sheet_idx}")
+        rid = ""
+        for k, v in elem.attrib.items():
+            if _xml_local_name(k) == "id":
+                rid = v
+                break
+        target = rels_map.get(rid, f"xl/worksheets/sheet{sheet_idx}.xml")
+        sheets.append((sname, target))
+
+    if not sheets:
+        ws_files = sorted(n for n in names if n.startswith("xl/worksheets/") and n.endswith(".xml"))
+        if not ws_files:
+            return [], "XLSX workbook contains no worksheets"
+        sheets = [(Path(wf).stem, wf) for wf in ws_files]
+    return sheets, None
+
+
+def verify_xlsx_content_integrity(path: Path) -> str | None:
+    """Verify `.xlsx` has valid non-empty worksheets with >= 1 substantive data row beyond the header.
+
+    Returns None when valid, or an error description when invalid/empty/header-only.
+    """
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            names = set(zf.namelist())
+            sheets, err = _resolve_xlsx_sheets(zf)
+            if err is not None:
+                return err
+
+            if path.name in _DD_XLSX_FILENAMES:
+                actual_names = {s for s, _ in sheets}
+                missing = [s for s in _DD_EXPECTED_SHEETS if s not in actual_names]
+                if missing:
+                    return f"DD XLSX missing expected worksheet(s): {', '.join(missing)}"
+
+            shared_strings = _load_xlsx_shared_strings(zf)
+            for sname, target in sheets:
+                if target not in names:
+                    return f"XLSX worksheet '{sname}' target '{target}' not found in archive"
+                try:
+                    ws_root = ET.fromstring(zf.read(target))
+                except ET.ParseError as exc:
+                    return f"XLSX worksheet '{sname}' ({target}) is malformed XML: {exc}"
+
+                non_empty_rows: list[list[str]] = []
+                for row_elem in ws_root.iter():
+                    if _xml_local_name(row_elem.tag) != "row":
+                        continue
+                    vals = [
+                        _extract_xlsx_cell_text(c, shared_strings).strip()
+                        for c in row_elem
+                        if _xml_local_name(c.tag) == "c"
+                    ]
+                    if any(v for v in vals):
+                        non_empty_rows.append(vals)
+
+                if not non_empty_rows:
+                    return f"XLSX worksheet '{sname}' is completely empty"
+                if len(non_empty_rows) < 2:
+                    return f"XLSX worksheet '{sname}' has header only (0 data rows)"
+
+                # Reject worksheets where every data row consists solely of blank/dash placeholders
+                data_rows = non_empty_rows[1:]
+                has_substantive_cell = any(
+                    v and not _XLSX_PLACEHOLDER_RE.match(v)
+                    for r in data_rows
+                    for v in r
+                )
+                if not has_substantive_cell:
+                    return f"XLSX worksheet '{sname}' contains only placeholder dashes in data rows"
+    except (zipfile.BadZipFile, OSError, zlib.error, ValueError) as exc:
+        return f"XLSX content integrity check failed: {exc}"
     return None
 
 
@@ -304,6 +456,13 @@ def check_artifact_integrity(
                 issues.append(issue)
                 statuses.append(issue.status)
                 continue
+            if fp.suffix.lower() == ".xlsx":
+                xlsx_err = verify_xlsx_content_integrity(fp)
+                if xlsx_err is not None:
+                    issue = IntegrityIssue(Status.CORRUPT, "ARTIFACT-BAD-XLSX", rel_path, xlsx_err)
+                    issues.append(issue)
+                    statuses.append(issue.status)
+                    continue
 
         expected_sha = entry.get("sha256")
         if isinstance(expected_sha, str) and expected_sha.strip():

@@ -426,6 +426,36 @@ class TestWorkspace(unittest.TestCase):
                 self.assertTrue(True)
 
 
+def _create_minimal_dd_xlsx(path: Path) -> Path:
+    """Create a valid minimal 5-sheet OOXML DD workbook with header + 1 data row per sheet."""
+    import sys
+
+    render_dir = str(Path(__file__).resolve().parent.parent / "scripts" / "render")
+    if render_dir not in sys.path:
+        sys.path.insert(0, render_dir)
+    from render_tables import render_dd_xlsx
+
+    sample_dd = {
+        "data_items": [
+            {"id": "DI-1", "name": "Id", "meaning": "编号", "relation": "主键", "type": "VARCHAR2", "length": 10, "range": "非空唯一"},
+        ],
+        "data_structures": [
+            {"id": "DS-1", "name": "Rec", "meaning": "记录", "composition": ["DI-1"]},
+        ],
+        "data_flows": [
+            {"id": "F1", "name": "输入", "description": "输入流", "source": "E1", "target": "P1.1", "composition": ["DS-1"], "volume": "10次/月", "peak_volume": "20次/月"},
+        ],
+        "processes": [
+            {"id": "P1.1", "name": "处理", "description": "基本处理", "inputs": ["F1"], "logic": "写入", "outputs": ["F1"], "frequency": "10次/月"},
+        ],
+        "data_stores": [
+            {"id": "S1", "name": "存储", "description": "数据存储", "composition": ["DS-1"], "related_processes": ["P1.1"]},
+        ],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return render_dd_xlsx(sample_dd, path)
+
+
 class TestManifestAndIntegrity(unittest.TestCase):
     def _build_full_release_ws(self, ws: Path) -> tuple[Path, dict]:
         deliv = ws / "交付成品"
@@ -434,7 +464,7 @@ class TestManifestAndIntegrity(unittest.TestCase):
         src.write_text('{"items": []}\n', encoding="utf-8")
 
         xlsx_path = deliv / "01-需求分析" / "数据字典.xlsx"
-        _create_valid_zip(xlsx_path, "xl/workbook.xml", b"<workbook/>")
+        _create_minimal_dd_xlsx(xlsx_path)
         (deliv / "02-概念设计").mkdir(parents=True, exist_ok=True)
         (deliv / "02-概念设计" / "er.svg").write_text("<svg/>", encoding="utf-8")
         (deliv / "03-Oracle实施").mkdir(parents=True, exist_ok=True)

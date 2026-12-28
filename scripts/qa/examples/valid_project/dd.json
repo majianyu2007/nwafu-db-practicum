@@ -1,16 +1,16 @@
 {
   "data_items": [
     {"id": "DI-1", "name": "SupNo", "meaning": "供应商编号", "relation": "—", "type": "VARCHAR2", "length": 8, "range": "非空唯一"},
-    {"id": "DI-2", "name": "SupName", "meaning": "供应商名称", "relation": "—", "type": "VARCHAR2", "length": 60, "range": "非空"},
-    {"id": "DI-3", "name": "ToyNo", "meaning": "玩具编号", "relation": "—", "type": "VARCHAR2", "length": 10, "range": "非空唯一"},
-    {"id": "DI-4", "name": "ToyName", "meaning": "玩具名称", "relation": "—", "type": "VARCHAR2", "length": 60, "range": "非空"},
-    {"id": "DI-5", "name": "Qty", "meaning": "数量", "relation": "—", "type": "NUMBER", "length": 10, "range": ">=0"},
-    {"id": "DI-6", "name": "UnitPrice", "meaning": "单价", "relation": "—", "type": "NUMBER", "length": "10,2", "range": ">0"},
-    {"id": "DI-7", "name": "Amount", "meaning": "金额", "relation": "Qty*UnitPrice", "type": "NUMBER", "length": "12,2", "range": ">=0"},
-    {"id": "DI-8", "name": "OrderNo", "meaning": "单据编号", "relation": "—", "type": "VARCHAR2", "length": 16, "range": "非空唯一"},
-    {"id": "DI-9", "name": "BizDate", "meaning": "业务日期", "relation": "—", "type": "DATE", "length": "", "range": "有效日期"},
-    {"id": "DI-10", "name": "CustNo", "meaning": "顾客编号", "relation": "—", "type": "VARCHAR2", "length": 10, "range": "非空唯一"},
-    {"id": "DI-11", "name": "Reason", "meaning": "报损或调整原因", "relation": "—", "type": "VARCHAR2", "length": 100, "range": "非空"}
+    {"id": "DI-2", "name": "SupName", "meaning": "供应商名称", "relation": "依赖 SupNo 确定", "type": "VARCHAR2", "length": 60, "range": "非空，2-30个汉字或字符"},
+    {"id": "DI-3", "name": "ToyNo", "meaning": "玩具编号", "relation": "主键；供库存、采购、报损、销售引用", "type": "VARCHAR2", "length": 10, "range": "非空唯一，格式 TOY+6位数字"},
+    {"id": "DI-4", "name": "ToyName", "meaning": "玩具名称", "relation": "依赖 ToyNo 确定", "type": "VARCHAR2", "length": 60, "range": "非空，1-30个汉字或字符"},
+    {"id": "DI-5", "name": "Qty", "meaning": "数量", "relation": "参与 Amount = Qty*UnitPrice 计算", "type": "NUMBER", "length": 10, "range": "非负整数，>=0"},
+    {"id": "DI-6", "name": "UnitPrice", "meaning": "单价", "relation": "参与 Amount = Qty*UnitPrice 计算", "type": "NUMBER", "length": "10,2", "range": "大于0，单位元，保留2位小数"},
+    {"id": "DI-7", "name": "Amount", "meaning": "金额", "relation": "Qty*UnitPrice", "type": "NUMBER", "length": "12,2", "range": "大于等于0，单位元，保留2位小数"},
+    {"id": "DI-8", "name": "OrderNo", "meaning": "单据编号", "relation": "主键；标识采购、报损与销售单据", "type": "VARCHAR2", "length": 16, "range": "非空唯一，前缀+YYYYMMDD+流水号"},
+    {"id": "DI-9", "name": "BizDate", "meaning": "业务日期", "relation": "依赖 OrderNo 确定，用于月度核对", "type": "DATE", "length": "", "range": "有效日期，格式 YYYY-MM-DD"},
+    {"id": "DI-10", "name": "CustNo", "meaning": "顾客编号", "relation": "主键；供销售小票与销售记录引用", "type": "VARCHAR2", "length": 10, "range": "非空唯一，格式 CUS+6位数字"},
+    {"id": "DI-11", "name": "Reason", "meaning": "报损或调整原因", "relation": "仅盘点修正与报损单据必填", "type": "VARCHAR2", "length": 100, "range": "非空，如：破损、受潮、盘盈、盘亏"}
   ],
   "data_structures": [
     {"id": "DS-1", "name": "SupplierInfo", "meaning": "供应商基础信息", "composition": ["DI-1", "DI-2"]},

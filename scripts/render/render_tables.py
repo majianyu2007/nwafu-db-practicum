@@ -275,7 +275,7 @@ def _make_typst_label(prefix: str, name: str) -> str:
 
 
 def _build_dd_ref_index(dd: dict[str, Any] | None) -> dict[str, str]:
-    """Map DI/DS/F/P/S IDs to their display names for optional `--expand-refs`."""
+    """Map DI/DS/F/P/S IDs to their display names for `--expand-refs` (enabled by default)."""
     idx: dict[str, str] = {}
     if not dd:
         return idx
@@ -572,7 +572,7 @@ def _dd_cell_value(
     return _clean_text(val)
 
 
-def render_dd_markdown(dd: dict[str, Any], *, expand_refs: bool = False) -> str:
+def render_dd_markdown(dd: dict[str, Any], *, expand_refs: bool = True) -> str:
     ref_index = _build_dd_ref_index(dd)
     parts = [
         "# 数据字典（五张官方标准二维表）",
@@ -608,7 +608,7 @@ def render_dd_typst(
     *,
     standalone: bool = False,
     platform: str = "macos",
-    expand_refs: bool = False,
+    expand_refs: bool = True,
 ) -> str:
     ref_index = _build_dd_ref_index(dd)
     chunks: list[str] = []
@@ -728,24 +728,6 @@ def _display_width(text: str) -> float:
         else:
             width += 1.0
     return width
-
-
-def _resolve_di_constraints(row: dict[str, Any]) -> str:
-    """Build the official `约束规则` column value from optional DD fields gracefully."""
-    tokens: list[str] = _collect_explicit_di_constraints(row)
-
-    rel = _clean_text(row.get("relation"), empty="")
-    if rel and rel not in ("—", "-"):
-        tokens.append(f"关系：{rel}")
-
-    if not tokens:
-        rng = _clean_text(row.get("range"), empty="")
-        if "非空" in rng:
-            tokens.append("非空")
-        if "唯一" in rng:
-            tokens.append("唯一")
-
-    return "、".join(dict.fromkeys(tokens)) if tokens else "—"
 
 
 def _extract_xlsx_sheet_rows(
@@ -1155,7 +1137,7 @@ def render_dd_xlsx(
     dd: dict[str, Any],
     out_path: Path,
     *,
-    expand_refs: bool = False,
+    expand_refs: bool = True,
 ) -> Path:
     """Write a pure-stdlib 5-sheet OOXML Excel workbook (`dd_tables.xlsx`)."""
     ref_index = _build_dd_ref_index(dd)
@@ -1886,8 +1868,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--expand-refs",
-        action="store_true",
-        help="Append reference names next to DI/DS/F/P/S IDs inside DD composition/flow/process columns.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Append reference names next to DI/DS/F/P/S IDs inside DD composition/flow/process columns (default: enabled; pass --no-expand-refs to disable).",
     )
     args = parser.parse_args(argv)
 

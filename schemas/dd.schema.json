@@ -17,8 +17,27 @@
           "name": { "type": "string", "minLength": 1 },
           "meaning": { "type": "string", "minLength": 1 },
           "relation": { "type": "string" },
-          "constraints": { "type": "string" },
-          "约束规则": { "type": "string" },
+          "constraints": {
+            "oneOf": [
+              { "type": "string" },
+              { "type": "array", "items": { "type": "string" } }
+            ]
+          },
+          "constraint": {
+            "oneOf": [
+              { "type": "string" },
+              { "type": "array", "items": { "type": "string" } }
+            ]
+          },
+          "约束规则": {
+            "oneOf": [
+              { "type": "string" },
+              { "type": "array", "items": { "type": "string" } }
+            ]
+          },
+          "primary_key": { "type": "boolean" },
+          "nullable": { "type": "boolean" },
+          "unique": { "type": "boolean" },
           "type": { "type": "string", "minLength": 1 },
           "length": { "type": ["integer", "string", "null"] },
           "range": { "type": "string", "minLength": 1 }
