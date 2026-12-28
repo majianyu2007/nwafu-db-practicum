@@ -458,7 +458,11 @@ def cmd_tasks(args: argparse.Namespace) -> int:
                 tag = "[DONE]" if p["is_finish"] else "[TODO]"
                 rate = f"{p['job_complete_rate']}%" if p.get("job_complete_rate") is not None else "-"
                 extra = f" | score={p['total_score']}" if p.get("total_score") else ""
-                lines.append(f"      {idx}. {tag} [{p['plan_type_name'] or p['plan_type']}] {p['name']} ({rate}{extra})")
+                ai_uuid = (p.get("ai_publish_uuid") or "").strip()
+                uuid_part = f" | ai_publish_uuid={ai_uuid}" if ai_uuid else ""
+                lines.append(
+                    f"      {idx}. {tag} [{p['plan_type_name'] or p['plan_type']}] {p['name']} ({rate}{extra}{uuid_part})"
+                )
     _emit(payload, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
     return 0
 
@@ -468,7 +472,12 @@ def cmd_ai_practice_info(args: argparse.Namespace) -> int:
     target_url = args.url
     if not target_url:
         if not args.course:
-            raise ChaoxingError("Provide --url <situationalDialogue_url> (from the 任务 tab or browser).")
+            raise ChaoxingError(
+                "Provide --url <situationalDialogue_url> (from the 任务 tab in the browser).\n"
+                "可先运行 `python3 scripts/browser/chaoxing_copilot.py open-module --course <课程> --tab tasks` "
+                "（注意：不是非计分的 `--tab ai-practice`），点开任务后复制地址栏 URL 传给 `--url`。\n"
+                "硬性熔断警告：严禁猜 UUID、严禁 CDP 注入 Cookie、严禁抓前端 JS 逆向！"
+            )
         course = client.resolve_course(args.course)
         ctx = client.get_course_context(course.url)
         summary = client.get_task_engine_summary(ctx)
@@ -485,9 +494,22 @@ def cmd_ai_practice_info(args: argparse.Namespace) -> int:
                 break
         if not target_url:
             names = ", ".join(p["name"] for p in ai_plans) or "(none)"
+            uuids = [
+                (p.get("ai_publish_uuid") or "").strip()
+                for p in ai_plans
+                if (p.get("ai_publish_uuid") or "").strip()
+            ]
+            if uuids:
+                uuid_note = f" (ai_publish_uuid={', '.join(uuids)})"
+            else:
+                uuid_note = " (未开始的任务在首次作答前 API 的 hyper_link 与 ai_publish_uuid 均为空)"
             raise ChaoxingError(
-                f"Found AI实践 plan(s) ({names}) but task API did not expose a direct publishRelationUuid URL. "
-                "Open the task in the managed browser and pass `--url <situationalDialogue_url>`."
+                f"Found AI实践 plan(s) ({names}) but task API did not expose a direct "
+                f"situationalDialogue URL{uuid_note}.\n"
+                "下一步：\n"
+                f"  1. 运行 `python3 scripts/browser/chaoxing_copilot.py open-module --course \"{args.course}\" --tab tasks` 打开任务页（注意：不是非计分的 `--tab ai-practice`）；\n"
+                "  2. 或请用户在浏览器中打开课程「任务」页点击进入 AI 实践情景对话，复制 `situationalDialogue` 完整 URL 传给 `--url <situationalDialogue_url>`。\n"
+                "硬性熔断警告：严禁猜 UUID、严禁 CDP 注入 Cookie、严禁抓前端 JS 逆向！拿不到直链或连续失败 2 次必须立即停手请求用户提供 URL。"
             )
     info = client.get_ai_practice_info(target_url)
     lines = [

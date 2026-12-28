@@ -53,8 +53,8 @@
 ## 4. AI 助教工作台结构
 
 - **入口**：侧栏 `AI助教`（`#nav_120899`）→ `mooc1.chaoxing.com/course-ans/ai/getStuAiWorkBench` → `<iframe id="customCIframe_aiAgent">` → `stuAiWorkBenchAgent`。
-- **内置应用**：若课程无教师自定义智能体，则使用页面下方 `<li class="agentInfo" visiturl="...">` 平台内置应用：
-  - **AI 陪练（`aiPracticeAssistant`）**：`mooc2-ans.chaoxing.com/mooc2-ans/qbank-ai/aiPracticeAssistant`（流式接口 `POST /ai-ans/chatStream` SSE `data:`）。
+- **内置应用（非计分，勿与任务引擎 `situationalDialogue` 混淆）**：若课程无教师自定义智能体，则使用页面下方 `<li class="agentInfo" visiturl="...">` 平台内置应用：
+  - **AI 陪练（`aiPracticeAssistant`，非计分）**：`mooc2-ans.chaoxing.com/mooc2-ans/qbank-ai/aiPracticeAssistant`（流式接口 `POST /ai-ans/chatStream` SSE `data:`）。**仅用于自由练习，不计入 AI 实践 4% 成绩**；计分任务必须从 `open-module --tab tasks` 进入 `situationalDialogue`。
     - 初始屏：`textarea#practiceTextarea` + `span.practiceBtn`（`开始练习`）。
     - 会话屏：UEditor `UE.getEditor('midTextarea')`（iframe `#ueditor_0`）+ `span.enterBtn`（`发送`）；此时 `.practiceBtn` 文案变为 `结束陪练`，自动化须**优先判定 `enterBtn`/`#ueditor_0`**。
     - 消息节点：`.midArea` 下生成题 `.questionWrap.questionDiv`、加载态 `.questionWrap.loadingDiv` / `.aiThinkingWrap`、用户 `.userAnswer`、AI `.aiAnswerWrap` / `.askQuestionWrap`（按计算样式过滤隐藏节点 `.aiScore`/`.answerWrong`）。
@@ -78,7 +78,9 @@
   - 返回 `{"state":"SUCCESS","url":"...?objectId=<objId>","original":"<filename>","fileType":".<ext>","size":<bytes>}` 后插入 `insertCloud.html` 的 `<iframe class="attach-iframe" module="insertAttach" ...>`。
 - **暂存 / 提交**：「暂时保存」为 `a.fl[onclick="saveWork();"]`（`#submitForm.action`，`pyFlag=1`，仅存草稿）；「提交」`a.completeBtn.fl[onclick="submitValidate();"]` 弹窗 `#workpop`（`#popok`），超限弹 `.verify-mask`，**须由本人确认点击**。
 
-### 5.2 AI 实践情景对话（`mooc2-ans-vue/situationalDialogue`）
+### 5.2 AI 实践情景对话（`mooc2-ans-vue/situationalDialogue`，计分 4%）
+- **入口区分与未作答任务现象**：该入口位于课程**任务引擎**（`open-module --tab tasks`），**计入总评 4%**，区别于非计分的 `AI助教 -> AI陪练`（`aiPracticeAssistant`）。首次作答前，`task.chaoxing.com` API 返回的 `hyper_link` 与 `score.aiPublishRelationUuid`（即 `ai_publish_uuid`）**均为空**；仅在产生作答/评分记录后才返回 `ai_publish_uuid`（`cli.py tasks` 人类可读输出在非空时会展示）。
+- **硬性熔断规则**：若 `ai-practice-info` 拿不到直链，或连续失败 **2 次**，必须**立刻停手**，提示运行 `chaoxing_copilot.py open-module --course <课程> --tab tasks` 或请用户在浏览器点开任务并复制 `situationalDialogue` 完整 URL 传给 `--url`。**严禁猜 UUID（如拿 `external_data_id`/`plan_id` 拼接）、严禁 CDP 注入 Cookie、严禁下载或抓取前端 JS 逆向！**
 - **路由**：`/situationalDialogue`（`button.start-button`）→ `/situationalDialogue/chat`。
 - **DOM**：`textarea.input-textarea`（`notAllowPaste=1` 时 Co-Pilot 走 CDP `Input.insertText`）、`button.send-button`、`.message-list .message-row`（`.message-bubble--ai`/`.message-bubble__markdown`、`.message-bubble--user`、`.message-bubble__loading`）；`button.finish-button` **绝不自动点击**。
 - **HTTP 接口（Cookie + `aiEnc`）**：

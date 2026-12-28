@@ -38,13 +38,19 @@ python3 scripts/browser/cdp_client.py stop
 `ai-prefill` 仅写入输入框（兼容 React/Vue `textarea`、`contenteditable` 与 UEditor `midTextarea`），**不点击发送**；用户确认发送后用 `ai-wait-reply` / `ai-read` 读取回复。
 
 ```bash
-python3 scripts/browser/chaoxing_copilot.py open-module --course <classId或班级名> --tab homeworks|chapters|materials|ai|ai-practice|ai-search|ai-read|ai-writing|discussions|exams|activities
+python3 scripts/browser/chaoxing_copilot.py open-module --course <classId或班级名> --tab tasks|homeworks|chapters|materials|ai|ai-practice|ai-search|ai-read|ai-writing|discussions|exams|activities
 python3 scripts/browser/chaoxing_copilot.py ai-open --course <classId或班级名> --surface practice --new-tab
 python3 scripts/browser/chaoxing_copilot.py ai-inspect --match aiPracticeAssistant
 python3 scripts/browser/chaoxing_copilot.py ai-prefill --match aiPracticeAssistant --text "<提示词>" --confirm-draft
 python3 scripts/browser/chaoxing_copilot.py ai-wait-reply --match aiPracticeAssistant --timeout 90 --json
 python3 scripts/browser/chaoxing_copilot.py ai-read --match aiPracticeAssistant --json
 ```
+
+> **⚠️ 两个 AI 入口严禁混淆**：
+> - **`open-module --tab tasks` → `situationalDialogue`（计分 4%）**：课程任务引擎里的「AI实践-情景对话」，计入超星 20% 考核。未开始的任务首次作答前 API 的 `hyper_link` 与 `ai_publish_uuid` 均为空，必须先打开 `--tab tasks` 在页面点击进入后复制地址栏 URL。
+> - **`open-module --tab ai-practice` / `ai-open --surface practice` → `aiPracticeAssistant`（非计分）**：AI助教工作台里的自由陪练工具，**不计入 AI 实践成绩**。
+>
+> **硬性熔断规则**：调用 `ai-practice-info` 拿不到直链，或任意入口连续失败 **2 次**，必须**立刻停手**请求用户在浏览器打开任务页并提供 `situationalDialogue` URL。**严禁猜 UUID、严禁 CDP 注入 Cookie、严禁抓前端 JS 逆向！**
 
 ### 3.2 四级授权模型（浏览器与 HTTP CLI 双端一致）
 - **`READ`**：只读查询与检查（免风险参数）；

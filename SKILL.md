@@ -72,8 +72,14 @@ compatibility: 需要 Python 3.10+（纯标准库即可运行检索、绘图、�
 | 5 分钟答辩 PPT 与审计 | [`references/ppt/README.md`](references/ppt/README.md) | `python3 scripts/ppt/build_pptx.py --spec <deck.json> --out <deck.pptx>` |
 | 安装与环境体检 | [`references/install.md`](references/install.md) | `python3 scripts/doctor.py` |
 
-## 三、关键执行协议
+## 三、三条全局防呆硬红线（不可逾越）
 
-- **超星联网分级**：有 Chromium 内核浏览器时用托管浏览器 + `sync-cookies` / `chaoxing_copilot.py`；无浏览器或受阻时改用 `cli.py import-cookies --cookie-file <path>` 或 `--cookie-stdin`，AI 陪练走文本接力；核心设计与校验工具全离线可用。AI 陪练发言须遵守[学生口吻规范](references/qu-ai-wei/db-practicum-adaptation.md#5-超星-ai-对话学生口吻规范)（纯文本 60–260 字、零 Markdown、两拍自然推进：先接上轮再举具体例子提 1 问，可用 `cli.py dialogue-check-style` 自检）；AI 概念回复一律以本地官方要求与校验结果复核。
+1. **AI 情景对话熔断红线**：严格区分任务引擎 `--tab tasks` 下的计分 **`situationalDialogue`（4%）** 与非计分的 **`--tab ai-practice`（`aiPracticeAssistant`）**。拿不到直链（未开始的任务 API `hyper_link` 与 `ai_publish_uuid` 均为空）或连续失败 **2 次**时，必须**立刻停手**请用户在浏览器打开任务页并复制 URL 传给 `--url`；**严禁猜 UUID、严禁 CDP 强注 Cookie、严禁下载前端 JS 逆向**，且**严禁在已有不一致草稿时盲目提交**。
+2. **数据字典防偷懒与真实验收红线**：禁止批量用 `—` 敷衍 `relation` / `range` 等实质字段；生成 `.xlsx` 后必须**实际抽查每个 Sheet 的真实单元格内容**（严禁只打印 Sheet 名），并核查 **Oracle 19c UTF-8 字节长度**（中文占 3B，如 `男`/`女` 需 ≥ `CHAR(3)`/`VARCHAR2(3)`）与业务公式一致性（避免同一科目既加又减）。
+3. **亿图 / SVG 全页视觉验收红线**：必须渲染并视觉检查**全部页面**（禁止抽检）；视觉模型报错或告警必须修到通过，**严禁拿正则 bbox 脚本掩盖视觉问题**；`.edx` 为**明文 XML**，禁止用 `zipfile` 乱检或把报错强行放行。
+
+## 四、关键执行协议
+
+- **超星联网分级**：有 Chromium 内核浏览器时用托管浏览器 + `sync-cookies` / `chaoxing_copilot.py`（计分情景对话走 `open-module --tab tasks` → `situationalDialogue`，非计分自由陪练才是 `ai-practice` → `aiPracticeAssistant`）；无浏览器或受阻时改用 `cli.py import-cookies --cookie-file <path>` 或 `--cookie-stdin`，AI 对话走文本接力；核心设计与校验工具全离线可用。AI 对话发言须遵守[学生口吻规范](references/qu-ai-wei/db-practicum-adaptation.md#5-超星-ai-对话学生口吻规范)（纯文本 60–260 字、零 Markdown、两拍自然推进：先接上轮再举具体例子提 1 问，可用 `cli.py dialogue-check-style` 自检）；AI 概念回复一律以本地官方要求与校验结果复核。
 - **工作区与交付目录**：项目文件一律写在技能仓库之外，上传或拷入机房时指向自动刷新的 **`交付成品/`**；临时调试、预览截图一律放入 `/tmp/` 或 `.tmp/`。
 - **排版与润色门禁**：教师模板未下发前不臆造封面版式；答辩 PPT 默认由纯标准库 `build_pptx.py` 生成 8–10 页可编辑 `.pptx`（零外部依赖并自动审计）；流水线内用 `qu-ai-wei` **内嵌模式**，严禁改动 SQL/PL-SQL、对象名、E-R 基数、3NF 推导与实测数值。

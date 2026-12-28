@@ -32,11 +32,16 @@ python3 scripts/chaoxing/cli.py homework-detail --course <classId或班级名> -
 python3 scripts/chaoxing/cli.py exams --course <classId或班级名>
 
 # 5. 任务引擎、签到、AI 实践活动与工作台
+#   区分：open-module --tab tasks 打开任务引擎(含计分 4% situationalDialogue)
+#         open-module --tab ai-practice 打开非计分 AI 助教陪练(aiPracticeAssistant)
+python3 scripts/browser/chaoxing_copilot.py open-module --course <classId或班级名> --tab tasks
 python3 scripts/chaoxing/cli.py tasks --course <classId或班级名> [--json]
 python3 scripts/chaoxing/cli.py ai-practice-info --url "<situationalDialogue_url>" [--json]
 python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type sign
 python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type ai
 python3 scripts/chaoxing/cli.py ai-workbench --course <classId或班级名>
+#   硬性熔断规则：未开始任务的 hyper_link 与 ai_publish_uuid 均为空；拿不到直链或连续 2 次失败
+#   必须立刻停手请用户在浏览器点击任务并传 --url。严禁猜 UUID、CDP 注入 Cookie、抓前端 JS 逆向！
 
 # 6. 纯 HTTP AI 实践情景对话 & 未提交作业暂存（发送前建议先 dialogue-check-style 自检；dialogue-send 须 --auto-send --ack-risk；dowork-upload / dowork-save-draft 须 --confirm-draft，绝不代交最终作业）
 python3 scripts/chaoxing/cli.py dialogue-check-style --text "<单轮草稿>" --phase opening|middle|confirm|closing [--strict-style] [--json]

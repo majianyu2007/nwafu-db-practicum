@@ -87,6 +87,7 @@ ALLOWED_MODULES = (
     "homeworks",
     "chapters",
     "materials",
+    "tasks",
     "ai",
     "ai-practice",
     "ai-search",
@@ -601,6 +602,72 @@ def _select_ai_tab(port: int, target_id: str | None = None, match: str | None = 
     return tabs[0]
 
 
+def _resolve_tasks_module_url(
+    client: Any,
+    ctx: dict[str, Any],
+    course_id: str,
+    class_id: str,
+    stu_active_url: str,
+) -> str:
+    """Resolve the course task-engine (`task.chaoxing.com`) URL for `--tab tasks`.
+
+    Note: This points to the task-engine study plan list where scored AI实践
+    (`situationalDialogue`, 4%) lives, NOT the non-scored `aiPracticeAssistant`.
+    """
+    from client import upgrade_chaoxing_https
+
+    if course_id and class_id:
+        get_data_url = (
+            "https://mobilelearn.chaoxing.com/v2/apis/active/getData?"
+            + urllib.parse.urlencode(
+                {
+                    "DB_STRATEGY": "DEFAULT",
+                    "courseId": course_id,
+                    "classId": class_id,
+                }
+            )
+        )
+        try:
+            raw_gd = client._request_json_get_or_post(
+                get_data_url, referer="https://mobilelearn.chaoxing.com/"
+            )
+            entries = raw_gd.get("data") if isinstance(raw_gd.get("data"), list) else []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                task_id = entry.get("id")
+                if not task_id:
+                    continue
+                jump_url = (
+                    "https://task.chaoxing.com/api/v1/middlePageApi/jumpStudyPlanList?"
+                    + urllib.parse.urlencode(
+                        {"taskId": str(task_id), "moocClassId": str(class_id)}
+                    )
+                )
+                try:
+                    final_url, _ = client.request_text(
+                        jump_url,
+                        headers={"Referer": "https://mobilelearn.chaoxing.com/"},
+                    )
+                except Exception:
+                    continue
+                if final_url and (
+                    "task.chaoxing.com" in final_url or "encryTaskUserId=" in final_url
+                ):
+                    return upgrade_chaoxing_https(final_url)
+        except Exception:
+            pass
+
+    nav_urls = ctx.get("nav_urls") if isinstance(ctx.get("nav_urls"), dict) else {}
+    for key in ("任务", "tasks"):
+        raw_nav = str(nav_urls.get(key) or "").strip()
+        if raw_nav:
+            joined = urllib.parse.urljoin(str(ctx.get("url") or "https://mooc2-ans.chaoxing.com/"), raw_nav)
+            return upgrade_chaoxing_https(joined)
+
+    return stu_active_url
+
+
 def _resolve_module_url(course_query: str, module: str) -> tuple[dict[str, Any], str]:
     """Use scripts/chaoxing/client.py (read-only) to resolve fresh dynamic URLs."""
     chaoxing_dir = REPO_ROOT / "scripts" / "chaoxing"
@@ -634,7 +701,15 @@ def _resolve_module_url(course_query: str, module: str) -> tuple[dict[str, Any],
     user_id = ctx["user_id"]
     fid = ctx["fid"]
 
-    if module == "ai":
+    stu_active_url = (
+        f"https://mobilelearn.chaoxing.com/page/active/stuActiveList"
+        f"?courseid={course_id}&clazzid={class_id}&cpi={cpi}&ut=s&t={t}"
+        f"&userId={user_id}&enc2={enc2}&stuenc={stuenc}&fid={fid}"
+    )
+
+    if module == "tasks":
+        url = _resolve_tasks_module_url(client, ctx, course_id, class_id, stu_active_url)
+    elif module == "ai":
         url = (
             f"https://mooc1.chaoxing.com/course-ans/ai/getStuAiWorkBench"
             f"?courseId={course_id}&clazzId={class_id}&cpi={cpi}&ut=s&t={t}&stuenc={stuenc}"
@@ -688,11 +763,7 @@ def _resolve_module_url(course_query: str, module: str) -> tuple[dict[str, Any],
             f"?courseid={course_id}&clazzid={class_id}&cpi={cpi}&ut=s&t={t}&userId={user_id}&enc2={enc2}&stuenc={stuenc}&bbsid={ctx['bbsid']}"
         )
     elif module == "activities":
-        url = (
-            f"https://mobilelearn.chaoxing.com/page/active/stuActiveList"
-            f"?courseid={course_id}&clazzid={class_id}&cpi={cpi}&ut=s&t={t}"
-            f"&userId={user_id}&enc2={enc2}&stuenc={stuenc}&fid={fid}"
-        )
+        url = stu_active_url
     else:
         raise ValueError(f"Unsupported module: {module}")
     return course_meta, url
@@ -801,6 +872,28 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _module_match_key(tab: str, url: str) -> str:
+    if tab == "tasks":
+        if "task.chaoxing.com" in url:
+            return "task.chaoxing.com"
+        if "stuActiveList" in url:
+            return "stuActiveList"
+        return urllib.parse.urlparse(url).netloc or "tasks"
+    return {
+        "homeworks": "/work/list",
+        "chapters": "studentcourse",
+        "materials": "stu-datalist",
+        "ai": "getStuAiWorkBench",
+        "ai-practice": "aiPracticeAssistant",
+        "ai-search": "aizyk2mooc",
+        "ai-read": "ai-read",
+        "ai-writing": "ai-writing",
+        "discussions": "topicList",
+        "exams": "exam-list",
+        "activities": "stuActiveList",
+    }.get(tab, tab)
+
+
 def cmd_open_module(args: argparse.Namespace) -> int:
     port = cdp_client.resolve_port(args.port)
     course_meta, url = _resolve_module_url(args.course, args.tab)
@@ -808,10 +901,21 @@ def cmd_open_module(args: argparse.Namespace) -> int:
         port,
         url,
         new_tab=args.new_tab,
-        match=None if args.new_tab else args.tab,
+        match=None if args.new_tab else _module_match_key(args.tab, url),
     )
     time.sleep(1.5)
-    payload = {"ok": True, "course": course_meta, "module": args.tab, **opened}
+    payload: dict[str, Any] = {"ok": True, "course": course_meta, "module": args.tab, **opened}
+    if args.tab == "tasks":
+        payload["note"] = (
+            "已打开课程任务引擎入口（含计分 4% 的 AI实践情景对话 situationalDialogue）；"
+            "请在页面点击对应任务进入后，复制地址栏 URL 传给 cli.py ai-practice-info --url。"
+            "（区别于非计分的 --tab ai-practice / aiPracticeAssistant。）"
+        )
+    elif args.tab == "ai-practice":
+        payload["note"] = (
+            "提示：ai-practice 打开的是非计分的 AI助教陪练（aiPracticeAssistant）；"
+            "如需计入总评 4% 的 AI实践情景对话（situationalDialogue），请改用 open-module --tab tasks。"
+        )
     _emit_json(payload)
     return 0
 
@@ -843,7 +947,12 @@ def cmd_ai_open(args: argparse.Namespace) -> int:
     time.sleep(2.5)
     tab = cdp_client.select_tab(port, target_id=opened["id"])
     info = _eval_json(tab["webSocketDebuggerUrl"], JS_INSPECT_SURFACE)
-    payload = {"ok": True, "course": course_meta, "tab_id": tab["id"], "surface_info": info}
+    payload: dict[str, Any] = {"ok": True, "course": course_meta, "tab_id": tab["id"], "surface_info": info}
+    if args.surface == "practice":
+        payload["note"] = (
+            "提示：--surface practice 打开的是非计分的 AI助教陪练（aiPracticeAssistant）；"
+            "如需计入总评 4% 的 AI实践情景对话（situationalDialogue），请改用 open-module --tab tasks。"
+        )
     _emit_json(payload)
     return 0
 
@@ -1647,9 +1756,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=cmd_status)
 
-    p_mod = sub.add_parser("open-module", help="Open a Chaoxing course module tab in the managed browser")
+    p_mod = sub.add_parser(
+        "open-module",
+        help="Open a Chaoxing course module tab in the managed browser (use --tab tasks for scored situationalDialogue)",
+    )
     p_mod.add_argument("--course", required=True, help="Course classId, courseId, or keyword (e.g. 软工2503)")
-    p_mod.add_argument("--tab", required=True, choices=ALLOWED_MODULES)
+    p_mod.add_argument(
+        "--tab",
+        required=True,
+        choices=ALLOWED_MODULES,
+        help="Module tab: tasks=任务引擎(含计分4%% AI实践 situationalDialogue); ai-practice=非计分 AI助教陪练(aiPracticeAssistant)",
+    )
     p_mod.add_argument("--new-tab", action="store_true", help="Always open a new tab instead of reusing matching tab")
     p_mod.set_defaults(func=cmd_open_module)
 
@@ -1659,7 +1776,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--surface",
         choices=("workbench", "practice", "search", "read", "writing"),
         default="practice",
-        help="AI surface to open (default: practice / AI陪练助手)",
+        help="AI surface to open (default: practice=非计分 AI陪练 aiPracticeAssistant; 计分情景对话请用 open-module --tab tasks)",
     )
     p_ai_open.add_argument("--new-tab", action="store_true")
     p_ai_open.set_defaults(func=cmd_ai_open)
