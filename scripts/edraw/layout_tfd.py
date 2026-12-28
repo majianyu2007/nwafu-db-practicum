@@ -83,6 +83,9 @@ def _wrap_cjk_label(text: str, max_chars_per_line: int = 7) -> str:
     # Prefer 2+4 split for 6-char verb-object CJK phrases (e.g. 提交/购货请求, 查询/玩具库存)
     if len(text) == 6 and all(ord(ch) >= 0x2E80 for ch in text):
         return text[:2] + "\n" + text[2:]
+    # Prefer 3+4 split for 7-char verb-object CJK phrases (e.g. 校验卡/余额次数 -> avoids 余/额 mid-word break)
+    if len(text) == 7 and all(ord(ch) >= 0x2E80 for ch in text):
+        return text[:3] + "\n" + text[3:]
     # Wrap cleanly around the middle for balanced 2-line CJK labels
     mid = (len(text) + 1) // 2
     return text[:mid] + "\n" + text[mid:]
@@ -623,6 +626,9 @@ def _astar_orthogonal_route(
 
     xs_raw = [sx, tx] + _gap_corridor_coords(all_boxes_x, outer_lo_x, outer_hi_x, pitch)
     ys_raw = [sy, ty] + _gap_corridor_coords(all_boxes_y, outer_lo_y, outer_hi_y, pitch)
+    # Add clear parallel corridors on both sides of each swimlane divider so return rails don't hug dividers
+    for ly in lane_dividers_y:
+        ys_raw.extend([ly - 14.0, ly - 18.0, ly + 14.0, ly + 18.0])
 
     # Also add exact port clearance coords for src and dst so tight L/Z turns work cleanly
     xs_raw.extend([src_box[0] - pad, src_box[2] + pad, dst_box[0] - pad, dst_box[2] + pad])
@@ -669,7 +675,7 @@ def _astar_orthogonal_route(
                 return None
             dist = abs(x1 - x0)
             cross = tracker.count_crossings_h(y0, x0, x1)
-            lane_pen = 32.0 if any(abs(y0 - ly) < 5.5 for ly in lane_dividers_y) else 0.0
+            lane_pen = 220.0 if any(abs(y0 - ly) < 12.0 for ly in lane_dividers_y) else 0.0
             return dist + cross * 26.0 + lane_pen
         else:  # vertical
             if x0 < min_x - 0.1:
@@ -971,8 +977,8 @@ def _choose_tfd_ports_and_route(
                 bends = max(0, len(pts) - 2)
                 cross = tracker.polyline_crossings(pts)
                 lane_pen = sum(
-                    32.0 for i in range(len(pts) - 1)
-                    if abs(pts[i][1] - pts[i + 1][1]) < 1e-3 and any(abs(pts[i][1] - ly) < 5.5 for ly in lane_dividers_y)
+                    220.0 for i in range(len(pts) - 1)
+                    if abs(pts[i][1] - pts[i + 1][1]) < 1e-3 and any(abs(pts[i][1] - ly) < 12.0 for ly in lane_dividers_y)
                 )
                 side_pen = 240.0 if (preferred_src_side and src_side != preferred_src_side) else 0.0
                 score = length + bends * 48.0 + cross * 26.0 + lane_pen + pref_idx * 18.0 + side_pen
@@ -1012,8 +1018,8 @@ def _choose_tfd_ports_and_route(
                 bends = max(0, len(pts) - 2)
                 cross = tracker.polyline_crossings(pts)
                 lane_pen = sum(
-                    32.0 for i in range(len(pts) - 1)
-                    if abs(pts[i][1] - pts[i + 1][1]) < 1e-3 and any(abs(pts[i][1] - ly) < 5.5 for ly in lane_dividers_y)
+                    220.0 for i in range(len(pts) - 1)
+                    if abs(pts[i][1] - pts[i + 1][1]) < 1e-3 and any(abs(pts[i][1] - ly) < 12.0 for ly in lane_dividers_y)
                 )
                 side_pen = 240.0 if (preferred_src_side and src_side != preferred_src_side) else 0.0
                 score = length + bends * 48.0 + cross * 26.0 + lane_pen + pref_idx * 16.0 + side_pen
@@ -1048,26 +1054,31 @@ def _place_tfd_label(
     pair_idx: int,
     *,
     forbidden_rects: list[tuple[float, float, float, float]] | None = None,
+    lane_dividers_y: list[float] | None = None,
     other_segs: list[tuple[tuple[float, float], tuple[float, float]]] | None = None,
     prefer_first_seg: bool = False,
 ) -> tuple[float, float]:
     lw = estimate_edge_label_width(label, 10.0, min_width=40.0)
     lh = 20.0
     f_rects = forbidden_rects or []
+    div_ys = lane_dividers_y or []
     o_segs = other_segs or []
 
-    segs: list[tuple[float, tuple[float, float], tuple[float, float]]] = []
+    def _on_lane_div(box: tuple[float, float, float, float], pad: float = 2.0) -> bool:
+        return any(box[1] - pad <= ly <= box[3] + pad for ly in div_ys)
+
+    segs: list[tuple[float, int, tuple[float, float], tuple[float, float]]] = []
     for i in range(len(pts) - 1):
         a, b = pts[i], pts[i + 1]
         length = abs(b[0] - a[0]) + abs(b[1] - a[1])
         is_horiz = abs(b[1] - a[1]) < 1.5
-        boost = 2.5 if (prefer_first_seg and i == 0 and length >= 22.0) else (1.25 if is_horiz else 1.0)
-        segs.append((length * boost, a, b))
+        boost = 2.5 if (prefer_first_seg and i == 0 and length >= 14.0) else (1.2 if is_horiz else 1.0)
+        segs.append((length * boost, i, a, b))
     segs.sort(key=lambda s: -s[0])
 
     sign_order = (-1.0, 1.0) if pair_idx % 2 == 0 else (1.0, -1.0)
     candidates: list[tuple[float, float, float]] = []  # (cx, cy, base_pen)
-    for seg_rank, (_, a, b) in enumerate(segs):
+    for seg_rank, (_, seg_idx, a, b) in enumerate(segs):
         seg_len = abs(b[0] - a[0]) + abs(b[1] - a[1])
         if seg_len < 10.0:
             continue
@@ -1076,17 +1087,33 @@ def _place_tfd_label(
         for t in t_list:
             mx = a[0] + (b[0] - a[0]) * t
             my = a[1] + (b[1] - a[1]) * t
-            bp = seg_rank * 8.0 + abs(t - 0.5) * 4.0
+            bp = seg_rank * 6.0 + abs(t - 0.5) * 4.0
+            if prefer_first_seg and seg_idx == 0:
+                bp -= 4.0
             if is_horiz:
-                for dy, off_p in ((14.0, 0.0), (22.0, 6.0), (34.0, 14.0), (46.0, 22.0)):
+                # Keep label tightly tethered to its own horizontal arrow; only allow extra vertical
+                # clearance above/below a short connector when the label itself is wider than the gap.
+                dy_opts = [(14.0, 0.0), (20.0, 8.0)]
+                if seg_len < lw + 8.0:
+                    dy_opts.extend([(36.0, 22.0), (42.0, 30.0)])
+                for dy, off_p in dy_opts:
                     for sgn in sign_order:
                         candidates.append((mx, my + sgn * dy, bp + off_p))
-                candidates.append((mx, my, bp + 28.0))
+                candidates.append((mx, my, bp + 40.0))
             else:
+                # Keep label cleanly beside its own vertical arrow (avoid covering the vertical shaft when possible)
                 for sgn in sign_order:
-                    candidates.append((mx + sgn * (lw * 0.5 + 10.0), my, bp))
-                    candidates.append((mx + sgn * (lw * 0.5 + 18.0), my, bp + 6.0))
-                candidates.append((mx, my, bp + 24.0))
+                    candidates.append((mx + sgn * (lw * 0.5 + 8.0), my, bp))
+                    candidates.append((mx + sgn * (lw * 0.5 + 15.0), my, bp + 8.0))
+                candidates.append((mx, my, bp + 160.0))
+
+    # For very short vertical connectors (e.g. direct ledger->action <= 28px), always allow midpoint beside the shaft
+    if not candidates and len(pts) >= 2:
+        a, b = pts[0], pts[-1]
+        mx, my = (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5
+        for sgn in sign_order:
+            candidates.append((mx + sgn * (lw * 0.5 + 8.0), my, 0.0))
+        candidates.append((mx, my, 160.0))
 
     def _seg_hits_rect(box: tuple[float, float, float, float], seg_list: list[tuple[tuple[float, float], tuple[float, float]]]) -> int:
         hits = 0
@@ -1105,14 +1132,15 @@ def _place_tfd_label(
             continue
         if any(_rect_intersects(box, lb, pad=3.0) for lb in placed_labels):
             continue
-        seg_pen = _seg_hits_rect(box, o_segs) * 20.0 + bp
+        div_pen = 300.0 if _on_lane_div(box, pad=2.0) else 0.0
+        seg_pen = _seg_hits_rect(box, o_segs) * 90.0 + bp + div_pen
         if seg_pen < best_clean_cost:
             best_clean_cost = seg_pen
             best_clean = (cx, cy)
             if seg_pen < 4.0:
                 break
 
-    if best_clean is not None:
+    if best_clean is not None and best_clean_cost < 260.0:
         placed_labels.append((best_clean[0] - lw * 0.5, best_clean[1] - lh * 0.5, best_clean[0] + lw * 0.5, best_clean[1] + lh * 0.5))
         return best_clean
 
@@ -1129,10 +1157,12 @@ def _place_tfd_label(
         for fb in f_rects:
             if _rect_intersects(box, fb, pad=2.0):
                 cost += 12000.0
+        if _on_lane_div(box, pad=1.5):
+            cost += 4500.0
         for lb in placed_labels:
             if _rect_intersects(box, lb, pad=2.0):
                 cost += 7000.0
-        cost += _seg_hits_rect(box, o_segs) * 400.0
+        cost += _seg_hits_rect(box, o_segs) * 600.0
         if cost < best_cost:
             best_cost = cost
             best = (cx, cy)
@@ -1252,7 +1282,7 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
         item = node_meta[uid]
         kind = kinds[uid]
         name = str(item.get("name", item.get("label", uid))).strip()
-        if compact_wrap and kind in ("tfd_action", "tfd_document", "tfd_ledger", "tfd_card") and "\n" not in name and len(name) >= 6:
+        if compact_wrap and kind in ("tfd_action", "tfd_document", "tfd_ledger", "tfd_card") and "\n" not in name and len(name) >= 8:
             name = _wrap_cjk_label(name, max_chars_per_line=5)
         code = str(item.get("code", "")).strip()
         copies = max(1, min(3, int(item.get("copies", 1)))) if kind == "tfd_document" else 1
@@ -1281,9 +1311,9 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
 
     # 5. Lay out nodes (compact swimlane or free-flow targeting 1.7:1 ~ 2.3:1)
     is_dense = len(valid_flows) >= 12 or len(node_ids) >= 14
-    col_gap = 40.0 if is_dense else 36.0
-    row_gap = 28.0 if is_dense else 24.0
-    lane_pad_y = 22.0 if is_dense else 18.0
+    col_gap = 44.0 if is_dense else 38.0
+    row_gap = 38.0 if is_dense else 34.0
+    lane_pad_y = 26.0 if is_dense else 22.0
     lane_pad_x = 16.0 if is_dense else 14.0
     if use_lanes:
         max_role_tw = max(
@@ -1599,6 +1629,7 @@ def build_tfd_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage
             _place_tfd_label(
                 pts, lbl, node_boxes, placed_labels, p_idx,
                 forbidden_rects=header_forbidden,
+                lane_dividers_y=lane_dividers_y,
                 other_segs=other_segs,
                 prefer_first_seg=(idx in decision_outgoing_indices),
             )
