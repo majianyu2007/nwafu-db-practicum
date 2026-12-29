@@ -1,7 +1,7 @@
 {
   "title": "玩具进销存管理系统——1层数据流程图",
   "page_name": "1层DFD",
-  "process_style": "rounded",
+  "process_style": "rect",
   "boundary": {
     "id": "P0",
     "label": "P0 处理玩具进销存业务"

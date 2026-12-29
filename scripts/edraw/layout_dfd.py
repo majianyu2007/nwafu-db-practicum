@@ -1,8 +1,8 @@
 """DFD (3-layer top-down Data Flow Diagram) validator, auto-layout, and orthogonal router.
 
 Follows official NWAFU DB practicum & textbook conventions:
-- External Entity (E1, E2...): Rectangle
-- Process (P0, P1, P1.1...): Gane-Sarson rounded box with top ID band (or circle)
+- External Entity (E1, E2...): Strict square (width == height) with outer top-left L-corner bracket
+- Process (P0, P1, P1.1...): Sharp-cornered rectangle with top ID band (or circle)
 - Data Store (S1, S2...): Open-right rectangle with left ID compartment
 - Duplicate Data Store (|| S1 ...): Standard textbook double-left-bar open rectangle
   placed beside distant/secondary processes to eliminate cross-diagram spaghetti wires
@@ -45,8 +45,11 @@ def _natural_key(s: str) -> tuple[Any, ...]:
 
 
 def _size_external(code: str, name: str) -> tuple[float, float]:
-    w = max(108.0, estimate_text_width(name, 12.0) + 28.0, estimate_text_width(code, 11.0) + 28.0)
-    return (min(210.0, w), 54.0)
+    lines = max(1, len(name.splitlines())) + (1 if code else 0)
+    text_w = max(estimate_text_width(name, 12.0), estimate_text_width(code, 11.0)) + 26.0
+    text_h = lines * 22.0 + 22.0
+    side = min(210.0, max(88.0, text_w, text_h))
+    return (side, side)
 
 
 def _size_process(code: str, name: str, circle: bool) -> tuple[float, float]:
@@ -395,6 +398,8 @@ def _add_side_cpoints(node: NodeShape, side: str, count: int) -> list[int]:
         top_pad = 0.0
         if node.kind == "dfd_process" and node.code:
             top_pad = max(20.0, node.height * node.header_ratio) + 8.0
+        elif node.kind == "dfd_external" and side == "left":
+            top_pad = 18.0
         avail_h = max(12.0, node.height - top_pad - 12.0)
         y_start = top_pad + 6.0
         lx = node.width if side == "right" else 0.0
@@ -406,8 +411,9 @@ def _add_side_cpoints(node: NodeShape, side: str, count: int) -> list[int]:
             ids.append(next_cp_id)
             next_cp_id += 1
     else:
-        avail_w = max(16.0, node.width - 24.0)
-        x_start = 12.0
+        left_pad = 24.0 if (node.kind == "dfd_external" and side == "top") else 12.0
+        avail_w = max(16.0, node.width - left_pad - 12.0)
+        x_start = left_pad
         ly = node.height if side == "bottom" else 0.0
         fy = "Height*1" if side == "bottom" else "0"
         for k in range(count):
@@ -658,10 +664,18 @@ def _layout_context_l0(
     left_groups = _collect_side(left_exts)
     right_groups = _collect_side(right_exts)
 
+    # Size every external entity as a strict square (width == height) BEFORE computing side totals
+    for eid, fls in left_groups + right_groups:
+        en = nodes_by_uid[eid]
+        side = max(en.width, en.height, (len(fls) - 1) * slot_step + 44.0)
+        en.width = side
+        en.height = side
+        en.cpoints = build_standard_cpoints(en.width, en.height, en.kind)
+
     def _side_height(groups: list[tuple[str, list[dict[str, Any]]]]) -> float:
         total = 0.0
-        for i, (_, fls) in enumerate(groups):
-            total += max(58.0, (len(fls) - 1) * slot_step + 34.0)
+        for i, (eid, _) in enumerate(groups):
+            total += nodes_by_uid[eid].height
             if i + 1 < len(groups):
                 total += ext_gap_between
         return total
@@ -713,8 +727,7 @@ def _layout_context_l0(
         )
         for eid, fls in groups:
             en = nodes_by_uid[eid]
-            eh = max(58.0, (len(fls) - 1) * slot_step + 34.0)
-            en.height = eh
+            eh = en.height
             en.x = ext_center_x
             en.y = cur_y + eh * 0.5
             en.cpoints = build_standard_cpoints(en.width, en.height, en.kind)
@@ -1147,7 +1160,9 @@ def _layout_row_oriented_dfd(
         for eid in left_exts:
             en = nodes_by_uid[eid]
             cnt = len(left_flows_by_ext[eid])
-            en.height = max(62.0, cnt * 28.0 + 22.0)
+            side = max(en.width, en.height, cnt * 28.0 + 36.0)
+            en.width = side
+            en.height = side
             en.cpoints = build_standard_cpoints(en.width, en.height, en.kind)
         # First center each external on its connected barycenter, then resolve overlaps nicely
         targets: list[tuple[str, float]] = []
@@ -1190,11 +1205,15 @@ def _layout_row_oriented_dfd(
             if len(connected_procs) == 1 and eys:
                 right_ext_straight[eid] = True
                 span = max(eys) - min(eys)
-                en.height = max(62.0, span + 34.0)
+                side = max(en.width, en.height, span + 44.0)
+                en.width = side
+                en.height = side
                 en.y = (min(eys) + max(eys)) * 0.5
             else:
                 right_ext_straight[eid] = False
-                en.height = max(62.0, len(fls) * 28.0 + 22.0)
+                side = max(en.width, en.height, len(fls) * 28.0 + 36.0)
+                en.width = side
+                en.height = side
                 en.y = sum(eys) / len(eys) if eys else diagram_cy
             en.cpoints = build_standard_cpoints(en.width, en.height, en.kind)
 
@@ -1485,8 +1504,8 @@ def _layout_row_oriented_dfd(
             else:
                 e_idx = right_flows_by_ext[eid].index(f)
                 e_cnt = len(right_flows_by_ext[eid])
-                e_span = max(0.0, en.height - 28.0)
-                ey_world = en.top + 14.0 + (e_span * e_idx / (e_cnt - 1) if e_cnt > 1 else e_span * 0.5)
+                e_span = max(0.0, en.height - 44.0)
+                ey_world = en.top + 22.0 + (e_span * e_idx / (e_cnt - 1) if e_cnt > 1 else e_span * 0.5)
                 e_cp = _add_exact_cpoint(en, "left", ey_world)
                 from_cp, to_cp = (p_cp, e_cp) if u == pid else (e_cp, p_cp)
                 bx, by = nodes_by_uid[u].cpoint_world(from_cp)
@@ -2293,19 +2312,27 @@ def _layout_multi_rank_dfd(
         default=120.0,
     )
     if left_exts:
-        lx = all_non_ext_left - max(168.0, left_ext_lbl_max + 52.0)
-        gap = 135.0
-        y0 = center_y - (len(left_exts) - 1) * gap * 0.5
-        for i, eid in enumerate(left_exts):
+        left_ext_max_w = max(nodes_by_uid[e].width for e in left_exts)
+        lx = all_non_ext_left - (max(120.0, left_ext_lbl_max + 28.0) + left_ext_max_w * 0.5)
+        ext_v_gap = 64.0
+        hs = [nodes_by_uid[e].height for e in left_exts]
+        total_h = sum(hs) + ext_v_gap * max(0, len(hs) - 1)
+        cur_top = center_y - total_h * 0.5
+        for eid, eh in zip(left_exts, hs):
             nodes_by_uid[eid].x = lx
-            nodes_by_uid[eid].y = y0 + i * gap
+            nodes_by_uid[eid].y = cur_top + eh * 0.5
+            cur_top += eh + ext_v_gap
     if right_exts:
-        rx = all_non_ext_right + max(168.0, right_ext_lbl_max + 52.0)
-        gap = 135.0
-        y0 = center_y - (len(right_exts) - 1) * gap * 0.5
-        for i, eid in enumerate(right_exts):
+        right_ext_max_w = max(nodes_by_uid[e].width for e in right_exts)
+        rx = all_non_ext_right + (max(120.0, right_ext_lbl_max + 28.0) + right_ext_max_w * 0.5)
+        ext_v_gap = 64.0
+        hs = [nodes_by_uid[e].height for e in right_exts]
+        total_h = sum(hs) + ext_v_gap * max(0, len(hs) - 1)
+        cur_top = center_y - total_h * 0.5
+        for eid, eh in zip(right_exts, hs):
             nodes_by_uid[eid].x = rx
-            nodes_by_uid[eid].y = y0 + i * gap
+            nodes_by_uid[eid].y = cur_top + eh * 0.5
+            cur_top += eh + ext_v_gap
 
     # Apply explicit x/y overrides from JSON if present
     for items in (externals, processes):
@@ -2601,7 +2628,7 @@ def build_dfd_page(
     """Validate and lay out a DFD page specification into a DiagramPage."""
     title = str(spec.get("title", "")).strip()
     page_name = str(spec.get("page_name", "DFD")).strip() or "DFD"
-    proc_circle = str(spec.get("process_style", "rounded")).lower() == "circle"
+    proc_circle = str(spec.get("process_style", "rect")).lower() == "circle"
     dup_enabled = bool(dup_stores and spec.get("duplicate_stores", True))
 
     externals = list(spec.get("externals", []))

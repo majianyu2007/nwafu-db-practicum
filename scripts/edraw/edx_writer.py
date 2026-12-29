@@ -467,16 +467,15 @@ def _serialize_node(node: NodeShape) -> str:
 
     if node.kind == "dfd_external":
         geoms.append(_rect_geometry(w, h))
-        # Gane-Sarson outer top-left L-corner bracket (stays clear of top CPoints and left-edge flows >= 16.5px)
+        # Outer top-left symmetric L-corner bracket on square external entity (stays clear of top/left flows)
         gap = 6.0
-        leg_x = min(22.0, w * 0.22)
-        leg_y = min(10.0, h * 0.16)
+        leg = min(16.0, min(w, h) * 0.20)
         geoms.append(
             "<Geometry><NoFill>TRUE</NoFill><NoLine>FALSE</NoLine><Closed>FALSE</Closed>"
             "<NoShow>FALSE</NoShow><NoSnap>TRUE</NoSnap>"
-            f'<MoveTo JointType="0"><X>{_fmt(-gap)}</X><Y>{_fmt(leg_y)}</Y></MoveTo>'
+            f'<MoveTo JointType="0"><X>{_fmt(-gap)}</X><Y>{_fmt(leg)}</Y></MoveTo>'
             f'<LineTo JointType="0"><X>{_fmt(-gap)}</X><Y>{_fmt(-gap)}</Y></LineTo>'
-            f'<LineTo JointType="0"><X>{_fmt(leg_x)}</X><Y>{_fmt(-gap)}</Y></LineTo>'
+            f'<LineTo JointType="0"><X>{_fmt(leg)}</X><Y>{_fmt(-gap)}</Y></LineTo>'
             "</Geometry>"
         )
         full_txt = f"{node.code}\n{node.label}" if node.code else node.label
@@ -487,8 +486,8 @@ def _serialize_node(node: NodeShape) -> str:
             )
         )
     elif node.kind == "dfd_process":
-        # Gane-Sarson rounded box with top ID divider bar
-        geoms.append(_rounded_rect_geometry(w, h, 10.0))
+        # Sharp-cornered rectangle with top ID divider bar (NWAFU official DFD symbol)
+        geoms.append(_rect_geometry(w, h))
         if node.code:
             band_h = max(23.0, h * node.header_ratio)
             geoms.append(

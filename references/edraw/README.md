@@ -8,7 +8,7 @@
 2. **明文 XML（非 ZIP 容器）与单位**：`.edx` 是 UTF-8 **明文 XML** 文件（根元素 `<Document Version="6.6">`，支持多页 `<Page>`），**不是** `.zip` 压缩包（不同于 `.eddx`/`.docx`/`.xlsx`），切勿用 `unzip` 或 `zipfile` 校验 `.edx`（应使用 XML 解析器校验）；`4 Edraw units = 1 mm`（A4 横向 `297×210 mm` 对应 `1188×840`），左上原点，Y 向下。
 3. **中文与下划线**：`<Text Rtf="..."/>` 按 `\ansicpg936` + `\fcharset134`（宋体）+ GBK 十六进制转义；Chen E-R 主码同时写 RTF `\ul...\ulnone` 与 `<FontUnderline>TRUE</FontUnderline>`。
 4. **连线吸附**：数据流（`ConnectLine`）与 E-R 边（`Line`）写 `<Connects>` 与 `Parent.LOCALX/Y(ShapeN.WORLDX/Y(...))`，拖动节点时自动跟随。
-5. **纯黑白工程图与标准符号规范（教师硬性要求）**：所有 TFD / DFD / E-R 的 `.edx` 与 `.svg` 一律采用**纯黑白无彩色样式**（纯白填充 `#FFFFFF` 或无填充、纯黑描边 `#000000`、纯黑文字 `#000000`），禁用任何彩色或浅蓝/浅黄/浅灰底纹填充；边标签白底衬与交叉断口仅保留纯白 `#FFFFFF` 以确保可读。DFD 外部实体（`E`）统一在框外左上角绘制纯黑 L 形折角（与课程视频 `1.3`「统一 4 符号」一致）。
+5. **纯黑白工程图与标准符号规范（教师硬性要求）**：所有 TFD / DFD / E-R 的 `.edx` 与 `.svg` 一律采用**纯黑白无彩色样式**（纯白填充 `#FFFFFF` 或无填充、纯黑描边 `#000000`、纯黑文字 `#000000`），禁用任何彩色或浅蓝/浅黄/浅灰底纹填充；边标签白底衬与交叉断口仅保留纯白 `#FFFFFF` 以确保可读。DFD 外部实体（`E`）统一使用**严格正方形**（`width == height`）并在框外左上角绘制纯黑对称 L 形拐角，处理框（`P`）统一使用**直角矩形**加顶栏横线（不带圆角），与课程视频 `1.3`「统一 4 符号」完全一致。
 
 ## 2. CLI 用法
 
@@ -37,7 +37,7 @@ python3 scripts/edraw/generate_edraw.py --mode dfd --spec my_dfd.json --no-dup-s
 
 ```text
 DFD (dfd_*.json)
-  root      : externals*, processes*, flows* | stores, boundary({id,label}|str), title, page_name, process_style("rounded"|"circle"), duplicate_stores(bool)
+  root      : externals*, processes*, flows* | stores, boundary({id,label}|str), title, page_name, process_style("rect"|"circle"), duplicate_stores(bool)
   externals : id*(E<n>), name* | side("left"|"right"), x, y
   processes : id*(P0/P<n>/P<n>.<m>), name* | x, y
   stores    : id*(S<n>), name* | inside_boundary(bool), x, y
@@ -59,7 +59,7 @@ TFD (tfd_*.json)
 | 字段 | 必填 | 说明 |
 |---|---|---|
 | `title` / `page_name` | 否 | 图标题 / 页签名称。**口径必须统一**：以下两套编号均可（`0层DFD` / `1层DFD` / `2层DFD-P<n>`，或 `第一层数据流程图` / `第二层数据流程图` / `第三层——<模块>`），但**同一套图内**的 `page_name` 与 `title` 严禁混用（如页签写 `1层DFD` 而图题写 `第二层`） |
-| `process_style` | 否 | `"rounded"`（默认）或 `"circle"` |
+| `process_style` | 否 | `"rect"`（默认，直角矩形加顶栏横线；兼容旧值 `"rounded"` 同样输出直角矩形）或 `"circle"` |
 | `duplicate_stores` | 否 | `true`（默认，**按需收敛**）：仅当某数据存储连接 `>= 3` 个处理，或连接 2 个处理且行/秩跨距 `>= 2` 时，才自动生成教材双左竖线 `||` 重复副本；相邻 2 个处理默认保持单份共享（也可加 `--no-dup-stores` 全局关闭） |
 | `boundary` | 否 | 父加工虚线框：`{"id": "P0", "label": "P0 系统名"}` |
 | `externals` | 是 | `{"id": "E1", "name": "供应商", "side": "left\|right"}`（可选 `x`/`y`） |

@@ -123,14 +123,13 @@ def _render_node(node: NodeShape) -> str:
             f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
             f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
-        # Gane-Sarson outer top-left L-corner bracket (stays clear of top CPoints and left-edge flows >= 16.5px)
+        # Outer top-left symmetric L-corner bracket on square external entity (stays clear of top/left flows)
         gap = 6.0
-        leg_x = min(22.0, w * 0.22)
-        leg_y = min(10.0, h * 0.16)
+        leg = min(16.0, min(w, h) * 0.20)
         corner_d = (
-            f"M {_fmt(l - gap)} {_fmt(t + leg_y)} "
+            f"M {_fmt(l - gap)} {_fmt(t + leg)} "
             f"L {_fmt(l - gap)} {_fmt(t - gap)} "
-            f"L {_fmt(l + leg_x)} {_fmt(t - gap)}"
+            f"L {_fmt(l + leg)} {_fmt(t - gap)}"
         )
         parts.append(
             f'  <path d="{corner_d}" fill="none" stroke="{node.stroke}" '
@@ -141,7 +140,7 @@ def _render_node(node: NodeShape) -> str:
 
     elif node.kind == "dfd_process":
         parts.append(
-            f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" rx="10" ry="10" '
+            f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
             f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
         )
         if node.code:
@@ -218,7 +217,7 @@ def _render_node(node: NodeShape) -> str:
 
     elif node.kind == "dfd_boundary":
         parts.append(
-            f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" rx="6" ry="6" '
+            f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
             f'fill="none" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}" stroke-dasharray="8,5"/>'
         )
         if node.label:

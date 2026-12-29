@@ -6,8 +6,8 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 ShapeKind = Literal[
-    "dfd_external",      # Rectangle with outer top-left L-corner bracket (E1 供应商)
-    "dfd_process",       # Gane-Sarson rounded rectangle with top ID band (P1 / 采购管理)
+    "dfd_external",      # Strict square with outer top-left L-corner bracket (E1 供应商)
+    "dfd_process",       # Sharp-cornered rectangle with top ID band (P1 / 采购管理)
     "dfd_process_circle",# Yourdon-DeMarco circle process
     "dfd_store",         # Open-ended right rectangle with left ID compartment (S1 | 库存账目)
     "dfd_boundary",      # Dashed rectangle enclosing decomposed parent process

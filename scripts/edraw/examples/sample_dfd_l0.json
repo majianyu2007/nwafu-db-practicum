@@ -1,7 +1,7 @@
 {
   "title": "玩具进销存管理系统——0层数据流程图",
   "page_name": "0层DFD",
-  "process_style": "rounded",
+  "process_style": "rect",
   "externals": [
     {"id": "E1", "name": "供应商", "side": "left"},
     {"id": "E2", "name": "顾客", "side": "right"}

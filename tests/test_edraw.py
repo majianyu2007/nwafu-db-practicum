@@ -611,20 +611,28 @@ class TestEdrawRound2Fixes(unittest.TestCase):
         edx = build_edx_xml([page])
         _assert_strict_monochrome(self, svg, edx, "DFD-external-bracket")
 
-        # SVG: every dfd_external group has 1 <rect> + 1 outer top-left L-bracket <path>
+        # SVG: every dfd_external group has 1 strict-square <rect> + 1 symmetric outer top-left L-bracket <path>
         for ext in externals:
+            self.assertAlmostEqual(ext.width, ext.height, places=4, msg=f"External {ext.uid} is not square: {ext.width}x{ext.height}")
             blk = re.search(rf'<g data-uid="{re.escape(ext.uid)}" data-kind="dfd_external">(.*?)</g>', svg, re.S)
             self.assertIsNotNone(blk)
-            self.assertEqual(len(re.findall(r"<rect\b[^>]*>", blk.group(1))), 1)
+            rects = re.findall(r"<rect\b[^>]*>", blk.group(1))
+            self.assertEqual(len(rects), 1)
+            mw = re.search(r'width="([^"]+)"', rects[0])
+            mh = re.search(r'height="([^"]+)"', rects[0])
+            self.assertIsNotNone(mw)
+            self.assertIsNotNone(mh)
+            self.assertAlmostEqual(float(mw.group(1)), float(mh.group(1)), places=2)
             paths = re.findall(r'<path\b[^>]*d="([^"]+)"[^>]*stroke="#000000"', blk.group(1))
             self.assertEqual(len(paths), 1, f"External {ext.uid} missing top-left L-bracket <path>")
             coords = [float(v) for v in re.findall(r"-?\d+(?:\.\d+)?", paths[0])]
             self.assertEqual(len(coords), 6)
-            # (x0, y0) -> (x1, y1) -> (x2, y2): x0 == x1 == left-6, y1 == y2 == top-6
+            # (x0, y0) -> (x1, y1) -> (x2, y2): x0 == x1 == left-6, y1 == y2 == top-6, symmetric legs
             self.assertAlmostEqual(coords[0], ext.left - 6.0, places=1)
             self.assertAlmostEqual(coords[2], ext.left - 6.0, places=1)
             self.assertAlmostEqual(coords[3], ext.top - 6.0, places=1)
             self.assertAlmostEqual(coords[5], ext.top - 6.0, places=1)
+            self.assertAlmostEqual(coords[1] - ext.top, coords[4] - ext.left, places=1)
             self.assertGreater(coords[1], ext.top)
             self.assertGreater(coords[4], ext.left)
             # Stays strictly inside canvas and clear of CPoints (0.28w, 0.38h)
@@ -633,11 +641,14 @@ class TestEdrawRound2Fixes(unittest.TestCase):
             self.assertLess(coords[1] - ext.top, ext.height * 0.38)
             self.assertLess(coords[4] - ext.left, ext.width * 0.28)
 
-        # EDX: every External entity shape has 2 geometries (rect + outer top-left L-bracket)
+        # EDX: every External entity shape is strictly square and has 2 geometries (rect + symmetric top-left L-bracket)
         root = ET.fromstring(edx)
         edx_exts = [sh for sh in root.iter("Shape") if sh.attrib.get("NameU") == "External entity"]
         self.assertEqual(len(edx_exts), len(externals))
         for sh in edx_exts:
+            tw = float(sh.findtext("./Transform/Width"))
+            th = float(sh.findtext("./Transform/Height"))
+            self.assertAlmostEqual(tw, th, places=3, msg=f"EDX External entity not square: {tw}x{th}")
             geoms = sh.findall("./Geometries/Geometry")
             self.assertEqual(len(geoms), 2, "EDX External entity must contain rect + top-left L-bracket geometry")
             bracket = geoms[1]
@@ -652,9 +663,129 @@ class TestEdrawRound2Fixes(unittest.TestCase):
             self.assertAlmostEqual(float(lns[0].findtext("X")), -6.0, places=2)
             self.assertAlmostEqual(float(lns[0].findtext("Y")), -6.0, places=2)
             self.assertAlmostEqual(float(lns[1].findtext("Y")), -6.0, places=2)
-            self.assertGreater(float(mv.findtext("Y")), 0.0)
-            self.assertGreater(float(lns[1].findtext("X")), 0.0)
-            self.assertLessEqual(float(mv.findtext("Y")), 10.0 + 1e-3)
+            leg_y = float(mv.findtext("Y"))
+            leg_x = float(lns[1].findtext("X"))
+            self.assertAlmostEqual(leg_y, leg_x, places=2)
+            self.assertGreater(leg_y, 0.0)
+            self.assertLessEqual(leg_y, 16.0 + 1e-3)
+
+    def test_dfd_external_square_and_process_sharp_rect_across_all_archetypes(self) -> None:
+        # Cover L0 context (multi-flow external), L1 row-oriented, L2 multi-rank, and legacy "rounded" style
+        l0_spec = {
+            "title": "0层数据流程图",
+            "page_name": "0层DFD",
+            "process_style": "rounded",  # Legacy value must still render sharp-cornered rect
+            "externals": [
+                {"id": "E1", "name": "会员", "side": "left"},
+                {"id": "E2", "name": "第三方支付平台", "side": "left"},
+                {"id": "E3", "name": "管理层", "side": "right"},
+            ],
+            "processes": [{"id": "P0", "name": "健身房业务处理"}],
+            "stores": [],
+            "flows": [
+                {"id": "F1", "from": "E1", "to": "P0", "label": "办卡申请"},
+                {"id": "F2", "from": "P0", "to": "E1", "label": "办卡回执"},
+                {"id": "F3", "from": "E1", "to": "P0", "label": "刷卡签到"},
+                {"id": "F4", "from": "P0", "to": "E1", "label": "签到凭证"},
+                {"id": "F5", "from": "E1", "to": "P0", "label": "约课申请"},
+                {"id": "F6", "from": "E2", "to": "P0", "label": "支付回调"},
+                {"id": "F7", "from": "P0", "to": "E3", "label": "日度报表"},
+                {"id": "F8", "from": "E3", "to": "P0", "label": "查询指令"},
+            ],
+        }
+        l2_multi_ext = {
+            "title": "2层多外部实体测试",
+            "page_name": "2层DFD-P1",
+            "boundary": {"id": "P1", "label": "P1 会员管理"},
+            "externals": [
+                {"id": "E1", "name": "会员", "side": "left"},
+                {"id": "E2", "name": "第三方支付", "side": "left"},
+                {"id": "E3", "name": "设备维修公司", "side": "right"},
+                {"id": "E4", "name": "管理层", "side": "right"},
+            ],
+            "processes": [
+                {"id": "P1.1", "name": "开卡登记"},
+                {"id": "P1.2", "name": "储值结算"},
+                {"id": "P1.3", "name": "报表输出"},
+            ],
+            "stores": [{"id": "S1", "name": "会员档案", "inside_boundary": False}],
+            "flows": [
+                {"id": "F1", "from": "E1", "to": "P1.1", "label": "开卡申请"},
+                {"id": "F2", "from": "P1.1", "to": "P1.2", "label": "待支付单"},
+                {"id": "F3", "from": "E2", "to": "P1.2", "label": "支付通知"},
+                {"id": "F4", "from": "P1.2", "to": "S1", "label": "写入档案"},
+                {"id": "F5", "from": "P1.2", "to": "P1.3", "label": "结算汇总"},
+                {"id": "F6", "from": "P1.3", "to": "E3", "label": "通知单"},
+                {"id": "F7", "from": "P1.3", "to": "E4", "label": "汇总报表"},
+            ],
+        }
+        spec_list = [
+            ("L0-context", l0_spec),
+            ("L1-row", _sample_dfd_multi_store()),
+            ("L2-multi-rank", l2_multi_ext),
+        ]
+        for sp in [
+            *sorted((EDRAW_DIR / "examples").glob("sample_dfd_*.json")),
+            *sorted((ROOT / "scripts" / "qa" / "examples" / "valid_project").glob("dfd_*.json")),
+        ]:
+            spec_list.append((sp.name, json.loads(sp.read_text(encoding="utf-8"))))
+
+        for name, spec in spec_list:
+            page = build_dfd_page(spec)
+            self.assertEqual(page.errors, [], f"{name} errors: {page.errors}")
+            svg = build_svg(page)
+            edx = build_edx_xml([page])
+            root = ET.fromstring(edx)
+
+            # 1. Every dfd_external must be strictly square and non-overlapping with sibling externals
+            exts = [n for n in page.nodes if n.kind == "dfd_external"]
+            for i, ext in enumerate(exts):
+                self.assertAlmostEqual(
+                    ext.width, ext.height, places=4,
+                    msg=f"{name}:{ext.uid} external not strictly square ({ext.width}x{ext.height})",
+                )
+                for other in exts[i + 1 :]:
+                    self.assertFalse(
+                        _rect_intersects(
+                            (ext.left, ext.top, ext.right, ext.bottom),
+                            (other.left, other.top, other.right, other.bottom),
+                            pad=12.0,
+                        ),
+                        f"{name}: external squares {ext.uid} and {other.uid} overlap or crowd",
+                    )
+
+            for sh in root.iter("Shape"):
+                if sh.attrib.get("NameU") == "External entity":
+                    tw = float(sh.findtext("./Transform/Width"))
+                    th = float(sh.findtext("./Transform/Height"))
+                    self.assertAlmostEqual(tw, th, places=3, msg=f"{name}: EDX External entity {tw}x{th} not square")
+
+            # 2. Every dfd_process must be a sharp-cornered rectangle (zero rx/ry in SVG, zero CurveTo in EDX)
+            procs = [n for n in page.nodes if n.kind == "dfd_process"]
+            self.assertGreater(len(procs), 0, f"{name}: expected at least one dfd_process")
+            for proc in procs:
+                blk = re.search(rf'<g data-uid="{re.escape(proc.uid)}" data-kind="dfd_process">(.*?)</g>', svg, re.S)
+                self.assertIsNotNone(blk)
+                rects = re.findall(r"<rect\b[^>]*>", blk.group(1))
+                self.assertEqual(len(rects), 1)
+                self.assertNotIn("rx=", rects[0], f"{name}:{proc.uid} SVG process box must not have rounded rx")
+                self.assertNotIn("ry=", rects[0], f"{name}:{proc.uid} SVG process box must not have rounded ry")
+
+            edx_procs = [sh for sh in root.iter("Shape") if sh.attrib.get("NameU") == "Process"]
+            self.assertEqual(len(edx_procs), len(procs))
+            for sh in edx_procs:
+                geoms = sh.findall("./Geometries/Geometry")
+                self.assertGreaterEqual(len(geoms), 1)
+                outer = geoms[0]
+                self.assertEqual(outer.findall("CurveTo"), [], f"{name}: EDX Process must not use rounded CurveTo")
+                self.assertEqual(len(outer.findall("LineTo")), 4, f"{name}: EDX Process outer geometry must be 4-side rect")
+
+            # 3. Dashed boundary border rect in SVG also has sharp corners (parity with EDX)
+            for b_blk in re.findall(r'<g data-uid="[^"]+" data-kind="dfd_boundary">(.*?)</g>', svg, re.S):
+                b_rects = re.findall(r"<rect\b[^>]*>", b_blk)
+                self.assertGreaterEqual(len(b_rects), 1)
+                self.assertNotIn("rx=", b_rects[0])
+                self.assertNotIn("ry=", b_rects[0])
 
     def test_dfd_external_bracket_clears_left_edge_arrows_on_examples(self) -> None:
         spec_paths = [
@@ -676,7 +807,7 @@ class TestEdrawRound2Fixes(unittest.TestCase):
                 for uid, pt in ((e.from_uid, e.points[0]), (e.to_uid, e.points[-1])):
                     n = nodes.get(uid)
                     if n and n.kind == "dfd_external" and abs(pt[0] - n.left) < 1.0:
-                        leg_y = min(10.0, n.height * 0.16)
+                        leg_y = min(16.0, min(n.width, n.height) * 0.20)
                         bracket_bottom = n.top + leg_y
                         self.assertGreaterEqual(
                             pt[1] - bracket_bottom, 5.0,
