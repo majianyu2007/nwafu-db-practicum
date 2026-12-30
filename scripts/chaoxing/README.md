@@ -31,23 +31,30 @@ python3 scripts/chaoxing/cli.py homeworks --course <classId或班级名> [--todo
 python3 scripts/chaoxing/cli.py homework-detail --course <classId或班级名> --work <作业名或workId> --json --out /tmp/task.json
 python3 scripts/chaoxing/cli.py exams --course <classId或班级名>
 
-# 5. 任务引擎、签到、AI 实践活动与工作台
-#   区分：open-module --tab tasks 打开任务引擎(含计分 4% situationalDialogue)
-#         open-module --tab ai-practice 打开非计分 AI 助教陪练(aiPracticeAssistant)
-python3 scripts/browser/chaoxing_copilot.py open-module --course <classId或班级名> --tab tasks
+# 5. 任务引擎、签到、AI 实践（纯 HTTP CLI 首选，无需启动浏览器/CDP）
+#   区分：任务引擎计分 4% 为 situationalDialogue（cli.py 经 getToStudyUrl 直取）；
+#         open-module --tab ai-practice 打开的是非计分 AI 助教陪练(aiPracticeAssistant)
 python3 scripts/chaoxing/cli.py tasks --course <classId或班级名> [--json]
-python3 scripts/chaoxing/cli.py ai-practice-info --url "<situationalDialogue_url>" [--json]
+python3 scripts/chaoxing/cli.py ai-practice-info --course <classId或班级名> [--plan <任务名或planId>]
 python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type sign
 python3 scripts/chaoxing/cli.py activities --course <classId或班级名> --type ai
 python3 scripts/chaoxing/cli.py ai-workbench --course <classId或班级名>
-#   硬性熔断规则：未开始任务的 hyper_link 与 ai_publish_uuid 均为空；拿不到直链或连续 2 次失败
-#   必须立刻停手请用户在浏览器点击任务并传 --url。严禁猜 UUID、CDP 注入 Cookie、抓前端 JS 逆向！
+#   降级与硬性熔断规则：仅当 getToStudyUrl 也拿不到直链或连续 2 次失败时，立刻停手并运行
+#   `chaoxing_copilot.py open-module --course <课> --tab tasks` 请用户在浏览器点击任务并传 --url。
+#   严禁猜 UUID、CDP 注入 Cookie、抓前端 JS 逆向！
 
-# 6. 纯 HTTP AI 实践情景对话 & 未提交作业暂存（发送前建议先 dialogue-check-style 自检；dialogue-send 须 --auto-send --ack-risk；dowork-upload / dowork-save-draft 须 --confirm-draft，绝不代交最终作业）
+# 6. 纯 HTTP AI 实践情景对话 & 未提交作业暂存
+#   省 Token 规范（必守）：
+#   - `whoami` 已登录时全程纯 CLI，严禁先启托管浏览器或 CDP 扒 DOM；
+#   - `ai-practice-info` / `dialogue-init` 均直接支持 `--course [--plan]` 并输出无 PII 的可复用 `URL:`；
+#   - 每轮直接跑单次 `dialogue-send --strict-style`（内置前置风格校验，未通过退出码 2 不发网），
+#     不要每轮先 `dialogue-check-style` 再 `dialogue-send` 拆成 2 次调用，也不要无谓加 `--json` 再写脚本取 reply；
+#   - `dialogue-send` 须 `--auto-send --ack-risk`；`dowork-upload`/`dowork-save-draft` 须 `--confirm-draft`（绝不代交最终作业）。
+python3 scripts/chaoxing/cli.py dialogue-init --course <classId或班级名> [--plan <任务名>] --reuse-active --ack-risk
+python3 scripts/chaoxing/cli.py dialogue-send --url "<clean_url>" --record-uuid "<uuid>" --phase opening|middle|closing --strict-style --auto-send --ack-risk --text "<单轮发言>"
+python3 scripts/chaoxing/cli.py dialogue-submit --url "<clean_url>" --record-uuid "<uuid>" --confirm-submit --ack-risk
+# 离线单句自检（仅排查草稿时使用，正常对话请直接走 dialogue-send --strict-style）：
 python3 scripts/chaoxing/cli.py dialogue-check-style --text "<单轮草稿>" --phase opening|middle|confirm|closing [--strict-style] [--json]
-python3 scripts/chaoxing/cli.py dialogue-init --url "<situationalDialogue_url>" [--reuse-active] --ack-risk --json
-python3 scripts/chaoxing/cli.py dialogue-send --url "<situationalDialogue_url>" --record-uuid "<uuid>" --text "<单轮发言>" --phase middle --auto-send --ack-risk --json
-python3 scripts/chaoxing/cli.py dialogue-submit --url "<situationalDialogue_url>" --record-uuid "<uuid>" --confirm-submit --ack-risk --json
 python3 scripts/chaoxing/cli.py dowork-inspect --url "<dowork_url>" [--json]
 python3 scripts/chaoxing/cli.py dowork-upload --url "<dowork_url>" --file ./out/dfd.edx --confirm-draft --json
 python3 scripts/chaoxing/cli.py dowork-save-draft --url "<dowork_url>" --qid <qid> --text "<说明>" --file ./out/dfd.edx --file ./out/dd_tables.xlsx --confirm-draft --json

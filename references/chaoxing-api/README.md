@@ -47,7 +47,7 @@
 | 考试列表 | `GET https://mooc1.chaoxing.com/exam-ans/mooc2/exam/exam-list` | 通用串 + `enc=<examEnc>&openc=<openc>`；XHR 头 | `viewExamAnswer('<examId>','<answerId>')` |
 | 活动/签到 | `GET https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist` | `fid=0&courseId=<id>&classId=<id>&showNotStartedActive=0`；XHR 头 | `data.activeList[]`：`activeType` `2`=签到、`74`=签退、`77`=AI实践、`42`=练习、`19`=作业、`35`=任务、`43`=投票 |
 | 任务引擎入口 | `GET https://mobilelearn.chaoxing.com/v2/apis/active/getData` | `DB_STRATEGY=DEFAULT&courseId=<cid>&classId=<clid>` | 闯关作业与 AI 实践入口；用 `cli.py tasks` 读取 |
-| 任务引擎详情 | `GET https://task.chaoxing.com/api/v1/middlePageApi/jumpStudyPlanList` → `POST /userStudyTask/getTaskSpeedOfProgress`、`POST /userStudyPlan/getGroupData`、`POST /userStudyPlan/getPlanDataByGroupId`、`GET /userStudyPlan/getUserStandard` | `taskId=<id>&moocClassId=<clid>` → `encryTaskUserId=<enc>` | 动态遍历分组、锁态、解锁条件、完成率与达标项 |
+| 任务引擎详情 | `GET https://task.chaoxing.com/api/v1/middlePageApi/jumpStudyPlanList` → `POST /userStudyTask/getTaskSpeedOfProgress`、`POST /userStudyPlan/getGroupData`、`POST /userStudyPlan/getPlanDataByGroupId`、`POST /userStudyPlan/getToStudyUrl`、`GET /userStudyPlan/getUserStandard` | `taskId=<id>&moocClassId=<clid>` → `encryTaskUserId=<enc>`、`encryptPlanId=<enc>` | 动态遍历分组、锁态、解锁条件、完成率与达标项；`getToStudyUrl?encryptPlanId=...&encryTaskUserId=...&studyJumpType=0&isInterface=false` 可纯 HTTP 直取未开始 AI 实践的 `publishRelationUuid` 直链 |
 | AI 实践信息 | `GET mooc2-ans/ai-evaluate/v2/answer/answer-data-json`、`load-data`；`GET /ai-ans/ai-evaluate/v2/scene-chat/models` | `courseid`、`clazzid`、`cpi`、`publishRelationUuid` | 返回标题、时间窗、`reachStandard`、`answerCount`/`remainAnswerCount`（已发起/剩余）、`scoreCount`/`remainScoreCount`（已评分/剩余，启动页展示值）、`notAllowPaste`、未提交草稿（`recordStatus=0`、`recordUuid`、`answerUuid`、`messages[]`）与 `answerRecords` |
 
 ## 4. AI 助教工作台结构
@@ -78,9 +78,9 @@
   - 返回 `{"state":"SUCCESS","url":"...?objectId=<objId>","original":"<filename>","fileType":".<ext>","size":<bytes>}` 后插入 `insertCloud.html` 的 `<iframe class="attach-iframe" module="insertAttach" ...>`。
 - **暂存 / 提交**：「暂时保存」为 `a.fl[onclick="saveWork();"]`（`#submitForm.action`，`pyFlag=1`，仅存草稿）；「提交」`a.completeBtn.fl[onclick="submitValidate();"]` 弹窗 `#workpop`（`#popok`），超限弹 `.verify-mask`，**须由本人确认点击**。
 
-### 5.2 AI 实践情景对话（`mooc2-ans-vue/situationalDialogue`，计分 4%）
-- **入口区分与未作答任务现象**：该入口位于课程**任务引擎**（`open-module --tab tasks`），**计入总评 4%**，区别于非计分的 `AI助教 -> AI陪练`（`aiPracticeAssistant`）。首次作答前，`task.chaoxing.com` API 返回的 `hyper_link` 与 `score.aiPublishRelationUuid`（即 `ai_publish_uuid`）**均为空**；仅在产生作答/评分记录后才返回 `ai_publish_uuid`（`cli.py tasks` 人类可读输出在非空时会展示）。
-- **硬性熔断规则**：若 `ai-practice-info` 拿不到直链，或连续失败 **2 次**，必须**立刻停手**，提示运行 `chaoxing_copilot.py open-module --course <课程> --tab tasks` 或请用户在浏览器点开任务并复制 `situationalDialogue` 完整 URL 传给 `--url`。**严禁猜 UUID（如拿 `external_data_id`/`plan_id` 拼接）、严禁 CDP 注入 Cookie、严禁下载或抓取前端 JS 逆向！**
+### 5.2 AI 实践情景对话（`mooc2-ans-vue/situationalDialogue` / `/ai-evaluate/v2/answer`，计分 4%）
+- **入口区分与纯 HTTP 直链解析**：该入口位于课程**任务引擎**（计入总评 4%），区别于非计分的 `AI助教 -> AI陪练`（`aiPracticeAssistant`）。未开始的任务在 `getPlanDataByGroupId` 中的 `hyperLink` 与 `score.aiPublishRelationUuid` 均为空，但每条 plan 都自带 `encryptPlanId`；**首选纯 HTTP 调用 `POST https://task.chaoxing.com/userStudyPlan/getToStudyUrl?encryptPlanId=<encryptPlanId>&encryTaskUserId=<encryTaskUserId>&studyJumpType=0&isInterface=false`** 直接拿到 `data.url`（含 `publishRelationUuid`），无需启动浏览器或 CDP。`cli.py ai-practice-info --course <课> [--plan <名>]` 与 `dialogue-init/send/submit --course` 均已内置该纯 CLI 解析并输出无 `cpi` 的脱敏可复用直链。
+- **降级与硬性熔断规则**：仅当 `getToStudyUrl` 与 `ai_publish_uuid` 均拿不到直链，或连续失败 **2 次**时，必须**立刻停手**，提示运行 `chaoxing_copilot.py open-module --course <课程> --tab tasks` 或请用户在浏览器点开任务并复制 `situationalDialogue` 完整 URL 传给 `--url`。**严禁猜 UUID（如拿 `external_data_id`/`plan_id` 拼接）、严禁 CDP 注入 Cookie、严禁下载或抓取前端 JS 逆向！**
 - **路由**：`/situationalDialogue`（`button.start-button`）→ `/situationalDialogue/chat`。
 - **DOM**：`textarea.input-textarea`（`notAllowPaste=1` 时 Co-Pilot 走 CDP `Input.insertText`）、`button.send-button`、`.message-list .message-row`（`.message-bubble--ai`/`.message-bubble__markdown`、`.message-bubble--user`、`.message-bubble__loading`）；`button.finish-button` **绝不自动点击**。
 - **HTTP 接口（Cookie + `aiEnc`）**：
@@ -89,7 +89,7 @@
   - 单轮对话（SSE）：`POST /ai-ans/ai-evaluate/v2/scene-chat?<query>`（query：`courseId`、`clazzId`、`cpi`、`aiEnc`、`recordUuid`、`isPreview=0`、`isUseJson=true`、可选 `modelId`；form：`userMessage`、可选 `attachment` JSON `[objectId,...]`）。实际流帧为 `data:{"type":"text","content":"..."}`（`data:` 后无空格，首尾各带一帧 `content:""`，无 `[DONE]` 哨兵）。
   - 草稿恢复：未提交会话由 `load-data` 返回 `recordStatus=0`、`recordUuid`、`answerUuid` 与完整 `messages[]`（每项含 `role`/`messageId`/`content`）；启动页点击 `button.start-button` 会跳转 `/situationalDialogue/chat` 并恢复该草稿，不重复调用 `/answer/init`。
   - 自然对话门禁（双端统一）：发送前可跑 `cli.py dialogue-check-style --text "<草稿>" --phase opening|middle|closing [--strict-style] [--json]`；`dialogue-send` 亦支持 `--phase`（默认 `middle`，强制「接上轮 + 具体举例 + 1 个追问」两拍推进，推荐 60–260 字，规范见 [`../qu-ai-wei/db-practicum-adaptation.md`](../qu-ai-wei/db-practicum-adaptation.md#5-超星-ai-对话学生口吻规范)）、`--strip-markdown` 与 `--strict-style`。
-  - 结束评分（**仅人类确认后**）：`POST /mooc2-ans/ai-evaluate/v2/answer/submit`（form：`courseid`、`clazzid`、`cpi`、`recordUuid`）→ `EventSource` 订阅 `GET /ai-ans/ai-evaluate/v2/evaluate/stream?courseId=...&clazzId=...&cpi=...&aiEnc=...&recordUuid=...&isPreview=0&useJsonScheme=true`（事件：`message`/`status`/`step`/`file`）。
+  - 结束评分（**仅人类确认后**）：`POST /mooc2-ans/ai-evaluate/v2/answer/submit`（form：`courseid`、`clazzid`、`cpi`、`recordUuid`）→ `EventSource` 订阅 `GET /ai-ans/ai-evaluate/v2/evaluate/stream?courseId=...&clazzId=...&cpi=...&aiEnc=...&recordUuid=...&isPreview=0&useJsonScheme=true`（事件：`message`/`status`/`step`/`file`；实测 `message` 帧包裹在 `{"type":"text","content":"..."}` 中，`parse_evaluate_stream_sse` 已自动解包还原 `totalScore`/`points`/`summary`）。
 
 ## 6. 分工与排障
 

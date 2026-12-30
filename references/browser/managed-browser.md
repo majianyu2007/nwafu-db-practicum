@@ -46,8 +46,8 @@ python3 scripts/browser/chaoxing_copilot.py ai-wait-reply --match aiPracticeAssi
 python3 scripts/browser/chaoxing_copilot.py ai-read --match aiPracticeAssistant --json
 ```
 
-> **⚠️ 两个 AI 入口严禁混淆**：
-> - **`open-module --tab tasks` → `situationalDialogue`（计分 4%）**：课程任务引擎里的「AI实践-情景对话」，计入超星 20% 考核。未开始的任务首次作答前 API 的 `hyper_link` 与 `ai_publish_uuid` 均为空，必须先打开 `--tab tasks` 在页面点击进入后复制地址栏 URL。
+> **⚠️ 两个 AI 入口严禁混淆（且计分任务优先走纯 HTTP CLI，不必启浏览器）**：
+> - **计分 4% `situationalDialogue`（任务引擎）**：登录态有效时，**直接跑纯 HTTP CLI**（`python3 scripts/chaoxing/cli.py ai-practice-info --course <课> [--plan <名>]` 经 `task.chaoxing.com/userStudyPlan/getToStudyUrl` 直取直链，再 `dialogue-init`/`dialogue-send --strict-style`），**不要先启浏览器或用 CDP 扒任务页**。仅在直链解析失败时降级用 `open-module --tab tasks` 打开任务页手动点进复制 URL。
 > - **`open-module --tab ai-practice` / `ai-open --surface practice` → `aiPracticeAssistant`（非计分）**：AI助教工作台里的自由陪练工具，**不计入 AI 实践成绩**。
 >
 > **硬性熔断规则**：调用 `ai-practice-info` 拿不到直链，或任意入口连续失败 **2 次**，必须**立刻停手**请求用户在浏览器打开任务页并提供 `situationalDialogue` URL。**严禁猜 UUID、严禁 CDP 注入 Cookie、严禁抓前端 JS 逆向！**

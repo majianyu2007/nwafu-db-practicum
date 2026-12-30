@@ -467,61 +467,103 @@ def cmd_tasks(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_ai_practice_target(
+    client: ChaoxingClient, args: argparse.Namespace
+) -> tuple[str, dict[str, Any] | None]:
+    """Resolve an AI实践 target URL from `--url` or pure-HTTP `--course [--plan]`."""
+    target_url = (getattr(args, "url", None) or "").strip()
+    if target_url:
+        return target_url, None
+
+    course_q = (getattr(args, "course", None) or "").strip()
+    if not course_q:
+        raise ChaoxingError(
+            "Provide `--course <课程> [--plan <任务名或planId>]` (pure-HTTP auto-discovery via getToStudyUrl) "
+            "or `--url <situationalDialogue_url>`.\n"
+            "若接口拿不到直链，可运行 `python3 scripts/browser/chaoxing_copilot.py open-module --course <课程> --tab tasks` "
+            "（注意：不是非计分的 `--tab ai-practice`），点开任务后复制地址栏 URL 传给 `--url`。\n"
+            "硬性熔断警告：严禁猜 UUID、严禁 CDP 注入 Cookie、严禁抓前端 JS 逆向！"
+        )
+
+    course = client.resolve_course(course_q)
+    ctx = client.get_course_context(course.url)
+    resolved = ChaoxingClient.resolve_ai_practice_plan(
+        client,
+        ctx,
+        plan_query=getattr(args, "plan", None),
+        prefer_todo=not getattr(args, "include_done", False),
+    )
+    if resolved.get("url"):
+        return str(resolved["url"]), resolved
+
+    ai_plans = resolved.get("all_ai_plans") or []
+    names = ", ".join(p.get("name") or "(unnamed)" for p in ai_plans) or "(none)"
+    uuids = [
+        (p.get("ai_publish_uuid") or "").strip()
+        for p in ai_plans
+        if (p.get("ai_publish_uuid") or "").strip()
+    ]
+    if uuids:
+        uuid_note = f" (ai_publish_uuid={', '.join(uuids)})"
+    else:
+        uuid_note = " (未开始的任务在首次作答前列表 API 的 hyper_link 与 ai_publish_uuid 均为空，且 getToStudyUrl 未返回直链)"
+    jump_note = f" [getToStudyUrl: {resolved['jump_error']}]" if resolved.get("jump_error") else ""
+    raise ChaoxingError(
+        f"Found AI实践 plan(s) ({names}) but task API did not expose a direct "
+        f"situationalDialogue URL{uuid_note}{jump_note}.\n"
+        "下一步：\n"
+        f"  1. 运行 `python3 scripts/browser/chaoxing_copilot.py open-module --course \"{course_q}\" --tab tasks` 打开任务页（注意：不是非计分的 `--tab ai-practice`）；\n"
+        "  2. 或请用户在浏览器中打开课程「任务」页点击进入 AI 实践情景对话，复制 `situationalDialogue` 完整 URL 传给 `--url <situationalDialogue_url>`。\n"
+        "硬性熔断警告：严禁猜 UUID、严禁 CDP 注入 Cookie、严禁抓前端 JS 逆向！拿不到直链或连续失败 2 次必须立即停手请求用户提供 URL。"
+    )
+
+
 def cmd_ai_practice_info(args: argparse.Namespace) -> int:
     client = _client_with_cookies(args)
-    target_url = args.url
-    if not target_url:
-        if not args.course:
-            raise ChaoxingError(
-                "Provide --url <situationalDialogue_url> (from the 任务 tab in the browser).\n"
-                "可先运行 `python3 scripts/browser/chaoxing_copilot.py open-module --course <课程> --tab tasks` "
-                "（注意：不是非计分的 `--tab ai-practice`），点开任务后复制地址栏 URL 传给 `--url`。\n"
-                "硬性熔断警告：严禁猜 UUID、严禁 CDP 注入 Cookie、严禁抓前端 JS 逆向！"
-            )
-        course = client.resolve_course(args.course)
-        ctx = client.get_course_context(course.url)
-        summary = client.get_task_engine_summary(ctx)
-        ai_plans = [
-            p
-            for t in summary["tasks"]
-            for g in t["groups"]
-            for p in g["plans"]
-            if p.get("plan_type") == 15 or "AI实践" in (p.get("plan_type_name") or "")
-        ]
-        for p in ai_plans:
-            if p.get("hyper_link") and "situationalDialogue" in p["hyper_link"]:
-                target_url = p["hyper_link"]
-                break
-        if not target_url:
-            names = ", ".join(p["name"] for p in ai_plans) or "(none)"
-            uuids = [
-                (p.get("ai_publish_uuid") or "").strip()
-                for p in ai_plans
-                if (p.get("ai_publish_uuid") or "").strip()
-            ]
-            if uuids:
-                uuid_note = f" (ai_publish_uuid={', '.join(uuids)})"
-            else:
-                uuid_note = " (未开始的任务在首次作答前 API 的 hyper_link 与 ai_publish_uuid 均为空)"
-            raise ChaoxingError(
-                f"Found AI实践 plan(s) ({names}) but task API did not expose a direct "
-                f"situationalDialogue URL{uuid_note}.\n"
-                "下一步：\n"
-                f"  1. 运行 `python3 scripts/browser/chaoxing_copilot.py open-module --course \"{args.course}\" --tab tasks` 打开任务页（注意：不是非计分的 `--tab ai-practice`）；\n"
-                "  2. 或请用户在浏览器中打开课程「任务」页点击进入 AI 实践情景对话，复制 `situationalDialogue` 完整 URL 传给 `--url <situationalDialogue_url>`。\n"
-                "硬性熔断警告：严禁猜 UUID、严禁 CDP 注入 Cookie、严禁抓前端 JS 逆向！拿不到直链或连续失败 2 次必须立即停手请求用户提供 URL。"
-            )
+    target_url, resolved = _resolve_ai_practice_target(client, args)
     info = client.get_ai_practice_info(target_url)
+    if resolved:
+        info = dict(info)
+        info["resolved_plan"] = {
+            "task_name": resolved.get("task_name"),
+            "group_sort": resolved.get("group_sort"),
+            "group_name": resolved.get("group_name"),
+            "plan_id": (resolved.get("plan") or {}).get("plan_id"),
+            "plan_name": (resolved.get("plan") or {}).get("name"),
+            "is_finish": (resolved.get("plan") or {}).get("is_finish"),
+            "url_source": resolved.get("url_source"),
+            "clean_url": resolved.get("clean_url"),
+        }
+    clean_url = info.get("clean_url") or (resolved.get("clean_url") if resolved else "") or info.get("url") or ""
     lines = [
         f"AI实践: {info['title']} ({info['start_time']} ~ {info['end_time']})",
-        f"  Pass Standard: {info['reach_standard']}分 (strict={info['score_strict_level'] or '-'}) | notAllowPaste={info['not_allow_paste']}",
-        f"  Quota: started={info['answer_count']} (remain={info['remain_answer_count']}) | "
-        f"scored={info['score_count']} (remain={info['remain_score_count']}) | limit={info['answer_count_limit']}",
-        f"  Roles: student={info['user_character']} | AI={info['ai_character']} | model={info['model_mode'] or '-'}",
-        f"  Requirement: {info['requirement'][:260]}",
-        f"  Prologue: {info['prologue'][:200]}",
-        f"  Scored Records: {len(info['answer_records'])}",
     ]
+    if resolved:
+        pl = resolved.get("plan") or {}
+        st = "DONE" if pl.get("is_finish") else "TODO"
+        lines.append(
+            f"  Plan: [Group {resolved.get('group_sort')}] {pl.get('name')} "
+            f"[{st}] (planId={pl.get('plan_id') or '-'}, via={resolved.get('url_source') or '-'})"
+        )
+    if clean_url:
+        lines.append(f"  URL: {clean_url}")
+    lines.extend(
+        [
+            f"  Pass Standard: {info['reach_standard']}分 (strict={info['score_strict_level'] or '-'}) | notAllowPaste={info['not_allow_paste']}",
+            f"  Quota: started={info['answer_count']} (remain={info['remain_answer_count']}) | "
+            f"scored={info['score_count']} (remain={info['remain_score_count']}) | limit={info['answer_count_limit']}",
+            f"  Roles: student={info['user_character']} | AI={info['ai_character']} | model={info['model_mode'] or '-'}",
+            f"  Requirement: {info['requirement'][:800]}",
+            f"  Prologue: {info['prologue'][:500]}",
+            f"  Scored Records: {len(info['answer_records'])}",
+        ]
+    )
+    if info.get("answer_records"):
+        latest = info["answer_records"][0]
+        if isinstance(latest, dict):
+            lines.append(
+                f"  Latest Record: score={latest.get('score')} | status={latest.get('statusMsg') or latest.get('status')} | time={latest.get('submitTime') or latest.get('time') or '-'}"
+            )
     if info.get("record_uuid") and info.get("record_status") == 0:
         lines.append(
             f"  Active Draft: recordUuid={info['record_uuid']} (status=0, messages={info.get('message_count', 0)})"
@@ -550,13 +592,24 @@ def cmd_dialogue_init(args: argparse.Namespace) -> int:
         return 2
     print(DIALOGUE_RISK_NOTICE, file=sys.stderr)
     client = _client_with_cookies(args)
-    res = client.dialogue_init(args.url, reuse_active=args.reuse_active)
+    target_url, resolved = _resolve_ai_practice_target(client, args)
+    res = client.dialogue_init(target_url, reuse_active=args.reuse_active)
+    if resolved:
+        res = dict(res)
+        res["url_source"] = resolved.get("url_source")
     tag = "Reused active" if res.get("reused_active") else "Initialized"
+    clean_url = res.get("clean_url") or (resolved.get("clean_url") if resolved else "") or target_url
+    lines = [
+        f"{tag} recordUuid={res['record_uuid']} (remain_started={res.get('remain_answer_count')})",
+        f"  URL: {clean_url}",
+    ]
+    if res.get("prologue"):
+        lines.append(f"  Prologue: {str(res['prologue'])[:400]}")
     _emit(
         res,
         as_json=args.json,
         out_path=args.out,
-        human_text=f"{tag} recordUuid={res['record_uuid']} (remain_started={res.get('remain_answer_count')})",
+        human_text="\n".join(lines),
     )
     return 0
 
@@ -620,7 +673,8 @@ def cmd_dialogue_send(args: argparse.Namespace) -> int:
         )
         return 2
     client = _client_with_cookies(args)
-    res = client.dialogue_send(args.url, args.record_uuid, text, attachments=args.attachment, model_id=args.model_id)
+    target_url, _ = _resolve_ai_practice_target(client, args)
+    res = client.dialogue_send(target_url, args.record_uuid, text, attachments=args.attachment, model_id=args.model_id)
     res["style_warnings"] = style_warnings
     res["style_check"] = style_res
     _emit(res, as_json=args.json, out_path=args.out, human_text=res["reply"])
@@ -633,9 +687,21 @@ def cmd_dialogue_submit(args: argparse.Namespace) -> int:
         return 2
     print(DIALOGUE_RISK_NOTICE, file=sys.stderr)
     client = _client_with_cookies(args)
-    res = client.dialogue_submit(args.url, args.record_uuid)
+    target_url, _ = _resolve_ai_practice_target(client, args)
+    res = client.dialogue_submit(target_url, args.record_uuid)
     ev = res.get("evaluation") or {}
-    _emit(res, as_json=args.json, out_path=args.out, human_text=f"Submitted recordUuid={res['record_uuid']} | score={ev.get('score')}")
+    lines = [f"Submitted recordUuid={res['record_uuid']} | score={ev.get('score')}"]
+    ev_obj = ev.get("result")
+    if isinstance(ev_obj, dict):
+        points = ev_obj.get("points")
+        if isinstance(points, list):
+            for pt in points:
+                if isinstance(pt, dict):
+                    lines.append(f"  - {pt.get('name') or '维度'}: {pt.get('score')}分")
+        summary = str(ev_obj.get("summary") or "").strip()
+        if summary:
+            lines.append(f"  Summary: {summary[:400]}")
+    _emit(res, as_json=args.json, out_path=args.out, human_text="\n".join(lines))
     return 0
 
 
@@ -831,13 +897,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_tasks.add_argument("--course", required=True, help="Course name, class name, classId, or courseId")
     p_tasks.set_defaults(func=cmd_tasks)
 
-    p_aip = sub.add_parser("ai-practice-info", parents=[common], help="Read-only metadata inspection for AI实践 situationalDialogue")
+    p_aip = sub.add_parser("ai-practice-info", parents=[common], help="Read-only metadata inspection for AI实践 situationalDialogue (pure-HTTP via --course or --url)")
     p_aip.add_argument("--url", help="Direct situationalDialogue URL (with courseid, clazzid, publishRelationUuid)")
-    p_aip.add_argument("--course", help="Optional course hint when attempting auto-discovery via `tasks`")
+    p_aip.add_argument("--course", help="Course name, class name, classId, or courseId (auto-resolves via task.chaoxing.com getToStudyUrl)")
+    p_aip.add_argument("--plan", help="Optional AI实践 plan name substring or planId (default: first unlocked unfinished AI实践)")
+    p_aip.add_argument("--include-done", action="store_true", help="When --plan is omitted, allow selecting the latest finished AI实践 instead of preferring TODO")
     p_aip.set_defaults(func=cmd_ai_practice_info)
 
-    p_di = sub.add_parser("dialogue-init", parents=[common], help="[Gated HTTP] Start situationalDialogue session (consumes 1 attempt)")
-    p_di.add_argument("--url", required=True, help="situationalDialogue URL")
+    p_di = sub.add_parser("dialogue-init", parents=[common], help="[Gated HTTP] Start situationalDialogue session (consumes 1 attempt; accepts --url or --course)")
+    p_di.add_argument("--url", help="situationalDialogue URL (or use --course [--plan])")
+    p_di.add_argument("--course", help="Course hint to auto-resolve AI实践 URL via pure HTTP (when --url is omitted)")
+    p_di.add_argument("--plan", help="Optional AI实践 plan name substring or planId (used with --course)")
+    p_di.add_argument("--include-done", action="store_true", help="Allow selecting a finished AI实践 when --plan is omitted")
     p_di.add_argument("--reuse-active", action="store_true", help="Reuse existing unfinished draft (recordStatus=0) without consuming a new attempt")
     p_di.add_argument("--ack-risk", action="store_true", help="Acknowledge quota/record risks")
     p_di.set_defaults(func=cmd_dialogue_init)
@@ -860,8 +931,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dcs.add_argument("--strict-style", action="store_true", help="Exit with code 2 if any style warning is triggered")
     p_dcs.set_defaults(func=cmd_dialogue_check_style)
 
-    p_ds = sub.add_parser("dialogue-send", parents=[common], help="[Gated HTTP] Send one turn to situationalDialogue (requires --auto-send --ack-risk)")
-    p_ds.add_argument("--url", required=True, help="situationalDialogue URL")
+    p_ds = sub.add_parser("dialogue-send", parents=[common], help="[Gated HTTP] Send one turn to situationalDialogue (built-in --strict-style; requires --auto-send --ack-risk)")
+    p_ds.add_argument("--url", help="situationalDialogue URL (recommended after init to avoid extra task-list lookups; or use --course [--plan])")
+    p_ds.add_argument("--course", help="Course hint to auto-resolve AI实践 URL when --url is omitted")
+    p_ds.add_argument("--plan", help="Optional AI实践 plan name substring or planId (used with --course)")
+    p_ds.add_argument("--include-done", action="store_true", help="Allow selecting a finished AI实践 when --plan is omitted")
     p_ds.add_argument("--record-uuid", required=True, help="recordUuid from dialogue-init")
     g_ds = p_ds.add_mutually_exclusive_group(required=True)
     g_ds.add_argument("--text", help="Message text")
@@ -880,8 +954,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ds.add_argument("--strict-style", action="store_true", help="Refuse with exit code 2 if student-chat style warnings are triggered")
     p_ds.set_defaults(func=cmd_dialogue_send)
 
-    p_dsub = sub.add_parser("dialogue-submit", parents=[common], help="[Gated HTTP] Submit situationalDialogue & parse evaluate/stream SSE score")
-    p_dsub.add_argument("--url", required=True, help="situationalDialogue URL")
+    p_dsub = sub.add_parser("dialogue-submit", parents=[common], help="[Gated HTTP] Submit situationalDialogue & parse evaluate/stream SSE score (accepts --url or --course)")
+    p_dsub.add_argument("--url", help="situationalDialogue URL (or use --course [--plan])")
+    p_dsub.add_argument("--course", help="Course hint to auto-resolve AI实践 URL when --url is omitted")
+    p_dsub.add_argument("--plan", help="Optional AI实践 plan name substring or planId (used with --course)")
+    p_dsub.add_argument("--include-done", action="store_true", help="Allow selecting a finished AI实践 when --plan is omitted")
     p_dsub.add_argument("--record-uuid", required=True, help="recordUuid from dialogue-init")
     p_dsub.add_argument("--confirm-submit", action="store_true", help="Explicitly confirm ending & scoring session")
     p_dsub.add_argument("--ack-risk", action="store_true", help="Acknowledge irreversible scoring risk")

@@ -17,6 +17,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from client import (  # noqa: E402
     ChaoxingClient,
+    _parse_situational_url_params,
+    build_clean_ai_practice_url,
     build_insert_attach_html,
     format_human_size,
     lint_student_chat_text,
@@ -63,6 +65,69 @@ class ChaoxingPureHttpTests(unittest.TestCase):
         )
         res2 = parse_evaluate_stream_sse(replaced)
         self.assertEqual(res2["score"], 91)
+
+    def test_parse_evaluate_stream_sse_live_text_frames(self) -> None:
+        raw = (
+            'data:{"type":"text","content":""}\n\n'
+            'data:{"type":"text","content":"{\\"points\\":[{\\"name\\":\\"完成度\\",\\"score\\":28}],\\"totalScore\\":91,"}\n\n'
+            'data:{"type":"text","content":"\\"summary\\":\\"表现优异\\"}"}\n\n'
+            'data:{"type":"text","content":""}\n\n'
+        )
+        res = parse_evaluate_stream_sse(raw)
+        self.assertEqual(res["score"], 91)
+        self.assertIsInstance(res["result"], dict)
+        self.assertEqual(res["result"]["summary"], "表现优异")
+        self.assertEqual(res["result"]["points"][0]["score"], 28)
+
+        # Also handle markdown-fenced JSON inside wrapped text frames
+        fenced = (
+            'data:{"type":"text","content":"```json\\n{\\"totalScore\\":86,\\"summary\\":\\"良好\\"}\\n```"}\n\n'
+        )
+        res_fenced = parse_evaluate_stream_sse(fenced)
+        self.assertEqual(res_fenced["score"], 86)
+
+    def test_clean_ai_practice_url_and_redacted_cpi_recovery(self) -> None:
+        clean = build_clean_ai_practice_url("1001", "2002", "pub-123")
+        self.assertEqual(
+            clean,
+            "https://mooc2-ans.chaoxing.com/ai-evaluate/v2/answer?courseid=1001&clazzid=2002&publishRelationUuid=pub-123",
+        )
+        self.assertNotIn("cpi=", clean)
+
+        parsed = _parse_situational_url_params(
+            "https://mooc2-ans.chaoxing.com/ai-evaluate/v2/answer"
+            "?courseid=1001&clazzid=2002&cpi=[REDACTED]&publishRelationUuid=pub-123"
+        )
+        self.assertEqual(parsed["cpi"], "")
+        self.assertEqual(parsed["clean_url"], clean)
+
+    def test_get_plan_study_url(self) -> None:
+        client = ChaoxingClient()
+        captured: dict[str, str] = {}
+
+        def fake_req(url: str, *, method: str = "GET", referer: str, data=None, extra_headers=None):
+            captured["url"] = url
+            captured["method"] = method
+            captured["referer"] = referer
+            return {
+                "code": 200,
+                "result": True,
+                "message": "success",
+                "data": {
+                    "url": "http://mooc2-ans.chaoxing.com/ai-evaluate/v2/answer?courseid=1001&clazzid=2002&cpi=999&publishRelationUuid=pub-xyz&__from=taskEngine"
+                },
+            }
+
+        client._request_json_get_or_post = fake_req  # type: ignore[method-assign]
+        res = client.get_plan_study_url("enc-tu", "enc-plan")
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured["method"], "POST")
+        self.assertIn("encryptPlanId=enc-plan", captured["url"])
+        self.assertIn("encryTaskUserId=enc-tu", captured["url"])
+        self.assertIn("studyJumpType=0", captured["url"])
+        self.assertIn("isInterface=false", captured["url"])
+        self.assertTrue(res["url"].startswith("https://mooc2-ans.chaoxing.com/ai-evaluate/v2/answer"))
+        self.assertIn("publishRelationUuid=pub-xyz", res["url"])
 
     def test_multipart_encode(self) -> None:
         body, ctype = multipart_encode("upfile", "demo.xlsx", b"PK\x03\x04test", "application/octet-stream")

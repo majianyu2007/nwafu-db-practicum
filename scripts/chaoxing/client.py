@@ -858,16 +858,33 @@ def parse_scene_chat_sse(raw_text: str) -> dict[str, Any]:
 
 
 def parse_evaluate_stream_sse(raw_text: str) -> dict[str, Any]:
-    """Parse `GET /ai-ans/ai-evaluate/v2/evaluate/stream` SSE events into score & summary."""
+    """Parse `GET /ai-ans/ai-evaluate/v2/evaluate/stream` SSE events into score & summary.
+
+    Supports both legacy raw JSON chunks (`data: {"totalScore":88,...}`) and live
+    Chaoxing wrapped text frames (`data:{"type":"text","content":"..."}`).
+    """
     events = parse_sse_events(raw_text)
     buffer_parts: list[str] = []
     statuses: list[str] = []
     steps: list[str] = []
+
+    def _extract_frame_piece(payload: str) -> str:
+        try:
+            obj = json.loads(payload)
+        except json.JSONDecodeError:
+            return payload
+        if isinstance(obj, dict) and "content" in obj and not any(
+            k in obj for k in ("totalScore", "aiScore", "score", "points")
+        ):
+            val = obj.get("content")
+            return str(val) if isinstance(val, (str, int, float)) else ""
+        return payload
+
     for ev in events:
         etype = ev["event"]
         data = ev["data"]
         if etype == "result_replace":
-            buffer_parts = [data]
+            buffer_parts = [_extract_frame_piece(data)]
         elif etype == "status":
             statuses.append(data)
         elif etype == "step":
@@ -875,21 +892,60 @@ def parse_evaluate_stream_sse(raw_text: str) -> dict[str, Any]:
         elif etype == "message":
             if data == "[DONE]":
                 continue
-            buffer_parts.append(data)
+            buffer_parts.append(_extract_frame_piece(data))
 
     merged = "".join(buffer_parts)
-    parsed_result: Any = None
-    score: Any = None
-    if merged:
+
+    def _try_parse_eval_json(text: str) -> Any:
+        candidate = text.strip()
+        if not candidate:
+            return None
+        # Unwrap optional Markdown ```json ... ``` fences
+        fence_m = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", candidate, re.IGNORECASE)
+        if fence_m:
+            candidate = fence_m.group(1).strip()
         try:
-            parsed_result = json.loads(merged)
-            if isinstance(parsed_result, dict):
-                for key in ("totalScore", "aiScore", "score"):
-                    if parsed_result.get(key) is not None:
-                        score = parsed_result[key]
-                        break
+            return json.loads(candidate)
         except json.JSONDecodeError:
-            parsed_result = None
+            pass
+        # Fallback: decode concatenated {"type":"text","content":"..."} frames
+        dec = json.JSONDecoder()
+        idx = 0
+        unwrapped_parts: list[str] = []
+        decoded_any = False
+        while idx < len(candidate):
+            while idx < len(candidate) and candidate[idx].isspace():
+                idx += 1
+            if idx >= len(candidate):
+                break
+            try:
+                obj, end = dec.raw_decode(candidate, idx)
+            except json.JSONDecodeError:
+                return None
+            decoded_any = True
+            if isinstance(obj, dict) and "content" in obj:
+                val = obj.get("content")
+                if isinstance(val, (str, int, float)):
+                    unwrapped_parts.append(str(val))
+            idx = end
+        if decoded_any and unwrapped_parts:
+            inner = "".join(unwrapped_parts).strip()
+            fence_m2 = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", inner, re.IGNORECASE)
+            if fence_m2:
+                inner = fence_m2.group(1).strip()
+            try:
+                return json.loads(inner)
+            except json.JSONDecodeError:
+                return None
+        return None
+
+    parsed_result: Any = _try_parse_eval_json(merged)
+    score: Any = None
+    if isinstance(parsed_result, dict):
+        for key in ("totalScore", "aiScore", "score"):
+            if parsed_result.get(key) is not None:
+                score = parsed_result[key]
+                break
 
     return {
         "score": score,
@@ -1048,6 +1104,22 @@ def parse_dowork_html(page_html: str, url: str = "") -> dict[str, Any]:
     }
 
 
+def build_clean_ai_practice_url(
+    course_id: str, class_id: str, publish_relation_uuid: str
+) -> str:
+    """Build a PII-free, directly reusable AI实践 URL (omits `cpi`; recovered via API)."""
+    return (
+        "https://mooc2-ans.chaoxing.com/ai-evaluate/v2/answer?"
+        + urllib.parse.urlencode(
+            {
+                "courseid": str(course_id),
+                "clazzid": str(class_id),
+                "publishRelationUuid": str(publish_relation_uuid),
+            }
+        )
+    )
+
+
 def _parse_situational_url_params(url: str) -> dict[str, str]:
     norm_url = upgrade_chaoxing_https(url.strip())
     qs = urllib.parse.parse_qs(urllib.parse.urlparse(norm_url).query)
@@ -1062,6 +1134,8 @@ def _parse_situational_url_params(url: str) -> dict[str, str]:
     course_id = _p("courseid", "courseId")
     class_id = _p("clazzid", "classId")
     cpi = _p("cpi")
+    if cpi.strip().upper() == "[REDACTED]":
+        cpi = ""
     pub_uuid = _p("publishRelationUuid")
     if not (course_id and class_id and pub_uuid):
         raise ChaoxingError(
@@ -1069,6 +1143,7 @@ def _parse_situational_url_params(url: str) -> dict[str, str]:
         )
     return {
         "url": norm_url,
+        "clean_url": build_clean_ai_practice_url(course_id, class_id, pub_uuid),
         "course_id": course_id,
         "class_id": class_id,
         "cpi": cpi,
@@ -1771,6 +1846,7 @@ class ChaoxingClient:
                 task_summary["error"] = f"Could not extract encryTaskUserId from redirect: {final_url}"
                 tasks.append(task_summary)
                 continue
+            task_summary["encry_task_user_id"] = enc_task_user_id
 
             enc_q = urllib.parse.quote(enc_task_user_id, safe="")
             task_ref = "https://task.chaoxing.com/"
@@ -1818,6 +1894,7 @@ class ChaoxingClient:
                         plans_out.append(
                             {
                                 "plan_id": str(p.get("planId") or ""),
+                                "encrypt_plan_id": str(p.get("encryptPlanId") or ""),
                                 "name": str(p.get("name") or "").strip(),
                                 "plan_type": p.get("planType"),
                                 "plan_type_name": str(p.get("planTypeName") or "").strip(),
@@ -1890,27 +1967,208 @@ class ChaoxingClient:
             "tasks": tasks,
         }
 
+    def get_plan_study_url(
+        self,
+        encry_task_user_id: str,
+        encrypt_plan_id: str,
+        *,
+        study_jump_type: int = 0,
+    ) -> dict[str, Any]:
+        """Resolve a task-engine plan's live target URL via `POST /userStudyPlan/getToStudyUrl`.
+
+        Works for unstarted AI实践 plans (where `hyperLink` and `aiPublishRelationUuid`
+        in `getPlanDataByGroupId` are initially empty), returning the official
+        `mooc2-ans.chaoxing.com/ai-evaluate/v2/answer?...&publishRelationUuid=...` URL.
+        """
+        if not (encry_task_user_id and encrypt_plan_id):
+            raise ChaoxingError("get_plan_study_url requires both encry_task_user_id and encrypt_plan_id.")
+        endpoint = (
+            "https://task.chaoxing.com/userStudyPlan/getToStudyUrl?"
+            + urllib.parse.urlencode(
+                {
+                    "encryptPlanId": encrypt_plan_id,
+                    "encryTaskUserId": encry_task_user_id,
+                    "studyJumpType": str(study_jump_type),
+                    "isInterface": "false",
+                }
+            )
+        )
+        resp = self._request_json_get_or_post(
+            endpoint,
+            method="POST",
+            referer="https://task.chaoxing.com/",
+        )
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        url = upgrade_chaoxing_https(str(data.get("url") or "").strip())
+        return {
+            "ok": bool(resp.get("result")) and bool(url),
+            "url": url,
+            "data": data,
+            "message": str(resp.get("message") or ""),
+        }
+
+    def resolve_ai_practice_plan(
+        self,
+        course_ctx: dict[str, Any],
+        *,
+        plan_query: str | None = None,
+        prefer_todo: bool = True,
+        summary: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a scored AI实践 task plan and its direct `publishRelationUuid` URL over pure HTTP.
+
+        Resolution order for the selected plan:
+        1. `hyper_link` if it already carries `situationalDialogue` or `publishRelationUuid=`
+        2. `POST https://task.chaoxing.com/userStudyPlan/getToStudyUrl` using `encry_task_user_id` + `encrypt_plan_id`
+        3. Direct URL built from `ai_publish_uuid` + `course_id` + `class_id` (when previously started)
+        """
+        task_summary = summary if summary is not None else self.get_task_engine_summary(course_ctx)
+        cid = str(task_summary.get("course_id") or course_ctx.get("course_id") or "")
+        clid = str(task_summary.get("class_id") or course_ctx.get("class_id") or "")
+
+        candidates: list[dict[str, Any]] = []
+        for t in task_summary.get("tasks") or []:
+            enc_tu = str(t.get("encry_task_user_id") or "")
+            for g in t.get("groups") or []:
+                g_allow = bool(g.get("allow_study", True))
+                for p in g.get("plans") or []:
+                    if p.get("plan_type") == 15 or "AI实践" in (p.get("plan_type_name") or ""):
+                        candidates.append(
+                            {
+                                "task_id": str(t.get("task_id") or ""),
+                                "task_name": str(t.get("name") or ""),
+                                "encry_task_user_id": enc_tu,
+                                "group_sort": g.get("sort"),
+                                "group_name": str(g.get("name") or ""),
+                                "group_allow_study": g_allow,
+                                "plan": p,
+                            }
+                        )
+
+        if not candidates:
+            raise ChaoxingError("No AI实践 plan found in task-engine summary for this course.")
+
+        selected: dict[str, Any] | None = None
+        if plan_query and plan_query.strip():
+            q = plan_query.strip()
+            q_low = q.lower()
+            for item in candidates:
+                if str(item["plan"].get("plan_id") or "") == q:
+                    selected = item
+                    break
+            if selected is None:
+                for item in candidates:
+                    if str(item["plan"].get("name") or "").strip().lower() == q_low:
+                        selected = item
+                        break
+            if selected is None:
+                matched = [
+                    item
+                    for item in candidates
+                    if q_low in f"{item['group_name']} {item['plan'].get('name', '')}".lower()
+                ]
+                if matched:
+                    # Prefer unfinished unlocked match if multiple share a substring
+                    unfinished_matched = [
+                        m for m in matched
+                        if m["group_allow_study"] and m["plan"].get("allow_study", True) and not m["plan"].get("is_finish")
+                    ]
+                    selected = unfinished_matched[0] if unfinished_matched else matched[0]
+            if selected is None:
+                avail = ", ".join(
+                    f"{c['plan'].get('name')}(planId={c['plan'].get('plan_id') or '-'}, "
+                    f"{'DONE' if c['plan'].get('is_finish') else 'TODO'})"
+                    for c in candidates
+                )
+                raise ChaoxingError(f"No AI实践 plan matching '{plan_query}'. Available: {avail}")
+        else:
+            unlocked_todo = [
+                c
+                for c in candidates
+                if c["group_allow_study"]
+                and c["plan"].get("allow_study", True)
+                and not c["plan"].get("is_finish")
+            ]
+            any_todo = [c for c in candidates if not c["plan"].get("is_finish")]
+            unlocked_any = [
+                c for c in candidates if c["group_allow_study"] and c["plan"].get("allow_study", True)
+            ]
+            if prefer_todo and unlocked_todo:
+                selected = unlocked_todo[0]
+            elif prefer_todo and any_todo:
+                selected = any_todo[0]
+            elif unlocked_any:
+                selected = unlocked_any[-1]
+            else:
+                selected = candidates[-1]
+
+        plan = selected["plan"]
+        resolved_url = ""
+        url_source = ""
+        jump_error = ""
+
+        # 1) Direct hyper_link from plan list
+        hlink = str(plan.get("hyper_link") or "").strip()
+        if hlink and ("publishRelationUuid=" in hlink or "situationalDialogue" in hlink):
+            resolved_url = upgrade_chaoxing_https(hlink)
+            url_source = "hyper_link"
+
+        # 2) Pure-HTTP task-engine jump endpoint (works for unstarted tasks!)
+        if not resolved_url:
+            enc_tu = selected["encry_task_user_id"]
+            enc_pid = str(plan.get("encrypt_plan_id") or "").strip()
+            if enc_tu and enc_pid:
+                try:
+                    jump_res = self.get_plan_study_url(enc_tu, enc_pid)
+                    cand_url = str(jump_res.get("url") or "").strip()
+                    if cand_url and (
+                        "publishRelationUuid=" in cand_url
+                        or "situationalDialogue" in cand_url
+                        or "/ai-evaluate/v2/answer" in cand_url
+                    ):
+                        resolved_url = cand_url
+                        url_source = "getToStudyUrl"
+                except ChaoxingError as exc:
+                    jump_error = str(exc)
+
+        # 3) Fallback for previously started tasks that already expose ai_publish_uuid
+        if not resolved_url:
+            ai_uuid = str(plan.get("ai_publish_uuid") or "").strip()
+            if ai_uuid and cid and clid:
+                resolved_url = build_clean_ai_practice_url(cid, clid, ai_uuid)
+                url_source = "ai_publish_uuid"
+
+        clean_url = resolved_url
+        if resolved_url:
+            try:
+                clean_url = _parse_situational_url_params(resolved_url)["clean_url"]
+            except ChaoxingError:
+                clean_url = resolved_url
+
+        return {
+            "course_id": cid,
+            "class_id": clid,
+            "task_id": selected["task_id"],
+            "task_name": selected["task_name"],
+            "group_sort": selected["group_sort"],
+            "group_name": selected["group_name"],
+            "group_allow_study": selected["group_allow_study"],
+            "plan": plan,
+            "url": resolved_url,
+            "clean_url": clean_url,
+            "url_source": url_source,
+            "jump_error": jump_error,
+            "all_ai_plans": [c["plan"] for c in candidates],
+        }
+
     def get_ai_practice_info(self, url: str) -> dict[str, Any]:
         """Read-only metadata inspection for `mooc2-ans-vue/situationalDialogue` AI实践."""
-        norm_url = upgrade_chaoxing_https(url.strip())
-        parsed = urllib.parse.urlparse(norm_url)
-        qs = urllib.parse.parse_qs(parsed.query)
-
-        def _param(*keys: str) -> str:
-            for k in keys:
-                vals = qs.get(k)
-                if vals and vals[0]:
-                    return vals[0]
-            return ""
-
-        course_id = _param("courseid", "courseId")
-        class_id = _param("clazzid", "classId")
-        cpi = _param("cpi")
-        pub_uuid = _param("publishRelationUuid")
-        if not (course_id and class_id and pub_uuid):
-            raise ChaoxingError(
-                "situationalDialogue URL must include courseid, clazzid, and publishRelationUuid query parameters."
-            )
+        params = _parse_situational_url_params(url)
+        norm_url = params["url"]
+        course_id = params["course_id"]
+        class_id = params["class_id"]
+        cpi = params["cpi"]
+        pub_uuid = params["publish_relation_uuid"]
 
         base = "https://mooc2-ans.chaoxing.com"
         ans_meta_url = f"{base}/mooc2-ans/ai-evaluate/v2/answer/answer-data-json?" + urllib.parse.urlencode(
@@ -1957,6 +2215,7 @@ class ChaoxingClient:
         )
         return {
             "url": norm_url,
+            "clean_url": params["clean_url"],
             "course_id": course_id,
             "class_id": class_id,
             "cpi": cpi_eff,
@@ -2008,6 +2267,8 @@ class ChaoxingClient:
             return {
                 "ok": True,
                 "reused_active": True,
+                "url": params["url"],
+                "clean_url": params["clean_url"],
                 "record_uuid": info["record_uuid"],
                 "answer_uuid": info.get("answer_uuid") or "",
                 "title": info.get("title"),
@@ -2048,6 +2309,8 @@ class ChaoxingClient:
         return {
             "ok": True,
             "reused_active": False,
+            "url": params["url"],
+            "clean_url": params["clean_url"],
             "record_uuid": record_uuid,
             "answer_uuid": str(data.get("answerUuid") or ""),
             "pic_preview_prefix": str(data.get("picPreviewPrefix") or ""),

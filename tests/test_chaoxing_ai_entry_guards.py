@@ -336,23 +336,169 @@ class TestChaoxingCliTasksAndFuseGuards(unittest.TestCase):
         self.assertIn("严禁抓前端 JS 逆向", msg)
         self.assertIn("2 次", msg)
 
-    def test_cmd_ai_practice_info_with_uuid_still_shows_uuid_and_fuse_warning(self) -> None:
+    def test_cmd_ai_practice_info_with_uuid_resolves_pure_http(self) -> None:
         course = self._dummy_course()
         uuid_val = "ddd450b9-9438-41e4-98be-dd36e3db8665"
         fake_client = MagicMock()
         fake_client.resolve_course.return_value = course
-        fake_client.get_course_context.return_value = {"url": course.url}
+        fake_client.get_course_context.return_value = {"url": course.url, "course_id": "1001", "class_id": "2002"}
         fake_client.get_task_engine_summary.return_value = self._base_summary(
             ai_uuid=uuid_val, hyper_link=""
         )
-        args = SimpleNamespace(url=None, course="软工2503", json=False, out=None)
-        with patch.object(chaoxing_cli, "_client_with_cookies", return_value=fake_client):
-            with self.assertRaises(ChaoxingError) as ctx:
-                chaoxing_cli.cmd_ai_practice_info(args)
-        msg = str(ctx.exception)
-        self.assertIn(f"ai_publish_uuid={uuid_val}", msg)
-        self.assertIn("--tab tasks", msg)
-        self.assertIn("严禁猜 UUID", msg)
+        fake_client.get_ai_practice_info.return_value = {
+            "url": f"https://mooc2-ans.chaoxing.com/ai-evaluate/v2/answer?courseid=1001&clazzid=2002&publishRelationUuid={uuid_val}",
+            "clean_url": f"https://mooc2-ans.chaoxing.com/ai-evaluate/v2/answer?courseid=1001&clazzid=2002&publishRelationUuid={uuid_val}",
+            "title": "AI实践-需求访谈",
+            "start_time": "2026-01-01",
+            "end_time": "2026-12-31",
+            "reach_standard": 60,
+            "score_strict_level": "normal",
+            "not_allow_paste": 1,
+            "answer_count": 1,
+            "remain_answer_count": 99,
+            "score_count": 1,
+            "remain_score_count": 99,
+            "answer_count_limit": 100,
+            "user_character": "学生",
+            "ai_character": "导师",
+            "model_mode": "platform",
+            "requirement": "完成需求访谈",
+            "prologue": "你好",
+            "answer_records": [],
+        }
+        buf = io.StringIO()
+        args = SimpleNamespace(url=None, course="软工2503", plan=None, include_done=False, json=False, out=None)
+        with patch.object(chaoxing_cli, "_client_with_cookies", return_value=fake_client), redirect_stdout(buf):
+            rc = chaoxing_cli.cmd_ai_practice_info(args)
+        self.assertEqual(rc, 0)
+        called_url = fake_client.get_ai_practice_info.call_args.args[0]
+        self.assertIn(f"publishRelationUuid={uuid_val}", called_url)
+        self.assertIn("via=ai_publish_uuid", buf.getvalue())
+
+    def test_cmd_ai_practice_info_unstarted_resolves_via_get_to_study_url(self) -> None:
+        course = self._dummy_course()
+        summary = self._base_summary(ai_uuid="", hyper_link="")
+        summary["tasks"][0]["encry_task_user_id"] = "enc-tu-demo"
+        summary["tasks"][0]["groups"][0]["plans"][0]["encrypt_plan_id"] = "enc-plan-demo"
+
+        resolved_raw = (
+            "https://mooc2-ans.chaoxing.com/ai-evaluate/v2/answer"
+            "?courseid=1001&clazzid=2002&cpi=555666777&publishRelationUuid=pub-fresh-1&__from=taskEngine"
+        )
+        clean_expected = (
+            "https://mooc2-ans.chaoxing.com/ai-evaluate/v2/answer"
+            "?courseid=1001&clazzid=2002&publishRelationUuid=pub-fresh-1"
+        )
+        fake_client = MagicMock()
+        fake_client.resolve_course.return_value = course
+        fake_client.get_course_context.return_value = {"url": course.url, "course_id": "1001", "class_id": "2002"}
+        fake_client.get_task_engine_summary.return_value = summary
+        fake_client.get_plan_study_url.return_value = {"ok": True, "url": resolved_raw, "data": {"url": resolved_raw}}
+        fake_client.get_ai_practice_info.return_value = {
+            "url": resolved_raw,
+            "clean_url": clean_expected,
+            "title": "AI实践-需求访谈",
+            "start_time": "2026-01-01",
+            "end_time": "2026-12-31",
+            "reach_standard": 60,
+            "score_strict_level": "normal",
+            "not_allow_paste": 1,
+            "answer_count": 0,
+            "remain_answer_count": 100,
+            "score_count": 0,
+            "remain_score_count": 100,
+            "answer_count_limit": 100,
+            "user_character": "学生",
+            "ai_character": "导师",
+            "model_mode": "platform",
+            "requirement": "完成需求访谈",
+            "prologue": "你好",
+            "answer_records": [],
+        }
+        buf = io.StringIO()
+        args = SimpleNamespace(url=None, course="软工2503", plan="需求访谈", include_done=False, json=False, out=None)
+        with patch.object(chaoxing_cli, "_client_with_cookies", return_value=fake_client), redirect_stdout(buf):
+            rc = chaoxing_cli.cmd_ai_practice_info(args)
+        self.assertEqual(rc, 0)
+        fake_client.get_plan_study_url.assert_called_once_with("enc-tu-demo", "enc-plan-demo")
+        fake_client.get_ai_practice_info.assert_called_once_with(resolved_raw)
+        out = buf.getvalue()
+        self.assertIn("via=getToStudyUrl", out)
+        self.assertIn(f"URL: {clean_expected}", out)
+        self.assertNotIn("555666777", out)
+
+    def test_dialogue_init_and_submit_pure_cli_with_course_flag(self) -> None:
+        course = self._dummy_course()
+        summary = self._base_summary(ai_uuid="", hyper_link="")
+        summary["tasks"][0]["encry_task_user_id"] = "enc-tu-demo"
+        summary["tasks"][0]["groups"][0]["plans"][0]["encrypt_plan_id"] = "enc-plan-demo"
+        clean_url = (
+            "https://mooc2-ans.chaoxing.com/ai-evaluate/v2/answer"
+            "?courseid=1001&clazzid=2002&publishRelationUuid=pub-fresh-2"
+        )
+        fake_client = MagicMock()
+        fake_client.resolve_course.return_value = course
+        fake_client.get_course_context.return_value = {"url": course.url, "course_id": "1001", "class_id": "2002"}
+        fake_client.get_task_engine_summary.return_value = summary
+        fake_client.get_plan_study_url.return_value = {"ok": True, "url": clean_url, "data": {"url": clean_url}}
+        fake_client.dialogue_init.return_value = {
+            "ok": True,
+            "reused_active": False,
+            "url": clean_url,
+            "clean_url": clean_url,
+            "record_uuid": "rec-123",
+            "remain_answer_count": 99,
+            "prologue": "请介绍你的设计",
+        }
+        fake_client.dialogue_submit.return_value = {
+            "ok": True,
+            "record_uuid": "rec-123",
+            "evaluation": {
+                "score": 91,
+                "result": {
+                    "totalScore": 91,
+                    "points": [{"name": "任务完成度", "score": 28}],
+                    "summary": "整体闭环完整",
+                },
+            },
+        }
+
+        buf_init = io.StringIO()
+        init_args = SimpleNamespace(
+            url=None,
+            course="软工2503",
+            plan=None,
+            include_done=False,
+            reuse_active=True,
+            ack_risk=True,
+            json=False,
+            out=None,
+        )
+        with patch.object(chaoxing_cli, "_client_with_cookies", return_value=fake_client), redirect_stdout(buf_init):
+            rc = chaoxing_cli.cmd_dialogue_init(init_args)
+        self.assertEqual(rc, 0)
+        self.assertIn("recordUuid=rec-123", buf_init.getvalue())
+        self.assertIn(f"URL: {clean_url}", buf_init.getvalue())
+
+        buf_sub = io.StringIO()
+        sub_args = SimpleNamespace(
+            url=None,
+            course="软工2503",
+            plan=None,
+            include_done=False,
+            record_uuid="rec-123",
+            confirm_submit=True,
+            ack_risk=True,
+            json=False,
+            out=None,
+        )
+        with patch.object(chaoxing_cli, "_client_with_cookies", return_value=fake_client), redirect_stdout(buf_sub):
+            rc = chaoxing_cli.cmd_dialogue_submit(sub_args)
+        self.assertEqual(rc, 0)
+        sub_out = buf_sub.getvalue()
+        self.assertIn("score=91", sub_out)
+        self.assertIn("任务完成度: 28分", sub_out)
+        self.assertIn("整体闭环完整", sub_out)
 
     def test_cmd_ai_practice_info_uses_direct_hyperlink_when_present(self) -> None:
         course = self._dummy_course()
