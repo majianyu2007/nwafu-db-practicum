@@ -1028,6 +1028,71 @@ def _seg_parallel_conflict(
     return (par_hits, cross_hits)
 
 
+def _simplify_orthogonal(
+    pts: list[tuple[float, float]],
+    eps: float = 0.5,
+) -> list[tuple[float, float]]:
+    """Remove zero-length segments and redundant collinear vertices from an orthogonal polyline."""
+    if len(pts) <= 2:
+        return list(pts)
+    dedup: list[tuple[float, float]] = [pts[0]]
+    for pt in pts[1:]:
+        if abs(pt[0] - dedup[-1][0]) > eps or abs(pt[1] - dedup[-1][1]) > eps:
+            dedup.append(pt)
+    if len(dedup) < 2:
+        return [pts[0], pts[-1]]
+    if abs(dedup[-1][0] - pts[-1][0]) > 1e-6 or abs(dedup[-1][1] - pts[-1][1]) > 1e-6:
+        dedup[-1] = pts[-1]
+    out: list[tuple[float, float]] = [dedup[0]]
+    for pt in dedup[1:]:
+        while len(out) >= 2:
+            a, b = out[-2], out[-1]
+            same_x = abs(a[0] - b[0]) <= eps and abs(b[0] - pt[0]) <= eps
+            same_y = abs(a[1] - b[1]) <= eps and abs(b[1] - pt[1]) <= eps
+            if same_x or same_y:
+                out.pop()
+            else:
+                break
+        out.append(pt)
+    return out
+
+
+def _port_normal_violations(
+    pts: list[tuple[float, float]],
+    e_side: str,
+    r_side: str,
+) -> int:
+    """Count exit/entry violations against strict outward port normals (0, 1, or 2)."""
+    clean = _simplify_orthogonal(pts)
+    if len(clean) < 2:
+        return 2
+    dx0, dy0 = clean[1][0] - clean[0][0], clean[1][1] - clean[0][1]
+    if e_side == "right":
+        exit_ok = dx0 > 0.5 and abs(dy0) < 1.0
+    elif e_side == "left":
+        exit_ok = dx0 < -0.5 and abs(dy0) < 1.0
+    elif e_side == "bottom":
+        exit_ok = dy0 > 0.5 and abs(dx0) < 1.0
+    elif e_side == "top":
+        exit_ok = dy0 < -0.5 and abs(dx0) < 1.0
+    else:
+        exit_ok = True
+
+    dx1, dy1 = clean[-1][0] - clean[-2][0], clean[-1][1] - clean[-2][1]
+    if r_side == "left":
+        enter_ok = dx1 > 0.5 and abs(dy1) < 1.0
+    elif r_side == "right":
+        enter_ok = dx1 < -0.5 and abs(dy1) < 1.0
+    elif r_side == "top":
+        enter_ok = dy1 > 0.5 and abs(dx1) < 1.0
+    elif r_side == "bottom":
+        enter_ok = dy1 < -0.5 and abs(dx1) < 1.0
+    else:
+        enter_ok = True
+
+    return (0 if exit_ok else 1) + (0 if enter_ok else 1)
+
+
 def _route_er_orthogonal(
     p0: tuple[float, float],
     p1: tuple[float, float],
@@ -1035,11 +1100,13 @@ def _route_er_orthogonal(
     r_side: str,
     other_boxes: list[tuple[float, float, float, float]],
     existing_segs: list[tuple[tuple[float, float], tuple[float, float]]] | None = None,
+    endpoint_boxes: list[tuple[float, float, float, float]] | None = None,
 ) -> list[tuple[float, float]]:
-    """Return a clean axis-aligned orthogonal polyline avoiding boxes and parallel line hugging."""
+    """Return a clean axis-aligned orthogonal polyline honoring port normals and avoiding boxes/hugs."""
     x0, y0 = p0
     x1, y1 = p1
     ex_segs = existing_segs or []
+    all_boxes = other_boxes + (endpoint_boxes or [])
     cands: list[list[tuple[float, float]]] = []
 
     if abs(y0 - y1) < 2.0 or abs(x0 - x1) < 2.0:
@@ -1049,13 +1116,14 @@ def _route_er_orthogonal(
         else:
             xm = (x0 + x1) * 0.5
             pts = [(x0, y0), (x1, y1)] if abs(x0 - x1) < 0.6 else [(x0, y0), (xm, y0), (xm, y1), (x1, y1)]
-        if _polyline_hits_any_er(pts, other_boxes) == 0:
+        pts = _simplify_orthogonal(pts)
+        if _port_normal_violations(pts, e_side, r_side) == 0 and _polyline_hits_any_er(pts, all_boxes) == 0:
             p_conf = sum(_seg_parallel_conflict(pts[i], pts[i + 1], ex_segs)[0] for i in range(len(pts) - 1))
             if p_conf == 0:
                 return pts
         cands.append(pts)
 
-    # L-bends matching exit directions first
+    # L-bends and midpoint Z-bends matching exit/entry directions first
     if e_side in ("left", "right") and r_side in ("top", "bottom"):
         cands.append([(x0, y0), (x1, y0), (x1, y1)])
         cands.append([(x0, y0), (x0, y1), (x1, y1)])
@@ -1087,24 +1155,52 @@ def _route_er_orthogonal(
             for pad in (22.0, 44.0):
                 for cand_x in (ob[0] - pad, ob[2] + pad):
                     cands.append([(x0, y0), (cand_x, y0), (cand_x, y1), (x1, y1)])
+                    if e_side in ("top", "bottom") and r_side in ("top", "bottom"):
+                        for stub_byp in (22.0, 48.0):
+                            sy_byp = y0 + (stub_byp if e_side == "bottom" else -stub_byp)
+                            ry_byp = y1 + (stub_byp if r_side == "bottom" else -stub_byp)
+                            cands.append([(x0, y0), (x0, sy_byp), (cand_x, sy_byp), (cand_x, ry_byp), (x1, ry_byp), (x1, y1)])
                 for cand_y in (ob[1] - pad, ob[3] + pad):
                     cands.append([(x0, y0), (x0, cand_y), (x1, cand_y), (x1, y1)])
+                    if e_side in ("left", "right") and r_side in ("left", "right"):
+                        for stub_byp in (22.0, 48.0):
+                            sx_byp = x0 + (stub_byp if e_side == "right" else -stub_byp)
+                            rx_byp = x1 + (stub_byp if r_side == "right" else -stub_byp)
+                            cands.append([(x0, y0), (sx_byp, y0), (sx_byp, cand_y), (rx_byp, cand_y), (rx_byp, y1), (x1, y1)])
 
-    # Stubbed U/Z exits for tight parallel avoidance when start/end share an axis
-    for stub in (26.0, 48.0):
+    # Port-normal-preserving U/S/Z stubbed detours for all (e_side, r_side) combinations
+    for stub in (22.0, 42.0, 68.0):
         sx = x0 + (stub if e_side == "right" else (-stub if e_side == "left" else 0.0))
         sy = y0 + (stub if e_side == "bottom" else (-stub if e_side == "top" else 0.0))
-        if e_side in ("left", "right"):
+        rx = x1 + (stub if r_side == "right" else (-stub if r_side == "left" else 0.0))
+        ry = y1 + (stub if r_side == "bottom" else (-stub if r_side == "top" else 0.0))
+        if e_side in ("left", "right") and r_side in ("left", "right"):
+            if e_side == r_side:
+                x_out = (max(x0, x1) + stub) if e_side == "right" else (min(x0, x1) - stub)
+                cands.append([(x0, y0), (x_out, y0), (x_out, y1), (x1, y1)])
+            for my in ((y0 + y1) * 0.5, y1 - 36.0, y1 + 36.0, y0 - 48.0, y0 + 48.0):
+                cands.append([(x0, y0), (sx, y0), (sx, my), (rx, my), (rx, y1), (x1, y1)])
+        elif e_side in ("top", "bottom") and r_side in ("top", "bottom"):
+            if e_side == r_side:
+                y_out = (max(y0, y1) + stub) if e_side == "bottom" else (min(y0, y1) - stub)
+                cands.append([(x0, y0), (x0, y_out), (x1, y_out), (x1, y1)])
+            for mx in ((x0 + x1) * 0.5, x1 - 36.0, x1 + 36.0, x0 - 48.0, x0 + 48.0):
+                cands.append([(x0, y0), (x0, sy), (mx, sy), (mx, ry), (x1, ry), (x1, y1)])
+        elif e_side in ("left", "right") and r_side in ("top", "bottom"):
+            cands.append([(x0, y0), (sx, y0), (sx, ry), (x1, ry), (x1, y1)])
             for my in (y1 - 28.0, y1 + 28.0, y0 - 48.0, y0 + 48.0):
                 cands.append([(x0, y0), (sx, y0), (sx, my), (x1, my), (x1, y1)])
         else:
+            cands.append([(x0, y0), (x0, sy), (rx, sy), (rx, y1), (x1, y1)])
             for mx in (x1 - 28.0, x1 + 28.0, x0 - 48.0, x0 + 48.0):
                 cands.append([(x0, y0), (x0, sy), (mx, sy), (mx, y1), (x1, y1)])
 
-    best = cands[0]
+    best = _simplify_orthogonal(cands[0])
     best_cost = 1e18
-    for idx_c, pts in enumerate(cands):
-        hits = _polyline_hits_any_er(pts, other_boxes)
+    for idx_c, raw_pts in enumerate(cands):
+        pts = _simplify_orthogonal(raw_pts)
+        hits = _polyline_hits_any_er(pts, all_boxes)
+        port_v = _port_normal_violations(pts, e_side, r_side)
         par_hits = 0
         cross_hits = 0
         for i in range(len(pts) - 1):
@@ -1113,7 +1209,15 @@ def _route_er_orthogonal(
             cross_hits += ch
         bends = max(0, len(pts) - 2)
         length = sum(abs(pts[i + 1][0] - pts[i][0]) + abs(pts[i + 1][1] - pts[i][1]) for i in range(len(pts) - 1))
-        cost = hits * 12000.0 + par_hits * 4500.0 + cross_hits * 180.0 + bends * 42.0 + length * 0.1 + idx_c * 0.2
+        cost = (
+            hits * 12000.0
+            + port_v * 10000.0
+            + par_hits * 4500.0
+            + cross_hits * 180.0
+            + bends * 42.0
+            + length * 0.1
+            + idx_c * 0.2
+        )
         if cost < best_cost:
             best_cost = cost
             best = pts
@@ -1691,8 +1795,18 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
             (a.left - 3.0, a.top - 3.0, a.right + 3.0, a.bottom + 3.0)
             for a in attr_nodes
         ]
+        endpoint_boxes = (
+            [
+                (enode.left + 2.0, enode.top + 2.0, enode.right - 2.0, enode.bottom - 2.0),
+                (rnode.left + 2.0, rnode.top + 2.0, rnode.right - 2.0, rnode.bottom - 2.0),
+            ]
+            if not leg["is_self"]
+            else []
+        )
         pts = _route_er_orthogonal(
-            p0, p1, leg["e_side"], leg["r_side"], other_boxes + attr_boxes, existing_segs=existing_er_segs,
+            p0, p1, leg["e_side"], leg["r_side"], other_boxes + attr_boxes,
+            existing_segs=existing_er_segs,
+            endpoint_boxes=endpoint_boxes,
         )
         routed_er_pts[leg_idx] = pts
         for k in range(len(pts) - 1):

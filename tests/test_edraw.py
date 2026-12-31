@@ -18,6 +18,7 @@ if str(EDRAW_DIR) not in sys.path:
 from edx_writer import build_edx_xml
 from layout_dfd import _rect_intersects, _segment_hits_box, build_dfd_page
 from layout_er import (
+    _port_normal_violations,
     _seg_parallel_conflict,
     _segment_hits_ellipse,
     _segment_hits_rect_any,
@@ -1184,6 +1185,54 @@ class TestEdrawRound2Fixes(unittest.TestCase):
         self.assertEqual(len(stu_cps), len(set(stu_cps)), f"Hub entity reused CPoints: {stu_cps}")
         ET.fromstring(build_edx_xml([hub_page]))
         ET.fromstring(build_svg(hub_page))
+
+    def test_er_strict_port_normals_and_no_border_hugging(self) -> None:
+        """Every orthogonal E-R edge must exit/enter strictly along its port outward normal (no border-hugging hooks)."""
+        diag_spec = {
+            "title": "对角联系出线法向回归测试",
+            "page_name": "DiagNormal",
+            "show_attributes": False,
+            "entities": [
+                {"id": "member", "name": "会员"},
+                {"id": "checkin", "name": "到店签到记录"},
+                {"id": "course", "name": "课程"},
+                {"id": "card", "name": "会员卡"},
+            ],
+            "relationships": [
+                {"id": "r_checkin", "name": "到店签到", "ends": [{"entity": "member", "card": "1"}, {"entity": "checkin", "card": "n"}]},
+                {"id": "r_reserve", "name": "预约消课", "ends": [{"entity": "member", "card": "m"}, {"entity": "course", "card": "n"}]},
+                {"id": "r_hold", "name": "办理持有", "ends": [{"entity": "member", "card": "1"}, {"entity": "card", "card": "n"}]},
+            ],
+        }
+        valid_global = json.loads((ROOT / "scripts" / "qa" / "examples" / "valid_project" / "er_global.json").read_text(encoding="utf-8"))
+        for label, spec in (
+            ("diag_spec", diag_spec),
+            ("valid_project_er_global", valid_global),
+            ("sample_er_global_rich", _sample_er_global_rich()),
+            ("sample_er_local_course", _sample_er_local_course()),
+        ):
+            page = build_er_page(spec)
+            self.assertEqual(page.errors, [])
+            nodes = {n.edraw_id: n for n in page.nodes}
+            er_edges = [e for e in page.edges if e.style == "orthogonal"]
+            for e in er_edges:
+                fn, tn = nodes[e.from_shape_id], nodes[e.to_shape_id]
+                fcp = next(c for c in fn.cpoints if c.id == e.from_cp_id)
+                tcp = next(c for c in tn.cpoints if c.id == e.to_cp_id)
+                v = _port_normal_violations(e.points, fcp.side.split("_")[0], tcp.side.split("_")[0])
+                self.assertEqual(
+                    v, 0,
+                    f"{label}: {fn.label}({fcp.side}) -> {tn.label}({tcp.side}) violates port normal: {e.points}",
+                )
+            # Also verify no tight parallel hug (< 14px) on the diagonal hub case
+            if label == "diag_spec":
+                for i in range(len(er_edges)):
+                    s1 = list(zip(er_edges[i].points, er_edges[i].points[1:]))
+                    for j in range(i + 1, len(er_edges)):
+                        s2 = list(zip(er_edges[j].points, er_edges[j].points[1:]))
+                        for seg in s1:
+                            ph, _ = _seg_parallel_conflict(seg[0], seg[1], s2, min_pitch=14.0)
+                            self.assertEqual(ph, 0, f"diag_spec parallel hug: {er_edges[i].from_uid}-{er_edges[i].to_uid} vs {er_edges[j].from_uid}-{er_edges[j].to_uid}")
 
 
 if __name__ == "__main__":

@@ -222,7 +222,26 @@ def build_standard_cpoints(width: float, height: float, kind: ShapeKind) -> list
             CPoint(12, 0.0, base_y * 0.72, "0", f"Height*{base_ratio * 0.72:.4f}", "left_b"),
         ]
 
-    if kind in ("er_entity", "tfd_action", "tfd_ledger", "tfd_card"):
+    if kind == "er_entity":
+        # Centered symmetric side ports (0.50 / 0.20 / 0.80) so horizontal E-R lines
+        # align dead-straight with diamond vertices (Height*0.50) AND adjacent parallel
+        # entity legs stay >= 15.6px apart (> 14px double-line threshold on 52px entities).
+        return [
+            CPoint(1, width * 0.5, 0.0, "Width*0.5", "0", "top"),
+            CPoint(2, width, height * 0.5, "Width*1", "Height*0.5", "right"),
+            CPoint(3, width * 0.5, height, "Width*0.5", "Height*1", "bottom"),
+            CPoint(4, 0.0, height * 0.5, "0", "Height*0.5", "left"),
+            CPoint(5, width * 0.28, 0.0, "Width*0.28", "0", "top_l"),
+            CPoint(6, width * 0.72, 0.0, "Width*0.72", "0", "top_r"),
+            CPoint(7, width, height * 0.20, "Width*1", "Height*0.20", "right_t"),
+            CPoint(8, width, height * 0.80, "Width*1", "Height*0.80", "right_b"),
+            CPoint(9, width * 0.28, height, "Width*0.28", "Height*1", "bottom_l"),
+            CPoint(10, width * 0.72, height, "Width*0.72", "Height*1", "bottom_r"),
+            CPoint(11, 0.0, height * 0.20, "0", "Height*0.20", "left_t"),
+            CPoint(12, 0.0, height * 0.80, "0", "Height*0.80", "left_b"),
+        ]
+
+    if kind in ("tfd_action", "tfd_ledger", "tfd_card"):
         # Centered symmetric side ports (0.50 / 0.28 / 0.72) so horizontal E-R and TFD
         # lines align dead-straight with diamond vertices (Height*0.50) without micro-jogs.
         return [
