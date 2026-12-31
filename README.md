@@ -73,8 +73,10 @@ python3 scripts/practicum.py check --dir ../my-db-practicum --profile release --
 │   │   ├── 三层数据流程图.edx          # 单文件多页签：L0 / L1 / 各 L2
 │   │   └── 数据字典.xlsx               # 固定 5 个 Sheet
 │   ├── 02-概念设计/
+│   │   ├── E-R图合集.edx              # 单文件多页签：全部分 E-R + 全局 E-R
 │   │   ├── 全局E-R图.edx
-│   │   └── 分E-R图_<模块>.edx
+│   │   ├── 分E-R图_<模块>.edx
+│   │   └── 分E-R图属性清单.md         # 教材 P226–227 格式图下属性文字（主码下划线）
 │   ├── 03-Oracle实施/
 │   │   ├── UTF8/                      # 01_schema / 02_data / 03_objects / 04_verify + run_all + exp/imp
 │   │   └── GBK/                       # 同上，GBK + CRLF，适配机房环境

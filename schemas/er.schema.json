@@ -56,7 +56,7 @@
       "required": ["entity", "card"],
       "properties": {
         "entity": { "type": "string", "minLength": 1 },
-        "card": { "type": "string", "pattern": "^(1|[nNmM]|0\\.\\.1|1\\.\\.1|0\\.\\.[nNmM]|1\\.\\.[nNmM])$" },
+        "card": { "type": "string", "pattern": "^(1|[nNmMpP]|0\\.\\.1|1\\.\\.1|0\\.\\.[nNmMpP]|1\\.\\.[nNmMpP])$" },
         "role": { "type": "string" }
       },
       "additionalProperties": true

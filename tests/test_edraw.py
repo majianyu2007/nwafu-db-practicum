@@ -17,7 +17,13 @@ if str(EDRAW_DIR) not in sys.path:
 
 from edx_writer import build_edx_xml
 from layout_dfd import _rect_intersects, _segment_hits_box, build_dfd_page
-from layout_er import _seg_parallel_conflict, _segment_hits_ellipse, _segment_hits_rect_any, build_er_page
+from layout_er import (
+    _seg_parallel_conflict,
+    _segment_hits_ellipse,
+    _segment_hits_rect_any,
+    build_er_page,
+    format_er_attributes_text,
+)
 from layout_tfd import build_tfd_page
 from model import estimate_text_width
 from svg_writer import build_svg
@@ -1055,6 +1061,129 @@ class TestEdrawRound2Fixes(unittest.TestCase):
                     e.label_pos[1], top_lane_y + 4.0,
                     f"TFD label '{e.label}' escaped above top swimlane ({e.label_pos[1]:.1f} < {top_lane_y:.1f})",
                 )
+
+    def test_er_video_rules_self_rel_ternary_mnp_straight_ports_and_schema(self) -> None:
+        """Verify Video 2.1/2.2 E-R rules: m:n:p ternary schema, parallel self-rel, zero horizontal jogs."""
+        qa_dir = ROOT / "scripts" / "qa"
+        if str(qa_dir) not in sys.path:
+            sys.path.insert(0, str(qa_dir))
+        from json_schema import validate_against_schema
+
+        factory_spec = {
+            "title": "某工厂物资管理——Chen 氏 E-R 图",
+            "page_name": "工厂物资管理",
+            "show_attributes": True,
+            "entities": [
+                {"id": "supplier", "name": "供应商", "attributes": [{"name": "供应商号", "pk": True}, {"name": "姓名"}, {"name": "地址"}]},
+                {"id": "project", "name": "项目", "attributes": [{"name": "项目号", "pk": True}, {"name": "预算"}, {"name": "开工日期"}]},
+                {"id": "part", "name": "零件", "attributes": [{"name": "零件号", "pk": True}, {"name": "名称"}, {"name": "规格"}]},
+                {"id": "warehouse", "name": "仓库", "attributes": [{"name": "仓库号", "pk": True}, {"name": "面积"}]},
+                {"id": "staff", "name": "职工", "attributes": [{"name": "职工号", "pk": True}, {"name": "姓名"}, {"name": "职称"}]},
+            ],
+            "relationships": [
+                {"id": "supply", "name": "供应", "ends": [{"entity": "supplier", "card": "m"}, {"entity": "project", "card": "n"}, {"entity": "part", "card": "p"}], "attributes": [{"name": "供应量"}]},
+                {"id": "store", "name": "存放", "ends": [{"entity": "warehouse", "card": "m"}, {"entity": "part", "card": "n"}], "attributes": [{"name": "库存量"}]},
+                {"id": "work", "name": "工作", "ends": [{"entity": "warehouse", "card": "1"}, {"entity": "staff", "card": "n"}]},
+                {"id": "lead", "name": "领导", "ends": [{"entity": "staff", "card": "1"}, {"entity": "staff", "card": "n"}]},
+            ],
+        }
+        # 1. JSON Schema must accept ternary cardinality 'p'
+        schema_diags = validate_against_schema(factory_spec, "er")
+        self.assertEqual(schema_diags, [], f"Ternary m:n:p rejected by er.schema.json: {schema_diags}")
+
+        page = build_er_page(factory_spec)
+        self.assertEqual(page.errors, [])
+        self.assertEqual(page.warnings, [])
+        svg = build_svg(page)
+        edx = build_edx_xml([page])
+        ET.fromstring(svg)
+        ET.fromstring(edx)
+        _assert_strict_monochrome(self, svg, edx, "factory-video-2.1")
+
+        # 2. Self-relationship (staff <-> lead) must have 2 distinct parallel straight legs, never piercing staff or lead
+        nodes_by_uid = {n.uid: n for n in page.nodes}
+        staff = nodes_by_uid["staff"]
+        lead = nodes_by_uid["lead"]
+        lead_edges = [e for e in page.edges if e.from_uid == "staff" and e.to_uid == "lead"]
+        self.assertEqual(len(lead_edges), 2)
+        self.assertNotEqual(lead_edges[0].from_cp_id, lead_edges[1].from_cp_id)
+        self.assertNotEqual(lead_edges[0].to_cp_id, lead_edges[1].to_cp_id)
+        for le in lead_edges:
+            self.assertEqual(len(le.points), 2, f"Self-rel leg should be a clean straight line, got {le.points}")
+            self.assertTrue(_is_orthogonal(le.points))
+            # Midpoint must sit strictly outside both staff and lead interiors
+            mx = (le.points[0][0] + le.points[1][0]) * 0.5
+            my = (le.points[0][1] + le.points[1][1]) * 0.5
+            self.assertFalse(staff.left + 1 < mx < staff.right - 1 and staff.top + 1 < my < staff.bottom - 1)
+            self.assertFalse(lead.left + 1 < mx < lead.right - 1 and lead.top + 1 < my < lead.bottom - 1)
+
+        # 3. Same-row horizontal Entity <-> Relationship edges must be dead-straight (zero Height*0.56 staircase jog)
+        for e in page.edges:
+            if e.style != "orthogonal":
+                continue
+            u, v = nodes_by_uid[e.from_uid], nodes_by_uid[e.to_uid]
+            if abs(u.y - v.y) < 1.0 and len(e.points) == 2:
+                self.assertAlmostEqual(e.points[0][1], e.points[1][1], places=2)
+
+        # 4. Textbook P226-227 attribute text export (MD + Typst)
+        md_txt = format_er_attributes_text([factory_spec], fmt="md")
+        typ_txt = format_er_attributes_text([factory_spec], fmt="typ")
+        self.assertIn("**供应商**（<u>供应商号</u>，姓名，地址）", md_txt)
+        self.assertIn("**供应**（供应量）", md_txt)
+        self.assertIn("*仓库*（#underline[仓库号]，面积）", typ_txt)
+        self.assertIn("*存放*（库存量）", typ_txt)
+
+    def test_er_video_semantic_warnings_and_hub_cpoint_distribution(self) -> None:
+        """Verify Video 2.1/2.2 semantic warnings and hub multi-port distribution."""
+        # Standalone single-entity attribute diagram (explicitly banned in Video 2.2)
+        solo = build_er_page({
+            "title": "孤立实体反例",
+            "entities": [{"id": "s", "name": "学生", "attributes": [{"name": "学号", "pk": True}]}],
+            "relationships": [],
+        })
+        self.assertTrue(any("不含任何联系" in w for w in solo.warnings), solo.warnings)
+
+        # Non-standard cardinality letters (1:m, p:n), missing card, isolated entity, duplicate M:N name
+        bad = build_er_page({
+            "title": "规范告警测试",
+            "show_attributes": False,
+            "entities": [
+                {"id": "a", "name": "实体A"},
+                {"id": "b", "name": "实体B"},
+                {"id": "c", "name": "实体C"},
+                {"id": "iso", "name": "孤立实体"},
+            ],
+            "relationships": [
+                {"id": "r1", "name": "关联1", "ends": [{"entity": "a", "card": "1"}, {"entity": "b", "card": "m"}]},
+                {"id": "r2", "name": "重名多对多", "ends": [{"entity": "a", "card": "p"}, {"entity": "c", "card": "n"}]},
+                {"id": "r3", "name": "重名多对多", "ends": [{"entity": "b", "card": "m"}, {"entity": "c", "card": "n"}]},
+                {"id": "r4", "name": "漏基数", "ends": [{"entity": "a", "card": ""}, {"entity": "b", "card": "1"}]},
+            ],
+        })
+        joined = "\n".join(bad.warnings)
+        self.assertIn("1:n", joined)
+        self.assertIn("m:n", joined)
+        self.assertIn("未标注联系类型", joined)
+        self.assertIn("孤立实体", joined)
+        self.assertIn("重名", joined)
+
+        # Hub entity with 10 relationships: zero shared CPoints on any single side of hub
+        hub_spec = {
+            "title": "校园卡管理系统——全局 E-R 图",
+            "show_attributes": False,
+            "entities": [{"id": "stu", "name": "学生"}] + [{"id": f"e{i}", "name": f"账单记录{i}"} for i in range(1, 11)],
+            "relationships": [
+                {"id": f"r{i}", "name": f"图书馆业务{i}", "ends": [{"entity": "stu", "card": "1"}, {"entity": f"e{i}", "card": "n"}]}
+                for i in range(1, 11)
+            ],
+        }
+        hub_page = build_er_page(hub_spec)
+        self.assertEqual(hub_page.errors, [])
+        self.assertEqual(hub_page.warnings, [])
+        stu_cps = [e.from_cp_id for e in hub_page.edges if e.from_uid == "stu"]
+        self.assertEqual(len(stu_cps), len(set(stu_cps)), f"Hub entity reused CPoints: {stu_cps}")
+        ET.fromstring(build_edx_xml([hub_page]))
+        ET.fromstring(build_svg(hub_page))
 
 
 if __name__ == "__main__":

@@ -755,22 +755,37 @@ def stage_deliverables(
 
     if prior_stages is not None:
         diag_details = (prior_stages.get("diagrams") or {}).get("details") or {}
+        diag_status = (prior_stages.get("diagrams") or {}).get("status")
         er_rel_candidates = resolve_delivery_artifacts(
             ws_root,
             prev_manifest_res,
             "diagrams",
-            (prior_stages.get("diagrams") or {}).get("status"),
+            diag_status,
             (diag_details.get("fresh_edx") or {}).get("er") or [],
         )
+        diag_all_candidates = resolve_delivery_artifacts(
+            ws_root,
+            prev_manifest_res,
+            "diagrams",
+            diag_status,
+            diag_details.get("emitted") or [],
+        )
     else:
+        diag_all_candidates = resolve_delivery_artifacts(
+            ws_root, prev_manifest_res, "diagrams", "LOCAL_REFRESH", None
+        )
         er_rel_candidates = [
             p
-            for p in resolve_delivery_artifacts(ws_root, prev_manifest_res, "diagrams", "LOCAL_REFRESH", None)
+            for p in diag_all_candidates
             if p.lower().endswith(".edx") and p.startswith(er_out_prefix)
         ]
 
     er_edx_files = [ws_root / p for p in er_rel_candidates if (ws_root / p).is_file()]
     if er_edx_files:
+        er_all_tabs_cand = next((p for p in er_edx_files if p.name == "er_all_tabs.edx"), None)
+        if er_all_tabs_cand is not None:
+            plan["02-概念设计"].append((er_all_tabs_cand, "E-R图合集.edx"))
+
         er_global_cand: Path | None = None
         if global_er_stem is not None:
             er_global_cand = next((p for p in er_edx_files if p.stem == global_er_stem), None)
@@ -778,11 +793,29 @@ def stage_deliverables(
             er_global_cand = next((p for p in er_edx_files if p.name == "er_global.edx"), None)
         if er_global_cand is not None:
             plan["02-概念设计"].append((er_global_cand, "全局E-R图.edx"))
+        local_role_stems: set[str] = set()
+        for sp in diag_specs_all.er.active_files:
+            sp_res = load_json_strict_file(sp)
+            if sp_res.status == "READY" and isinstance(sp_res.data, dict):
+                if str(sp_res.data.get("role") or "").strip().lower() == "local":
+                    local_role_stems.add(sp.stem)
         for local_edx in sorted(
-            p for p in er_edx_files if p != er_global_cand and p.stem.startswith("er_local_")
+            p
+            for p in er_edx_files
+            if p not in (er_global_cand, er_all_tabs_cand)
+            and (p.stem.startswith("er_local_") or p.stem in local_role_stems)
         ):
-            suffix = local_edx.stem[len("er_local_") :] or local_edx.stem
+            if local_edx.stem.startswith("er_local_"):
+                suffix = local_edx.stem[len("er_local_") :] or local_edx.stem
+            elif local_edx.stem.startswith("er_"):
+                suffix = local_edx.stem[len("er_") :] or local_edx.stem
+            else:
+                suffix = local_edx.stem
             plan["02-概念设计"].append((local_edx, f"分E-R图_{suffix}.edx"))
+
+    er_attrs_rel = f"{er_out_prefix}er_attributes.md"
+    if er_attrs_rel in diag_all_candidates and (ws_root / er_attrs_rel).is_file():
+        plan["02-概念设计"].append((ws_root / er_attrs_rel, "分E-R图属性清单.md"))
 
     # 03-Oracle实施
     has_sql_src = sql_src_dir.is_dir() and any(p.is_file() for p in sql_src_dir.rglob("*.sql"))

@@ -16,8 +16,8 @@
 # DFD（自动执行 DFD 四大红线检查）
 python3 scripts/edraw/generate_edraw.py --mode dfd --spec scripts/edraw/examples/sample_dfd_l1.json --out-edx out/dfd_l1.edx --out-svg out/dfd_l1.svg
 
-# Chen 氏分/全局 E-R
-python3 scripts/edraw/generate_edraw.py --mode er --spec scripts/edraw/examples/sample_er_local.json --out-edx out/er_local.edx --out-svg out/er_local.svg
+# Chen 氏分/全局 E-R（实训推荐骨架模式 + 自动导出教材 P226–227 图下属性文字清单）
+python3 scripts/edraw/generate_edraw.py --mode er --spec scripts/edraw/examples/sample_er_local.json --out-edx out/er_local.edx --out-svg out/er_local.svg --out-attrs out/er_local_attrs.typ
 
 # TFD 业务流程图
 python3 scripts/edraw/generate_edraw.py --mode tfd --spec scripts/edraw/examples/sample_tfd.json --out-edx out/tfd_lingliao.edx --out-svg out/tfd_lingliao.svg
@@ -74,11 +74,16 @@ TFD (tfd_*.json)
 | 字段 | 必填 | 说明 |
 |---|---|---|
 | `title` / `page_name` | 否 | 图标题 / 页签名称 |
-| `show_attributes` | 否 | `true`（默认，分 E-R 带属性椭圆）；`false` 输出全局 E-R 骨架 |
+| `show_attributes` | 否 | `true`（默认，向后兼容教学示例带属性椭圆）；**本课程实训分/全局 E-R 推荐设 `false`**（图内仅画实体、联系与基数，并配合 `--out-attrs <file.md\|.typ>` 导出教材 P226–227 格式图下文字属性清单，严禁把属性文字画进亿图画布） |
 | `entities` | 是 | `{"id": "student", "name": "学生", "weak": false, "attributes": [{"name": "学号", "pk": true}]}` |
 | `relationships` | 是 | `{"id": "sc", "name": "选课", "identifying": false, "ends": [{"entity": "student", "card": "m"}, {"entity": "course", "card": "n"}], "attributes": [...]}` |
 
-`ends[]` 可选 `role`；属性支持 `pk: true`（下划线）、`multivalued: true`（双椭圆）、`derived: true`（虚线椭圆）；支持二元/三元及自联系。示例见 `scripts/edraw/examples/`。
+**视频 `2.1`–`2.2` 对齐规则与自动校验**：
+- **全正交折线（禁斜线）**：所有实体↔联系连线强制正交直线/折线（`er_entity` 左右端口对齐 `Height*0.50` 零微阶梯，枢纽实体单侧 `≥4` 条腿自动均匀分配独立粘连端口）。
+- **基数规范**：二元固定 `1:1`、`1:n`、`m:n`，三元及以上引入 `p`（`m:n:p`）；漏标 `card` 或非规范字母（如 `1:m`、`p:n`）自动告警。
+- **自联系规范画法**：同一实体集内部自联系（如 `职工 — 1/n — 领导`）自动生成同侧双平行直线并粘连至菱形对称斜边。
+- **实训红线拦截**：自动告警孤立“单实体+属性”图（`relationships` 为空）、多实体图中的孤立实体、缺失 `pk: true`、以及重名多对多/多元联系。
+- `ends[]` 可选 `role`；属性支持 `pk: true`（下划线）、`multivalued: true`（双椭圆）、`derived: true`（虚线椭圆）；支持二元/三元及自联系。示例见 `scripts/edraw/examples/`。
 
 ### 3.3 `--mode tfd`
 

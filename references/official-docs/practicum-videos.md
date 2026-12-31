@@ -1,6 +1,6 @@
-# 超星实训教学视频精要（`1.1`–`1.4` 需求分析阶段）
+# 超星实训教学视频精要（`1.1`–`2.2`）
 
-来源：《2026秋数据库综合实践》（主讲：杨丽丽）章节视频 `1.1`–`1.4`。与 [`requirements-analysis-guide.md`](./requirements-analysis-guide.md) 互补，记录 PDF 未展开的实操细则与常见扣分点。
+来源：《2026秋数据库综合实践》（主讲：杨丽丽）章节视频 `1.1`–`1.4`（需求分析阶段）与 `2.1`–`2.2`（概念结构设计阶段）。与 [`requirements-analysis-guide.md`](./requirements-analysis-guide.md)、[`ch07-database-design-slides.md`](./ch07-database-design-slides.md) 互补，记录 PDF 未展开的实操细则与常见扣分点；概念结构设计两节视频的完整逐段精记见 [`conceptual-design-videos.md`](./conceptual-design-videos.md)。
 
 | 编号 | 章节 | 主题 |
 |---|---|---|
@@ -8,6 +8,8 @@
 | `1.2` | 业务流程分析 | 业务流程图（TFD）符号、推荐画法与真实业务示例 |
 | `1.3` | 数据流程图绘制 | 单据采集、统一 4 符号、三层分解与四大红线反例 |
 | `1.4` | 数据字典收集 | DD/DFD 边界、五表撰写顺序、DS 复用与评阅口径 |
+| `2.1` | 概念结构设计简介 | 三类联系与多元联系成立条件、Chen E-R 基数字母规范、工厂物资管理例题、自底向上集成与冗余权衡（详见 [`conceptual-design-videos.md`](./conceptual-design-videos.md)） |
+| `2.2` | E-R图的抽取与绘制 | 行为/单据抽实体、实体属性两条准则、单据主从拆分（销售单→销售细则）、实训“骨架图+图下文字属性”硬规与禁斜线要求（详见 [`conceptual-design-videos.md`](./conceptual-design-videos.md)） |
 
 ## 一、10 条视频增量要点
 

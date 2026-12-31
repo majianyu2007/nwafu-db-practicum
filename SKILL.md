@@ -61,7 +61,7 @@ compatibility: 需要 Python 3.10+（纯标准库即可运行检索、绘图、�
 | 事实包与上下文隔离编排 | [`references/orchestration.md`](references/orchestration.md) | `specs/project_facts.json` + 独占目录分工 |
 | 选题评估 / 交付规范与权重 | [`config/course.yaml`](config/course.yaml)、[`references/practicum-requirements/README.md`](references/practicum-requirements/README.md) | — |
 | 需求分析（TFD / 三层 DFD / 五表 DD） | [`references/official-docs/requirements-analysis-guide.md`](references/official-docs/requirements-analysis-guide.md)、[`references/edraw/README.md`](references/edraw/README.md) | `python3 scripts/edraw/generate_edraw.py --mode tfd\|dfd ...` |
-| 概念设计（分/全局 E-R） | [`references/official-docs/ch07-database-design-slides.md`](references/official-docs/ch07-database-design-slides.md)、[`references/edraw/README.md`](references/edraw/README.md) | `python3 scripts/edraw/generate_edraw.py --mode er ...` |
+| 概念设计（分/全局 E-R） | [`references/official-docs/conceptual-design-videos.md`](references/official-docs/conceptual-design-videos.md)、[`references/official-docs/ch07-database-design-slides.md`](references/official-docs/ch07-database-design-slides.md)、[`references/edraw/README.md`](references/edraw/README.md) | `python3 scripts/edraw/generate_edraw.py --mode er ... [--out-attrs <attrs.typ\|.md>]` |
 | 逻辑设计 / 3NF / 跨产物 QA | [`references/qa/README.md`](references/qa/README.md)、[`references/textbook/chapters/ch06-关系数据理论.md`](references/textbook/chapters/ch06-关系数据理论.md) | `python3 scripts/qa/check_artifacts.py --profile draft\|release ...` |
 | 表格导出（Typst / MD / 5-Sheet XLSX） | [`references/render/README.md`](references/render/README.md) | `python3 scripts/render/render_tables.py --dd <dd.json> --format all` |
 | Oracle 19c 校验与编码打包 | [`references/oracle/README.md`](references/oracle/README.md) | `validate_oracle_sql.py` / `package_sql.py --encoding both` |
@@ -76,7 +76,7 @@ compatibility: 需要 Python 3.10+（纯标准库即可运行检索、绘图、�
 
 1. **AI 情景对话熔断红线（纯 CLI 优先）**：严格区分任务引擎 `--tab tasks` 下的计分 **`situationalDialogue`（4%）** 与非计分的 **`--tab ai-practice`（`aiPracticeAssistant`）**。`cli.py whoami` 登录态有效时，**优先全程纯 HTTP CLI**（`cli.py ai-practice-info --course <课程> [--plan <任务名>]` 经 `task.chaoxing.com/userStudyPlan/getToStudyUrl` 直取直链，**不要启动托管浏览器或用 CDP 扒 DOM**）；每轮直接跑单次 `cli.py dialogue-send --strict-style`（内置前置校验，不通过退出码 2 不发网，**严禁拆成 `dialogue-check-style` + `dialogue-send` 两次调用**），开聊前一次性读齐事实包与本阶段 spec 摘要且勿通读 `scripts/chaoxing/*.py`。仅当 `getToStudyUrl` 也拿不到直链或连续失败 **2 次**时，必须**立刻停手**请用户在浏览器打开 `--tab tasks` 任务页并复制 URL 传给 `--url`；**严禁猜 UUID、严禁 CDP 强注 Cookie、严禁下载前端 JS 逆向**，且**严禁在已有不一致草稿时盲目提交**。
 2. **数据字典防偷懒与真实验收红线**：禁止批量用 `—` 敷衍 `relation` / `range` 等实质字段；生成 `.xlsx` 后必须**实际抽查每个 Sheet 的真实单元格内容**（严禁只打印 Sheet 名），并核查 **Oracle 19c UTF-8 字节长度**（中文占 3B，如 `男`/`女` 需 ≥ `CHAR(3)`/`VARCHAR2(3)`）与业务公式一致性（避免同一科目既加又减）。
-3. **亿图 / SVG 全页视觉验收红线**：必须渲染并视觉检查**全部页面**（禁止抽检）；视觉模型报错或告警必须修到通过，**严禁拿正则 bbox 脚本掩盖视觉问题**；`.edx` 为**明文 XML**，禁止用 `zipfile` 乱检或把报错强行放行。
+3. **亿图 / SVG 全页视觉验收与 E-R 交付红线**：必须渲染并视觉检查**全部页面**（禁止抽检）；视觉模型报错或告警必须修到通过，**严禁拿正则 bbox 脚本掩盖视觉问题**；`.edx` 为**明文 XML**，禁止用 `zipfile` 乱检或把报错强行放行。**E-R 阶段硬规（视频 `2.1`–`2.2`）**：含多行明细单据须拆为主表 `(1)`—组成—`(n)` 细则；分/全局 E-R 图须纯黑白紧凑排版、**全正交直线/折线（严禁斜线）**、图内仅画实体/联系/基数（`1:1`/`1:n`/`m:n`/`m:n:p`），**严禁提交孤立“单实体+属性”图**；属性须按教材 P226–227 格式（主码加下划线）写在论文各分 E-R 图下方文字中（用 `--out-attrs` 导出，**严禁画进亿图画布**）。
 
 ## 四、关键执行协议
 

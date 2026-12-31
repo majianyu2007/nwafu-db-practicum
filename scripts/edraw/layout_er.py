@@ -16,6 +16,7 @@ from collections import defaultdict, deque
 from typing import Any
 
 from model import (
+    CPoint,
     DiagramPage,
     EdgeConnector,
     NodeShape,
@@ -29,20 +30,291 @@ _FILL_ATTR = "#FFFFFF"
 _FILL_ATTR_PK = "#FFFFFF"
 _STROKE_DARK = "#000000"
 
+_WRAP_BREAK_SUFFIXES = (
+    "信息记录", "进入记录", "修改记录", "使用记录", "缺货记录", "充值记录",
+    "消费细则", "清单细则", "单细则", "明细", "细则", "记录", "清单", "账单",
+    "信息", "流水", "通知单", "进入", "借书", "管理",
+)
 
-def _size_entity(name: str) -> tuple[float, float]:
-    w = max(110.0, min(196.0, estimate_text_width(name, 12.0) + 34.0))
-    return (w, 54.0)
+
+def _wrap_er_label(name: str, max_chars: int) -> str:
+    """Wrap long CJK/mixed E-R entity or relationship labels into 2 balanced lines."""
+    s = name.strip()
+    if "\n" in s or len(s) <= max_chars:
+        return s
+    # Only wrap primarily CJK labels cleanly without splitting ASCII words mid-token
+    if all(ord(ch) < 0x2E80 for ch in s):
+        return s
+    for suf in _WRAP_BREAK_SUFFIXES:
+        if s.endswith(suf) and len(s) > len(suf) >= 2:
+            head = s[: -len(suf)]
+            if 2 <= len(head) <= max_chars + 1 and len(suf) <= max_chars + 1:
+                return f"{head}\n{suf}"
+    split_at = (len(s) + 1) // 2
+    if split_at < 2:
+        return s
+    return f"{s[:split_at]}\n{s[split_at:]}"
 
 
-def _size_rel(name: str) -> tuple[float, float]:
-    w = max(112.0, min(186.0, estimate_text_width(name, 11.5) * 1.40 + 40.0))
-    return (w, 68.0)
+def _size_entity(name: str) -> tuple[str, float, float]:
+    wrapped = _wrap_er_label(name, 6)
+    lines = wrapped.splitlines() or [name]
+    max_tw = max(estimate_text_width(ln, 12.0) for ln in lines)
+    w = max(106.0, min(176.0, max_tw + 32.0))
+    h = 52.0 if len(lines) == 1 else 62.0
+    return (wrapped, w, h)
+
+
+def _size_rel(name: str) -> tuple[str, float, float]:
+    wrapped = _wrap_er_label(name, 4)
+    lines = wrapped.splitlines() or [name]
+    max_tw = max(estimate_text_width(ln, 11.5) for ln in lines)
+    if len(lines) == 1:
+        w = max(112.0, min(186.0, max_tw * 1.48 + 38.0))
+        h = 66.0
+    else:
+        w = max(124.0, min(192.0, max_tw * 1.72 + 42.0))
+        h = 78.0
+    return (wrapped, w, h)
 
 
 def _size_attr(name: str) -> tuple[float, float]:
     w = max(84.0, min(172.0, estimate_text_width(name, 10.5) + 30.0))
     return (w, 42.0)
+
+
+def _normalize_attr_item(attr: Any) -> dict[str, Any]:
+    """Normalize string or dict attribute spec entries to a dict."""
+    if isinstance(attr, str):
+        return {"name": attr.strip()}
+    if isinstance(attr, dict):
+        return attr
+    return {"name": ""}
+
+
+def _dedup_angles(occupied: list[float], tol: float = 1e-3) -> list[float]:
+    """Sort & deduplicate normalized angles so duplicate rays (e.g. self-relationships) never create fake 360° gaps."""
+    raw = sorted(_normalize_angle(a) for a in occupied)
+    dedup: list[float] = []
+    for a in raw:
+        if not dedup or abs(a - dedup[-1]) > tol:
+            dedup.append(a)
+    if len(dedup) > 1 and (2.0 * math.pi - dedup[-1] + dedup[0]) <= tol:
+        dedup.pop()
+    return dedup
+
+
+def _append_cpoint(node: NodeShape, x: float, y: float, fx: str, fy: str, side: str) -> int:
+    """Append a new glued CPoint to a NodeShape and return its 1-based ID."""
+    new_id = max((cp.id for cp in node.cpoints), default=0) + 1
+    node.cpoints.append(CPoint(new_id, x, y, fx, fy, side))
+    return new_id
+
+
+def _assign_side_cpoints(
+    node: NodeShape,
+    side: str,
+    reqs: list[tuple[int, float]],
+) -> dict[int, int]:
+    """Assign clean, collision-free CPoint IDs along one side of a node.
+
+    - Preserves dead-straight center port for collinear legs when 2 legs share a side.
+    - Dynamically adds evenly distributed glued CPoints on hub entities with >= 4 legs on one side.
+    """
+    out: dict[int, int] = {}
+    n = len(reqs)
+    if n == 0:
+        return out
+    has_12 = len(node.cpoints) >= 12
+    if not has_12 or n == 1:
+        cp_id = {"top": 1, "right": 2, "bottom": 3, "left": 4}.get(side, 1)
+        for leg_idx, _ in reqs:
+            out[leg_idx] = cp_id
+        return out
+
+    slots = {
+        "top": (5, 1, 6),
+        "right": (7, 2, 8),
+        "bottom": (9, 3, 10),
+        "left": (11, 4, 12),
+    }[side]
+    center_coord = node.y if side in ("left", "right") else node.x
+
+    if n == 2:
+        (l0, c0), (l1, c1) = reqs[0], reqs[1]
+        d0 = abs(c0 - center_coord)
+        d1 = abs(c1 - center_coord)
+        if d0 < 14.0 and d0 <= d1:
+            out[l0] = slots[1]
+            out[l1] = slots[2] if c1 >= center_coord else slots[0]
+        elif d1 < 14.0 and d1 < d0:
+            out[l1] = slots[1]
+            out[l0] = slots[0] if c0 <= center_coord else slots[2]
+        else:
+            out[l0] = slots[0]
+            out[l1] = slots[2]
+        return out
+
+    if n == 3:
+        for i, (leg_idx, _) in enumerate(reqs):
+            out[leg_idx] = slots[i]
+        return out
+
+    # Hub side with >= 4 legs: preserve exact 0.50 center port for any collinear leg,
+    # distributing remaining legs cleanly on either side across [0.14, 0.86].
+    collinear_i: int | None = None
+    best_cd = 12.0
+    for i, (_leg_idx, coord) in enumerate(reqs):
+        d = abs(coord - center_coord)
+        if d < best_cd:
+            best_cd = d
+            collinear_i = i
+
+    ratios: list[float] = []
+    if collinear_i is not None and 0 < collinear_i < n - 1:
+        left_n = collinear_i
+        right_n = n - 1 - collinear_i
+        left_ratios = [0.14 + 0.22 * (k / max(1, left_n - 1)) for k in range(left_n)] if left_n > 1 else [0.22]
+        right_ratios = [0.64 + 0.22 * (k / max(1, right_n - 1)) for k in range(right_n)] if right_n > 1 else [0.78]
+        ratios = left_ratios + [0.50] + right_ratios
+    else:
+        ratios = [0.16 + 0.68 * (i / (n - 1)) for i in range(n)]
+
+    for i, (leg_idx, _) in enumerate(reqs):
+        ratio = ratios[i]
+        if side == "top":
+            cp_id = _append_cpoint(node, node.width * ratio, 0.0, f"Width*{ratio:.4f}", "0", "top")
+        elif side == "bottom":
+            cp_id = _append_cpoint(node, node.width * ratio, node.height, f"Width*{ratio:.4f}", "Height*1", "bottom")
+        elif side == "left":
+            cp_id = _append_cpoint(node, 0.0, node.height * ratio, "0", f"Height*{ratio:.4f}", "left")
+        else:
+            cp_id = _append_cpoint(node, node.width, node.height * ratio, "Width*1", f"Height*{ratio:.4f}", "right")
+        out[leg_idx] = cp_id
+    return out
+
+
+def _build_self_rel_cpoints(
+    enode: NodeShape,
+    rnode: NodeShape,
+    e_side: str,
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Create two symmetric glued CPoint pairs for textbook parallel self-relationships (e.g. 职工 — 1/n — 领导)."""
+    if e_side in ("top", "bottom"):
+        dx = min(enode.width * 0.22, rnode.width * 0.24)
+        er0 = 0.5 - dx / enode.width
+        er1 = 0.5 + dx / enode.width
+        ey = 0.0 if e_side == "top" else enode.height
+        efy = "0" if e_side == "top" else "Height*1"
+        ecp0 = _append_cpoint(enode, enode.width * er0, ey, f"Width*{er0:.4f}", efy, e_side)
+        ecp1 = _append_cpoint(enode, enode.width * er1, ey, f"Width*{er1:.4f}", efy, e_side)
+
+        u = max(0.06, min(0.42, dx / rnode.width))
+        rr0 = 0.5 - u
+        rr1 = 0.5 + u
+        # Diamond boundary: top edges at y=u*h (when r below e); bottom edges at y=(1-u)*h (when r above e)
+        ry_ratio = (1.0 - u) if e_side == "top" else u
+        r_side_tag = "bottom" if e_side == "top" else "top"
+        rcp0 = _append_cpoint(
+            rnode, rnode.width * rr0, rnode.height * ry_ratio,
+            f"Width*{rr0:.4f}", f"Height*{ry_ratio:.4f}", r_side_tag,
+        )
+        rcp1 = _append_cpoint(
+            rnode, rnode.width * rr1, rnode.height * ry_ratio,
+            f"Width*{rr1:.4f}", f"Height*{ry_ratio:.4f}", r_side_tag,
+        )
+        return ((ecp0, rcp0), (ecp1, rcp1))
+
+    dy = min(enode.height * 0.24, rnode.height * 0.22)
+    er0 = 0.5 - dy / enode.height
+    er1 = 0.5 + dy / enode.height
+    ex = 0.0 if e_side == "left" else enode.width
+    efx = "0" if e_side == "left" else "Width*1"
+    ecp0 = _append_cpoint(enode, ex, enode.height * er0, efx, f"Height*{er0:.4f}", e_side)
+    ecp1 = _append_cpoint(enode, ex, enode.height * er1, efx, f"Height*{er1:.4f}", e_side)
+
+    v = max(0.06, min(0.42, dy / rnode.height))
+    rr0 = 0.5 - v
+    rr1 = 0.5 + v
+    rx_ratio = (1.0 - v) if e_side == "left" else v
+    r_side_tag = "right" if e_side == "left" else "left"
+    rcp0 = _append_cpoint(
+        rnode, rnode.width * rx_ratio, rnode.height * rr0,
+        f"Width*{rx_ratio:.4f}", f"Height*{rr0:.4f}", r_side_tag,
+    )
+    rcp1 = _append_cpoint(
+        rnode, rnode.width * rx_ratio, rnode.height * rr1,
+        f"Width*{rx_ratio:.4f}", f"Height*{rr1:.4f}", r_side_tag,
+    )
+    return ((ecp0, rcp0), (ecp1, rcp1))
+
+
+def format_er_attributes_text(specs: list[dict[str, Any]], *, fmt: str = "md") -> str:
+    """Format NWAFU / Wang Shan P226-227 under-figure entity & relationship attribute lists.
+
+    Matches video 2.2 official submission norm: diagrams show Entity-Relationship skeletons only,
+    while attributes are listed below each local E-R diagram in text with primary keys underlined.
+    """
+    is_typ = fmt.strip().lower() == "typ"
+
+    def _fmt_attr_list(raw_attrs: list[Any]) -> str:
+        parts: list[str] = []
+        for raw in raw_attrs:
+            a = _normalize_attr_item(raw)
+            aname = str(a.get("name", "")).strip()
+            if not aname:
+                continue
+            if bool(a.get("pk", False)):
+                parts.append(f"#underline[{aname}]" if is_typ else f"<u>{aname}</u>")
+            else:
+                parts.append(aname)
+        return "，".join(parts)
+
+    blocks: list[str] = []
+    for idx, spec in enumerate(specs, start=1):
+        heading = str(spec.get("title") or spec.get("page_name") or f"E-R 图 {idx}").strip()
+        ent_lines: list[str] = []
+        for e in spec.get("entities") or []:
+            if not isinstance(e, dict):
+                continue
+            attrs = list(e.get("attributes") or [])
+            if not attrs:
+                continue
+            ename = str(e.get("name") or e.get("id") or "").strip()
+            joined = _fmt_attr_list(attrs)
+            if joined:
+                if is_typ:
+                    ent_lines.append(f"- *{ename}*（{joined}）")
+                else:
+                    ent_lines.append(f"- **{ename}**（{joined}）")
+        rel_lines: list[str] = []
+        for r in spec.get("relationships") or []:
+            if not isinstance(r, dict):
+                continue
+            attrs = list(r.get("attributes") or [])
+            if not attrs:
+                continue
+            rname = str(r.get("name") or r.get("id") or "").strip()
+            joined = _fmt_attr_list(attrs)
+            if joined:
+                if is_typ:
+                    rel_lines.append(f"- *{rname}*（{joined}）")
+                else:
+                    rel_lines.append(f"- **{rname}**（{joined}）")
+        if not ent_lines and not rel_lines:
+            continue
+        sec_lines: list[str] = []
+        if len(specs) > 1:
+            sec_lines.append(f"=== {heading}" if is_typ else f"### {heading}")
+        if ent_lines:
+            sec_lines.append("各实体属性如下（带下划线者为主码）：")
+            sec_lines.extend(ent_lines)
+        if rel_lines:
+            sec_lines.append("联系属性如下：")
+            sec_lines.extend(rel_lines)
+        blocks.append("\n".join(sec_lines))
+
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
 def _closest_cpoint(node: NodeShape, target_x: float, target_y: float) -> int:
@@ -76,7 +348,7 @@ def _largest_free_arc(
     """Return (start_angle, span) of a clean angular fan well clear of incident edges."""
     if not occupied:
         return (prefer_angle - math.radians(80), math.radians(160))
-    angles = sorted(_normalize_angle(a) for a in occupied)
+    angles = _dedup_angles(occupied)
     gaps: list[tuple[float, float, float]] = []
     for i in range(len(angles)):
         a0 = angles[i]
@@ -111,7 +383,7 @@ def _free_arcs(
     """Return usable angular arcs sorted by quality (largest + closest to prefer_angle)."""
     if not occupied:
         return [(prefer_angle - math.radians(85), math.radians(170))]
-    angles = sorted(_normalize_angle(a) for a in occupied)
+    angles = _dedup_angles(occupied)
     base_clear = max(math.radians(30), oval_clearance_rad)
     arcs: list[tuple[float, float, float]] = []
     for i in range(len(angles)):
@@ -896,7 +1168,7 @@ def _place_cardinality_label(
         ql = math.hypot(qdx, qdy) or 1.0
         qux, quy = qdx / ql, qdy / ql
         qnx, qny = -quy, qux
-        for d in (18.0, 32.0):
+        for d in (18.0, 32.0, 48.0):
             if d < ql - 8.0:
                 for perp in (15.0, 25.0):
                     for sgn in perp_order:
@@ -926,8 +1198,8 @@ def _place_cardinality_label(
                 cost += 3000.0
         # Avoid sitting directly on or next to attribute spokes
         for sa, sb in a_spokes:
-            if _segment_hits_rect_any(sa, sb, box, pad=7.0):
-                cost += 2600.0
+            if _segment_hits_rect_any(sa, sb, box, pad=11.0):
+                cost += 3400.0
         if cost < best_cost:
             best_cost = cost
             best = (cx, cy)
@@ -1032,28 +1304,86 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
             errors.append(f"Duplicate entity id '{eid}'")
         ent_ids.append(eid)
         ent_by_id[eid] = e
-        if show_attrs and e.get("attributes"):
-            if not any(bool(a.get("pk", False)) for a in e["attributes"]):
+        raw_e_attrs = [_normalize_attr_item(a) for a in (e.get("attributes") or [])]
+        if raw_e_attrs:
+            if not any(bool(a.get("pk", False)) for a in raw_e_attrs):
                 warnings.append(f"[Chen E-R提示] 实体 '{e.get('name', eid)}' 未标记任何主码属性 (pk: true)")
+
+    if not relationships:
+        warnings.append(
+            "[课程规范提示] 当前 E-R 图不含任何联系（视频 2.2 明确要求禁止提交孤立的“单实体+属性”图，应绘制包含实体与联系的分/全局 E-R 图）"
+        )
 
     rel_ids: list[str] = []
     rel_ends_ids: dict[str, list[str]] = {}
+    ent_degree: dict[str, int] = defaultdict(int)
+    mn_rel_names: dict[str, list[str]] = defaultdict(list)
+
+    def _card_base(card_str: str) -> str:
+        s = card_str.strip().lower()
+        if ".." in s:
+            s = s.split("..")[-1].strip()
+        return s
+
     for idx, r in enumerate(relationships, start=1):
         rid = str(r.get("id", f"R{idx}")).strip()
+        rname = str(r.get("name", rid)).strip()
         if rid in ent_by_id or rid in rel_ends_ids:
             errors.append(f"Duplicate relationship/entity id '{rid}'")
         rel_ids.append(rid)
         ends = list(r.get("ends", []))
         if len(ends) < 2:
-            warnings.append(f"[Chen E-R提示] 联系 '{r.get('name', rid)}' 连接实体少于 2 个")
+            warnings.append(f"[Chen E-R提示] 联系 '{rname}' 连接实体少于 2 个")
         valid_ends: list[str] = []
+        raw_cards: list[str] = []
         for end in ends:
             target = str(end.get("entity", "")).strip()
+            c_str = str(end.get("card", "")).strip()
+            raw_cards.append(c_str)
+            if not c_str:
+                warnings.append(f"[Chen E-R规范] 联系 '{rname}' 与实体 '{target or '?'}' 的连线未标注联系类型 (1/n/m/p)")
             if target not in ent_by_id:
                 errors.append(f"Relationship '{rid}' references unknown entity '{target}'")
             else:
                 valid_ends.append(target)
+                ent_degree[target] += 1
         rel_ends_ids[rid] = valid_ends
+
+        # Validate Wang Shan / Video 2.1 cardinality letter conventions (1:1, 1:n, m:n, m:n:p)
+        non_empty_bases = [_card_base(c) for c in raw_cards if c]
+        if len(ends) == 2 and len(non_empty_bases) == 2:
+            b0, b1 = non_empty_bases[0], non_empty_bases[1]
+            if (b0 == "1") != (b1 == "1"):
+                other = b1 if b0 == "1" else b0
+                if other != "n":
+                    warnings.append(
+                        f"[Chen E-R规范] 二元一对多联系 '{rname}' 建议规范标注为 1:n（当前为 {raw_cards[0]}:{raw_cards[1]}）"
+                    )
+            elif b0 != "1" and b1 != "1":
+                mn_rel_names[rname].append(rid)
+                if {b0, b1} != {"m", "n"}:
+                    warnings.append(
+                        f"[Chen E-R规范] 二元多对多联系 '{rname}' 建议规范标注为 m:n（当前为 {raw_cards[0]}:{raw_cards[1]}）"
+                    )
+        elif len(ends) >= 3:
+            mn_rel_names[rname].append(rid)
+            if len(non_empty_bases) == 3 and all(b != "1" for b in non_empty_bases):
+                if set(non_empty_bases) != {"m", "n", "p"}:
+                    warnings.append(
+                        f"[Chen E-R规范] 三元多对多联系 '{rname}' 建议规范标注为 m:n:p（当前为 {':'.join(raw_cards)}）"
+                    )
+
+    if len(ent_ids) >= 2 and relationships:
+        for eid in ent_ids:
+            if ent_degree[eid] == 0:
+                ename = str(ent_by_id[eid].get("name", eid)).strip()
+                warnings.append(f"[Chen E-R提示] 实体 '{ename}' ({eid}) 未参与任何联系（孤立实体）")
+
+    for rname, rids in mn_rel_names.items():
+        if len(rids) > 1:
+            warnings.append(
+                f"[Chen E-R提示] 多个多对多/多元联系重名 '{rname}' ({', '.join(rids)})，转换为独立关系表时易冲突，建议加序号或细化动词"
+            )
 
     has_any_attrs = show_attrs and (
         any(bool(e.get("attributes")) for e in entities)
@@ -1095,7 +1425,7 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
     for e in entities:
         eid = str(e["id"]).strip()
         name = str(e.get("name", eid)).strip()
-        w, h = _size_entity(name)
+        wrapped_name, w, h = _size_entity(name)
         sx, sy = skeleton[eid]
         if e.get("x") is not None:
             sx = float(e["x"])
@@ -1103,7 +1433,7 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
             sy = float(e["y"])
         node = NodeShape(
             uid=eid, edraw_id=next_id, kind="er_entity",
-            x=sx, y=sy, width=w, height=h, label=name,
+            x=sx, y=sy, width=w, height=h, label=wrapped_name,
             fill=_FILL_ENTITY, stroke=_STROKE_DARK, stroke_width=1.8,
             double_border=bool(e.get("weak", False)), bold=True, font_size=12.0,
             cpoints=build_standard_cpoints(w, h, "er_entity"),
@@ -1115,7 +1445,7 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
     for idx, r in enumerate(relationships, start=1):
         rid = str(r.get("id", f"R{idx}")).strip()
         name = str(r.get("name", rid)).strip()
-        w, h = _size_rel(name)
+        wrapped_name, w, h = _size_rel(name)
         sx, sy = skeleton[rid]
         if r.get("x") is not None:
             sx = float(r["x"])
@@ -1123,7 +1453,7 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
             sy = float(r["y"])
         node = NodeShape(
             uid=rid, edraw_id=next_id, kind="er_relationship",
-            x=sx, y=sy, width=w, height=h, label=name,
+            x=sx, y=sy, width=w, height=h, label=wrapped_name,
             fill=_FILL_REL, stroke=_STROKE_DARK, stroke_width=1.8,
             double_border=bool(r.get("identifying", False)), bold=True, font_size=11.5,
             cpoints=build_standard_cpoints(w, h, "er_relationship"),
@@ -1196,7 +1526,8 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
                 r_bump = 68.0 if (stagger and i % 2 == 1) else 0.0
                 placements.append((ang, r_bump, i))
 
-        for i, a in enumerate(attrs):
+        for i, raw_a in enumerate(attrs):
+            a = _normalize_attr_item(raw_a)
             aname = str(a.get("name", "")).strip()
             if not aname:
                 continue
@@ -1229,18 +1560,29 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         rid = str(r.get("id", f"R{idx}")).strip()
         _add_attributes(rid, list(r.get("attributes", [])))
 
-    # 3. Compact empty space between grid rows/columns (eliminates blank bands like er_local_course)
-    if attr_nodes and not has_manual_pos:
-        _compact_grid_bands(fixed_nodes, attr_nodes, parent_by_attr, grid_pos, pad_x=38.0, pad_y=34.0)
+    # 3. Compact empty space between grid rows/columns in BOTH attribute & skeleton modes
+    #    (video 2.2 explicitly stresses compact layout & short wires for paper readability)
+    if not has_manual_pos:
+        if attr_nodes:
+            _compact_grid_bands(fixed_nodes, attr_nodes, parent_by_attr, grid_pos, pad_x=32.0, pad_y=22.0)
+        else:
+            _compact_grid_bands(fixed_nodes, [], {}, grid_pos, pad_x=58.0, pad_y=50.0)
 
     # 4. Pre-plan Entity <-> Relationship orthogonal edges BEFORE final attribute relaxation
-    #    Claim cardinal legs on diamonds first so diagonal legs pick FREE vertices (prevents false double-lines!)
+    #    Detect self-relationships (same entity twice on one diamond) for clean parallel same-side routing;
+    #    claim cardinal legs on diamonds first so diagonal legs pick FREE vertices (prevents false double-lines!)
     er_legs: list[dict[str, Any]] = []
     side_reqs: dict[tuple[str, str], list[tuple[int, float]]] = defaultdict(list)
-    raw_legs: list[tuple[int, int, str, str, str, str, int]] = []
+    raw_legs: list[tuple[int, float, int, str, str, str, str, int, bool]] = []
+    self_rel_pairs: set[tuple[str, str]] = set()
     for idx, r in enumerate(relationships, start=1):
         rid = str(r.get("id", f"R{idx}")).strip()
         ends = list(r.get("ends", []))
+        e_counts: dict[str, int] = defaultdict(int)
+        for end in ends:
+            eid = str(end.get("entity", "")).strip()
+            if eid in nodes_by_uid:
+                e_counts[eid] += 1
         seen_e: dict[str, int] = defaultdict(int)
         for end in ends:
             eid = str(end.get("entity", "")).strip()
@@ -1248,18 +1590,29 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
                 continue
             dup_i = seen_e[eid]
             seen_e[eid] += 1
+            is_self_pair = e_counts[eid] == 2
+            if is_self_pair:
+                self_rel_pairs.add((eid, rid))
             enode, rnode = nodes_by_uid[eid], nodes_by_uid[rid]
             is_cardinal = 0 if (abs(enode.x - rnode.x) < 20.0 or abs(enode.y - rnode.y) < 20.0) else 1
             dist_er = abs(enode.x - rnode.x) + abs(enode.y - rnode.y)
-            raw_legs.append((is_cardinal, dist_er, len(raw_legs), eid, rid, str(end.get("card", "")).strip(), str(end.get("role", "")).strip(), dup_i))
+            raw_legs.append((
+                is_cardinal, dist_er, len(raw_legs), eid, rid,
+                str(end.get("card", "")).strip(), str(end.get("role", "")).strip(), dup_i, is_self_pair,
+            ))
 
     # Assign closest cardinal legs first so diamonds reserve their direct vertex cleanly
     claimed_r_sides: dict[str, set[str]] = defaultdict(set)
     chosen_sides: dict[int, tuple[str, str]] = {}
-    for is_cardinal, _dist_er, orig_i, eid, rid, _card, _role, dup_i in sorted(raw_legs):
+    for is_cardinal, _dist_er, orig_i, eid, rid, _card, _role, dup_i, is_self_pair in sorted(raw_legs):
         enode, rnode = nodes_by_uid[eid], nodes_by_uid[rid]
         e_side = _pick_er_side(enode, rnode.x, rnode.y)
         r_side = _pick_er_side(rnode, enode.x, enode.y)
+        if is_self_pair:
+            # Both legs of a self-relationship share the adjacent facing side cleanly in parallel
+            claimed_r_sides[rid].add(r_side)
+            chosen_sides[orig_i] = (e_side, r_side)
+            continue
         if dup_i > 0:
             e_side = "top" if e_side != "top" else "bottom"
             r_side = "top" if r_side != "top" else "bottom"
@@ -1278,7 +1631,10 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         claimed_r_sides[rid].add(r_side)
         chosen_sides[orig_i] = (e_side, r_side)
 
-    for _, _, orig_i, eid, rid, card, role, _dup_i in raw_legs:
+    cp_assign: dict[tuple[int, str], int] = {}
+    self_rel_cp_cache: dict[tuple[str, str], tuple[tuple[int, int], tuple[int, int]]] = {}
+
+    for _, _, orig_i, eid, rid, card, role, dup_i, is_self_pair in raw_legs:
         enode, rnode = nodes_by_uid[eid], nodes_by_uid[rid]
         e_side, r_side = chosen_sides[orig_i]
         leg_idx = len(er_legs)
@@ -1286,18 +1642,26 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
             "eid": eid, "rid": rid,
             "card": card, "role": role,
             "e_side": e_side, "r_side": r_side,
+            "is_self": is_self_pair, "dup_i": dup_i,
         })
-        ek = rnode.y if e_side in ("left", "right") else rnode.x
-        rk = enode.y if r_side in ("left", "right") else enode.x
-        side_reqs[(eid, e_side)].append((leg_idx, ek))
-        side_reqs[(rid, r_side)].append((leg_idx, rk))
+        if is_self_pair:
+            if (eid, rid) not in self_rel_cp_cache:
+                self_rel_cp_cache[(eid, rid)] = _build_self_rel_cpoints(enode, rnode, e_side)
+            ecp_id, rcp_id = self_rel_cp_cache[(eid, rid)][dup_i]
+            cp_assign[(leg_idx, eid)] = ecp_id
+            cp_assign[(leg_idx, rid)] = rcp_id
+        else:
+            ek = rnode.y if e_side in ("left", "right") else rnode.x
+            rk = enode.y if r_side in ("left", "right") else enode.x
+            side_reqs[(eid, e_side)].append((leg_idx, ek))
+            side_reqs[(rid, r_side)].append((leg_idx, rk))
 
-    cp_assign: dict[tuple[int, str], int] = {}
     for (uid, side), reqs in side_reqs.items():
         reqs.sort(key=lambda t: (t[1], t[0]))
         node = nodes_by_uid[uid]
-        for slot_i, (leg_idx, _) in enumerate(reqs):
-            cp_assign[(leg_idx, uid)] = _pick_er_side_cp(node, side, slot_i, len(reqs))
+        assigned = _assign_side_cpoints(node, side, reqs)
+        for leg_idx, cp_id in assigned.items():
+            cp_assign[(leg_idx, uid)] = cp_id
 
     # Route shorter/straight legs first, longer detours afterward with parallel-line separation
     routed_er_pts: list[list[tuple[float, float]]] = [[] for _ in er_legs]

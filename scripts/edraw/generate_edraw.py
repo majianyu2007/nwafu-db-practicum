@@ -28,7 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from edx_writer import write_edx
 from layout_dfd import build_dfd_page
-from layout_er import build_er_page
+from layout_er import build_er_page, format_er_attributes_text
 from layout_tfd import build_tfd_page
 from model import DiagramPage
 from svg_writer import write_svg
@@ -82,6 +82,11 @@ def main(argv: list[str] | None = None) -> int:
         "--out-svg",
         default="",
         help="Output path for SVG preview (for multi-page specs, writes <stem>_p1.svg, <stem>_p2.svg, ...).",
+    )
+    parser.add_argument(
+        "--out-attrs",
+        default="",
+        help="(ER mode) Export textbook P226-227 under-figure entity/relationship attribute list (.md or .typ).",
     )
     parser.add_argument(
         "--strict",
@@ -138,8 +143,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"OK: validated {len(pages)} page(s) ({sum(len(p.nodes) for p in pages)} shapes, {sum(len(p.edges) for p in pages)} connectors).")
         return 0
 
-    if not args.out_edx and not args.out_svg:
-        print("ERROR: specify at least one of --out-edx or --out-svg (or --validate-only).", file=sys.stderr)
+    if not args.out_edx and not args.out_svg and not args.out_attrs:
+        print("ERROR: specify at least one of --out-edx, --out-svg, or --out-attrs (or --validate-only).", file=sys.stderr)
         return 1
 
     if args.out_edx:
@@ -162,6 +167,17 @@ def main(argv: list[str] | None = None) -> int:
                 p_svg = svg_base.with_name(f"{svg_base.stem}_p{idx}{svg_base.suffix or '.svg'}")
                 write_svg(page, p_svg)
                 print(f"Wrote SVG preview:   {p_svg}")
+
+    if args.out_attrs:
+        if args.mode != "er":
+            print("WARNING: --out-attrs is only applicable to --mode er; skipped.", file=sys.stderr)
+        else:
+            attrs_path = Path(args.out_attrs).expanduser()
+            attrs_path.parent.mkdir(parents=True, exist_ok=True)
+            fmt = "typ" if attrs_path.suffix.lower() == ".typ" else "md"
+            attrs_text = format_er_attributes_text(page_specs, fmt=fmt)
+            attrs_path.write_text(attrs_text, encoding="utf-8")
+            print(f"Wrote E-R attrs list: {attrs_path} ({fmt})")
 
     return 0
 

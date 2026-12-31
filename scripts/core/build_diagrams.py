@@ -363,7 +363,7 @@ def _clean_mode_orphans(
         stage_name="diagrams",
         allowed_roots=[mode_rel],
         candidate_filter=lambda rel, _e: (
-            rel.lower().endswith((".edx", ".svg"))
+            rel.lower().endswith((".edx", ".svg", ".md"))
             and (exclude_rels is None or rel not in exclude_rels)
         ),
         primary_inputs_fn=_deleted_diagram_inputs,
@@ -465,13 +465,23 @@ def build_diagrams(
                         for idx in range(1, len(bres.data["pages"]) + 1):
                             planned_targets.append(f"{mode_rel_prefix}/{bf.stem}_p{idx}.svg")
         else:
+            has_er_attrs_pre = False
             for sf in ms.active_files:
                 planned_targets.append(f"{mode_rel_prefix}/{sf.stem}.edx")
                 planned_targets.append(f"{mode_rel_prefix}/{sf.stem}.svg")
                 bres = load_json_strict_file(sf)
-                if bres.status == "READY" and isinstance(bres.data, dict) and isinstance(bres.data.get("pages"), list):
-                    for idx in range(1, len(bres.data["pages"]) + 1):
-                        planned_targets.append(f"{mode_rel_prefix}/{sf.stem}_p{idx}.svg")
+                if bres.status == "READY" and isinstance(bres.data, dict):
+                    if isinstance(bres.data.get("pages"), list):
+                        for idx in range(1, len(bres.data["pages"]) + 1):
+                            planned_targets.append(f"{mode_rel_prefix}/{sf.stem}_p{idx}.svg")
+                    if any(bool(e.get("attributes")) for e in (bres.data.get("entities") or []) if isinstance(e, dict)) or any(
+                        bool(r.get("attributes")) for r in (bres.data.get("relationships") or []) if isinstance(r, dict)
+                    ):
+                        has_er_attrs_pre = True
+            if len(single_pre) >= 2:
+                planned_targets.append(f"{mode_rel_prefix}/er_all_tabs.edx")
+                if has_er_attrs_pre:
+                    planned_targets.append(f"{mode_rel_prefix}/er_attributes.md")
 
     write_conflicts = _check_write_conflicts(ws_root, planned_targets, prev_res, stage_manifest=sm_res)
     if write_conflicts:
@@ -639,6 +649,8 @@ def build_diagrams(
                 continue
 
             # ER mode (supports specs/er/*.json and external specs/er_bundle.json)
+            # Emits per-spec standalone .edx/.svg AND (when >=2 single ER specs exist)
+            # also emits a combined multi-tab er_all_tabs.edx + textbook P226-227 er_attributes.md.
             er_targets = list(ms.active_files)
             if er_targets:
                 stage_mode_out.mkdir(parents=True, exist_ok=True)
@@ -659,6 +671,58 @@ def build_diagrams(
                     for rel_in_stage in diff_emitted(stage_mode_out, before, after):
                         dst_rel = normalize_rel_path(f"{mode_rel_prefix}/{rel_in_stage}")
                         staged_outputs.append((stage_mode_out / rel_in_stage, mode, dst_rel, _make_prov([spec_rel])))
+
+            if len(single_specs) >= 2 and not errors:
+                def _er_tab_sort_key(item: tuple[Path, dict[str, Any]]) -> tuple[int, list[int | str]]:
+                    sf, data = item
+                    role = str(data.get("role") or "").strip().lower()
+                    label = f"{data.get('page_name', '')} {data.get('title', '')}".lower()
+                    is_global = (
+                        role == "global"
+                        or sf.stem.lower() == "er_global"
+                        or "全局" in label
+                        or "global" in label
+                    )
+                    return (1 if is_global else 0, natural_key(sf.stem))
+
+                ordered_er = sorted(single_specs, key=_er_tab_sort_key)
+                has_er_attrs = any(
+                    any(bool(e.get("attributes")) for e in (d.get("entities") or []) if isinstance(e, dict))
+                    or any(bool(r.get("attributes")) for r in (d.get("relationships") or []) if isinstance(r, dict))
+                    for _, d in ordered_er
+                )
+                stage_er_all = stage_mode_out / "er_all_tabs.edx"
+                stage_er_attrs = stage_mode_out / "er_attributes.md"
+                er_bundle_payload = {"pages": [d for _, d in ordered_er]}
+                er_spec_rels = [sf.resolve().relative_to(ws_root).as_posix() for sf, _ in ordered_er]
+                with tempfile.TemporaryDirectory(prefix="nwafu_er_bundle_") as tmp:
+                    tmp_bundle = Path(tmp) / "er_all_tabs.json"
+                    write_json(tmp_bundle, er_bundle_payload)
+                    cmd = [
+                        sys.executable,
+                        str(EDRAW_SCRIPT),
+                        "--mode",
+                        "er",
+                        "--spec",
+                        str(tmp_bundle),
+                        "--out-edx",
+                        str(stage_er_all),
+                    ]
+                    if has_er_attrs:
+                        cmd.extend(["--out-attrs", str(stage_er_attrs)])
+                    if strict:
+                        cmd.append("--strict")
+                    proc = run_cmd(cmd)
+                    if proc.returncode != 0:
+                        err_msg = trim_output(proc.stderr or proc.stdout, max_lines=6)
+                        errors.append(f"[er] er_all_tabs.edx: {err_msg or f'exit {proc.returncode}'}")
+                    else:
+                        bundled_notes.append(f"ER={len(ordered_er)}p->1edx+singles")
+                        rel_all = normalize_rel_path(f"{mode_rel_prefix}/er_all_tabs.edx")
+                        staged_outputs.append((stage_er_all, mode, rel_all, _make_prov(er_spec_rels)))
+                        if has_er_attrs and stage_er_attrs.is_file() and stage_er_attrs.stat().st_size > 0:
+                            rel_attrs = normalize_rel_path(f"{mode_rel_prefix}/er_attributes.md")
+                            staged_outputs.append((stage_er_attrs, mode, rel_attrs, _make_prov(er_spec_rels)))
 
         if total_units == 0:
             for mode in ("tfd", "dfd", "er"):

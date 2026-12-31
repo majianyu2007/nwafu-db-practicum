@@ -72,6 +72,7 @@ OFFICIAL_LABELS = {
     "practicum-briefing.md": "官方宣讲PPT",
     "requirements-analysis-guide.md": "官方指南",
     "practicum-videos.md": "官方视频",
+    "conceptual-design-videos.md": "官方视频(概念设计)",
     "ch07-database-design-slides.md": "官方课件",
     "oracle-import-export.md": "官方导出导入",
     "README.md": "官方文档索引",

@@ -222,8 +222,9 @@ def build_standard_cpoints(width: float, height: float, kind: ShapeKind) -> list
             CPoint(12, 0.0, base_y * 0.72, "0", f"Height*{base_ratio * 0.72:.4f}", "left_b"),
         ]
 
-    if kind in ("tfd_action", "tfd_ledger", "tfd_card"):
-        # Centered side ports (0.50 / 0.28 / 0.72) for arrow-straight horizontal TFD flows
+    if kind in ("er_entity", "tfd_action", "tfd_ledger", "tfd_card"):
+        # Centered symmetric side ports (0.50 / 0.28 / 0.72) so horizontal E-R and TFD
+        # lines align dead-straight with diamond vertices (Height*0.50) without micro-jogs.
         return [
             CPoint(1, width * 0.5, 0.0, "Width*0.5", "0", "top"),
             CPoint(2, width, height * 0.5, "Width*1", "Height*0.5", "right"),
