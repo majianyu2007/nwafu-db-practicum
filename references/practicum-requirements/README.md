@@ -43,11 +43,13 @@
 - **参考与工具**：[`../official-docs/conceptual-design-videos.md`](../official-docs/conceptual-design-videos.md)（视频 `2.1`–`2.2` 详记）、[`../official-docs/ch07-database-design-slides.md`](../official-docs/ch07-database-design-slides.md)（§2）、[`../edraw/README.md`](../edraw/README.md)（`--mode er --out-attrs`）、[`附录教务样例`](../textbook/chapters/appendix-高校本科教务管理ER与关系模式.md)。
 
 ### 模块三：逻辑与物理结构设计
-- **逻辑设计**：
-  1. **E-R → 关系模式**：按 [`ch07` §3.1 规则](../official-docs/ch07-database-design-slides.md#31-全局-e-r-图向关系模型的-6-条官方转换规则) 转换并标清 **PK / FK**；
+- **逻辑设计（详见 [`../official-docs/logical-physical-design-videos.md`](../official-docs/logical-physical-design-videos.md)）**：
+  1. **E-R → 关系模式**：按 [`ch07` §3.1 规则](../official-docs/ch07-database-design-slides.md#31-全局-e-r-图向关系模型的-6-条官方转换规则) 与视频 `3.1` 5 条核心规则转换（实体 1 对 1 建表、`m:n` 与三元及以上多元联系一律独立建表、`1:n` 优先并入 `n` 端、`1:1` 优先并入任一端）；书面口径用**实线下划线**标主码（PK）、**波浪线**（电子排版可用上标 `FK`）标外码（FK）；
   2. **逐表 3NF 证明（必做）**：列出候选码与基本函数依赖集，证明 1NF/2NF/3NF；需分解时证明**无损连接性**与**保持函数依赖**；
-  3. **外模式（视图 View）**：说明别名、权限隔离或简化多表查询用途及基表来源。
-- **物理设计（索引）**：针对高频 `WHERE`、外键 `JOIN`、`ORDER BY`/`GROUP BY` 与唯一业务列建索引，表格列出索引名、表、列、类型与理由（PK/UNIQUE 已自动建唯一索引，勿重复）。
+  3. **外模式（视图 View）**：立足用户便利（别名、按级别隐藏敏感数据、简化复杂查询），**无固定数量硬要求**，依业务需求而定。
+- **物理设计（Oracle 19c 索引与存储，视频 `4.1`）**：
+  - **索引 5 条原则**：聚焦大表高频 `WHERE`（检索行 `< 15%`）、`ORDER BY` 排序列、外键连接列；限制单表索引数，避开小表与频繁更新列；**`PRIMARY KEY` 与 `UNIQUE` 已由 Oracle 间接自动建唯一索引，严禁重复创建**（`ORA-01408`）；表格列出索引名、表、列/表达式、类型（B-Tree / 位图 / 反向键 / 基于函数；唯一/非唯一；单列/复合）与理由。
+  - **存储结构参数**：课程环境默认使用表空间 `USERS` 与系统默认存储参数（`PCTFREE=10` 等），教师明确提示初学者勿盲目修改底层物理存储参数。
 - **工具**：[`../qa/README.md`](../qa/README.md)（Armstrong `X+` 闭包自动判定）、[`../render/README.md`](../render/README.md)、[`ch06`](../textbook/chapters/ch06-关系数据理论.md)、[`ch09`](../textbook/chapters/ch09-关系数据库存储管理.md)。
 
 ### 模块四：Oracle 19c 数据库实施

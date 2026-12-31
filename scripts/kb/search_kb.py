@@ -73,6 +73,7 @@ OFFICIAL_LABELS = {
     "requirements-analysis-guide.md": "官方指南",
     "practicum-videos.md": "官方视频",
     "conceptual-design-videos.md": "官方视频(概念设计)",
+    "logical-physical-design-videos.md": "官方视频(逻辑物理设计)",
     "ch07-database-design-slides.md": "官方课件",
     "oracle-import-export.md": "官方导出导入",
     "README.md": "官方文档索引",
