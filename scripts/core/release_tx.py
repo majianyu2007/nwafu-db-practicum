@@ -785,6 +785,9 @@ def stage_deliverables(
         er_all_tabs_cand = next((p for p in er_edx_files if p.name == "er_all_tabs.edx"), None)
         if er_all_tabs_cand is not None:
             plan["02-概念设计"].append((er_all_tabs_cand, "E-R图合集.edx"))
+            er_all_zip_rel = f"{er_out_prefix}er_all_tabs.zip"
+            if er_all_zip_rel in diag_all_candidates and (ws_root / er_all_zip_rel).is_file():
+                plan["02-概念设计"].append((ws_root / er_all_zip_rel, "E-R图合集.zip"))
 
         er_global_cand: Path | None = None
         if global_er_stem is not None:
@@ -793,6 +796,9 @@ def stage_deliverables(
             er_global_cand = next((p for p in er_edx_files if p.name == "er_global.edx"), None)
         if er_global_cand is not None:
             plan["02-概念设计"].append((er_global_cand, "全局E-R图.edx"))
+            g_png_rel = f"{er_out_prefix}{er_global_cand.stem}.png"
+            if g_png_rel in diag_all_candidates and (ws_root / g_png_rel).is_file():
+                plan["02-概念设计"].append((ws_root / g_png_rel, "全局E-R图.png"))
         local_role_stems: set[str] = set()
         for sp in diag_specs_all.er.active_files:
             sp_res = load_json_strict_file(sp)
@@ -812,6 +818,9 @@ def stage_deliverables(
             else:
                 suffix = local_edx.stem
             plan["02-概念设计"].append((local_edx, f"分E-R图_{suffix}.edx"))
+            l_png_rel = f"{er_out_prefix}{local_edx.stem}.png"
+            if l_png_rel in diag_all_candidates and (ws_root / l_png_rel).is_file():
+                plan["02-概念设计"].append((ws_root / l_png_rel, f"分E-R图_{suffix}.png"))
 
     er_attrs_rel = f"{er_out_prefix}er_attributes.md"
     if er_attrs_rel in diag_all_candidates and (ws_root / er_attrs_rel).is_file():

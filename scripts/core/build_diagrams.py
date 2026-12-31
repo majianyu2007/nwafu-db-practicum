@@ -7,6 +7,7 @@ import re
 import shutil
 import sys
 import tempfile
+import zipfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -224,6 +225,19 @@ def is_ppt_png_stale(
     if rec_hash and rec_hash != sha256_file(src_svg):
         return True
     return False
+
+
+def _has_svg_rasterizer() -> bool:
+    return bool(shutil.which("rsvg-convert")) or (bool(find_typst_bin()) and bool(shutil.which("pdftoppm")))
+
+
+def _write_deterministic_zip(src_file: Path, arcname: str, dst_zip: Path) -> None:
+    dst_zip.parent.mkdir(parents=True, exist_ok=True)
+    zi = zipfile.ZipInfo(filename=arcname, date_time=(2026, 1, 1, 0, 0, 0))
+    zi.compress_type = zipfile.ZIP_DEFLATED
+    zi.external_attr = 0o644 << 16
+    with zipfile.ZipFile(dst_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(zi, src_file.read_bytes())
 
 
 def rasterize_svg_to_png(src_svg: Path, dst_png: Path, *, dpi: int = 180) -> tuple[bool, str]:
@@ -466,9 +480,12 @@ def build_diagrams(
                             planned_targets.append(f"{mode_rel_prefix}/{bf.stem}_p{idx}.svg")
         else:
             has_er_attrs_pre = False
+            can_raster = _has_svg_rasterizer()
             for sf in ms.active_files:
                 planned_targets.append(f"{mode_rel_prefix}/{sf.stem}.edx")
                 planned_targets.append(f"{mode_rel_prefix}/{sf.stem}.svg")
+                if can_raster:
+                    planned_targets.append(f"{mode_rel_prefix}/{sf.stem}.png")
                 bres = load_json_strict_file(sf)
                 if bres.status == "READY" and isinstance(bres.data, dict):
                     if isinstance(bres.data.get("pages"), list):
@@ -480,6 +497,7 @@ def build_diagrams(
                         has_er_attrs_pre = True
             if len(single_pre) >= 2:
                 planned_targets.append(f"{mode_rel_prefix}/er_all_tabs.edx")
+                planned_targets.append(f"{mode_rel_prefix}/er_all_tabs.zip")
                 if has_er_attrs_pre:
                     planned_targets.append(f"{mode_rel_prefix}/er_attributes.md")
 
@@ -671,6 +689,12 @@ def build_diagrams(
                     for rel_in_stage in diff_emitted(stage_mode_out, before, after):
                         dst_rel = normalize_rel_path(f"{mode_rel_prefix}/{rel_in_stage}")
                         staged_outputs.append((stage_mode_out / rel_in_stage, mode, dst_rel, _make_prov([spec_rel])))
+                    if stage_svg.is_file() and _has_svg_rasterizer():
+                        stage_png = stage_mode_out / f"{spec_file.stem}.png"
+                        ok_png, _ = rasterize_svg_to_png(stage_svg, stage_png, dpi=220)
+                        if ok_png and stage_png.is_file():
+                            png_rel = normalize_rel_path(f"{mode_rel_prefix}/{spec_file.stem}.png")
+                            staged_outputs.append((stage_png, mode, png_rel, _make_prov([spec_rel])))
 
             if len(single_specs) >= 2 and not errors:
                 def _er_tab_sort_key(item: tuple[Path, dict[str, Any]]) -> tuple[int, list[int | str]]:
@@ -717,9 +741,13 @@ def build_diagrams(
                         err_msg = trim_output(proc.stderr or proc.stdout, max_lines=6)
                         errors.append(f"[er] er_all_tabs.edx: {err_msg or f'exit {proc.returncode}'}")
                     else:
-                        bundled_notes.append(f"ER={len(ordered_er)}p->1edx+singles")
+                        bundled_notes.append(f"ER={len(ordered_er)}p->1edx+zip+singles")
                         rel_all = normalize_rel_path(f"{mode_rel_prefix}/er_all_tabs.edx")
                         staged_outputs.append((stage_er_all, mode, rel_all, _make_prov(er_spec_rels)))
+                        stage_er_zip = stage_mode_out / "er_all_tabs.zip"
+                        _write_deterministic_zip(stage_er_all, "E-R图合集.edx", stage_er_zip)
+                        rel_zip = normalize_rel_path(f"{mode_rel_prefix}/er_all_tabs.zip")
+                        staged_outputs.append((stage_er_zip, mode, rel_zip, _make_prov(er_spec_rels)))
                         if has_er_attrs and stage_er_attrs.is_file() and stage_er_attrs.stat().st_size > 0:
                             rel_attrs = normalize_rel_path(f"{mode_rel_prefix}/er_attributes.md")
                             staged_outputs.append((stage_er_attrs, mode, rel_attrs, _make_prov(er_spec_rels)))
