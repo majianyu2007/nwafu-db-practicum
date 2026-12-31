@@ -44,9 +44,10 @@ DFD (dfd_*.json)
   flows     : id*(F<n>), from*, to*, label* | bidirectional(bool), dashed(bool)
 
 E-R (er_*.json)
-  root          : entities*, relationships* | title, page_name, show_attributes(bool)
+  root          : entities*, relationships* | title, page_name, role("global"|"local"), show_attributes(bool), show_attr_box(bool)
   entities      : id*, name* | weak(bool), attributes([{name*, pk, multivalued, derived}]), x, y
   relationships : id*, name*, ends*([{entity*, card*, role}]) | identifying(bool), attributes([...]), x, y
+  说明          : 当 role="local" 且 show_attributes=false 时，默认自动在图正下方生成原生纯黑白属性文本框（含主码 RTF 真下划线），与 2026-12-31 教师课堂提交要求一致；role="global" 默认不生成。
 
 TFD (tfd_*.json)
   root  : nodes*, flows*(别名 edges) | roles(别名 lanes: [{id*, name*}]), title, page_name

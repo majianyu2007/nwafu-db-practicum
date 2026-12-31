@@ -14,6 +14,7 @@ the official course package:
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
@@ -72,6 +73,30 @@ def _encode_rtf_text(text: str) -> str:
     return "".join(parts)
 
 
+_RICH_TAG_RE = re.compile(r"(<u>.*?</u>|<b>.*?</b>)", re.S)
+
+
+def _encode_rtf_rich_text(text: str, fs_half: int) -> str:
+    """Encode inline <b>...</b> and <u>...</u> runs as native Windows RichEdit RTF."""
+    out_lines: list[str] = []
+    for line in text.split("\n"):
+        segs: list[str] = []
+        for tok in _RICH_TAG_RE.split(line):
+            if not tok:
+                continue
+            if tok.startswith("<u>") and tok.endswith("</u>"):
+                inner = _encode_rtf_text(tok[3:-4])
+                segs.append(rf"\ul\f1\fs{fs_half} {inner}\ulnone")
+            elif tok.startswith("<b>") and tok.endswith("</b>"):
+                inner = _encode_rtf_text(tok[3:-4])
+                segs.append(rf"\b\f1\fs{fs_half} {inner}\b0")
+            else:
+                inner = _encode_rtf_text(tok)
+                segs.append(rf"\f1\fs{fs_half} {inner}")
+        out_lines.append("".join(segs))
+    return r"\par ".join(out_lines)
+
+
 def _build_rtf(
     text: str,
     *,
@@ -81,6 +106,7 @@ def _build_rtf(
     color: str = "#000000",
     back_color: str | None = None,
     align: str = "Center",
+    rich: bool = False,
 ) -> str:
     """Build Windows RichEdit RTF string matching Edraw 7.0 CN conventions."""
     r, g, b = _hex_to_rgb(color)
@@ -95,7 +121,7 @@ def _build_rtf(
         style_prefix += r"\ul"
         style_suffix = r"\ulnone" + style_suffix
 
-    body = _encode_rtf_text(text) if text else ""
+    body = _encode_rtf_rich_text(text, fs_half) if (rich and text) else (_encode_rtf_text(text) if text else "")
     # Font 0: Arial (Latin), Font 1: 宋体 (GBK \'cb\'ce\'cc\'e5, fcharset134)
     # Using f1 for mixed CJK/ASCII renders both crisply in Chinese Windows RichEdit.
     font_tbl = (
@@ -112,14 +138,17 @@ def _build_rtf(
         color_tbl = rf"{{\colortbl ;\red{r}\green{g}\blue{b};}}"
         bg_prefix = ""
         bg_suffix = ""
-    if body:
+    if rich and body:
+        run = rf"{bg_prefix}{body}{bg_suffix}"
+    elif body:
         run = rf"{bg_prefix}{style_prefix}\f1\fs{fs_half} {body}{style_suffix}{bg_suffix}"
     else:
         run = rf"\f1\fs{fs_half}"
+    line_sp = r"\sl276\slmult1" if rich else r"\sl240\slmult1"
     return (
         rf"{{\rtf1\ansi\ansicpg936\deff1\deflang1033\deflangfe2052{font_tbl}"
         f"\r\n{color_tbl}\r\n"
-        rf"\viewkind4\uc1\pard\li20\ri20\sl240\slmult1{align_cmd}\cf1\lang2052{run}\par"
+        rf"\viewkind4\uc1\pard\li20\ri20{line_sp}{align_cmd}\cf1\lang2052{run}\par"
         "\r\n}"
     )
 
@@ -218,6 +247,7 @@ def _text_block_xml(
     h_formula: str = "",
     gpin_x_formula: str = "",
     gpin_y_formula: str = "",
+    rich: bool = False,
 ) -> str:
     rtf = _build_rtf(
         text,
@@ -227,6 +257,7 @@ def _text_block_xml(
         color=color,
         back_color="#FFFFFF" if back_halo else None,
         align=align_h,
+        rich=rich,
     )
     tmask = 32768 if back_halo else 0
     fweight = 700 if bold else 400
@@ -424,6 +455,7 @@ def _serialize_node(node: NodeShape) -> str:
         "er_entity": ("Entity", "实体"),
         "er_relationship": ("Relationship", "联系"),
         "er_attribute": ("Attribute", "属性"),
+        "er_attr_box": ("Text Box", "属性说明文本框"),
         "tfd_lane": ("Swimlane", "泳道"),
         "tfd_actor": ("Actor", "业务单位"),
         "tfd_action": ("Action", "操作"),
@@ -760,6 +792,16 @@ def _serialize_node(node: NodeShape) -> str:
                 1, node.label, width=w - cut * 0.6 - 10, height=h - 8,
                 gpin_x=w * 0.5 + cut * 0.15, gpin_y=h * 0.5,
                 font_pt=node.font_size, bold=node.bold, color="#000000",
+            )
+        )
+    elif node.kind == "er_attr_box":
+        geoms.append(_rect_geometry(w, h))
+        texts.append(
+            _text_block_xml(
+                1, node.label, width=max(40.0, w - 20.0), height=max(20.0, h - 12.0),
+                gpin_x=w * 0.5, gpin_y=h * 0.5,
+                font_pt=node.font_size, bold=False, color="#000000",
+                align_h="Left", align_v="Middle", rich=True,
             )
         )
     elif node.kind == "label":

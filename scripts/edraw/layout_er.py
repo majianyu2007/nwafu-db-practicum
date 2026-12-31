@@ -59,28 +59,87 @@ def _wrap_er_label(name: str, max_chars: int) -> str:
 def _size_entity(name: str) -> tuple[str, float, float]:
     wrapped = _wrap_er_label(name, 6)
     lines = wrapped.splitlines() or [name]
-    max_tw = max(estimate_text_width(ln, 12.0) for ln in lines)
-    w = max(106.0, min(176.0, max_tw + 32.0))
-    h = 52.0 if len(lines) == 1 else 62.0
+    max_tw = max(estimate_text_width(ln, 11.5) for ln in lines)
+    w = max(94.0, min(162.0, max_tw + 26.0))
+    h = 48.0 if len(lines) == 1 else 58.0
     return (wrapped, w, h)
 
 
 def _size_rel(name: str) -> tuple[str, float, float]:
     wrapped = _wrap_er_label(name, 4)
     lines = wrapped.splitlines() or [name]
-    max_tw = max(estimate_text_width(ln, 11.5) for ln in lines)
+    max_tw = max(estimate_text_width(ln, 11.0) for ln in lines)
     if len(lines) == 1:
-        w = max(112.0, min(186.0, max_tw * 1.48 + 38.0))
-        h = 66.0
+        w = max(96.0, min(166.0, max_tw * 1.32 + 30.0))
+        h = 54.0
     else:
-        w = max(124.0, min(192.0, max_tw * 1.72 + 42.0))
-        h = 78.0
+        w = max(108.0, min(176.0, max_tw * 1.52 + 34.0))
+        h = 68.0
     return (wrapped, w, h)
 
 
 def _size_attr(name: str) -> tuple[float, float]:
-    w = max(84.0, min(172.0, estimate_text_width(name, 10.5) + 30.0))
-    return (w, 42.0)
+    w = max(62.0, min(156.0, estimate_text_width(name, 10.0) + 22.0))
+    return (w, 34.0)
+
+
+def _build_er_attr_box_lines(
+    entities: list[dict[str, Any]],
+    relationships: list[dict[str, Any]],
+    max_chars: int = 44,
+) -> list[str]:
+    """Build wrapped rich-text lines (inline <b> / <u>) for the below-diagram attribute box."""
+    lines: list[str] = []
+    has_pk = False
+
+    def _emit_group(prefix_rich: str, prefix_plain: str, raw_attrs: list[Any]) -> None:
+        nonlocal has_pk
+        tokens: list[tuple[str, str]] = []
+        for raw_a in raw_attrs:
+            a = _normalize_attr_item(raw_a)
+            aname = str(a.get("name", "")).strip()
+            if not aname:
+                continue
+            pk = bool(a.get("pk", False))
+            if pk:
+                has_pk = True
+                tokens.append((f"<u>{aname}</u>", aname))
+            else:
+                tokens.append((aname, aname))
+        if not tokens:
+            return
+        cur_rich = prefix_rich
+        cur_plain = prefix_plain
+        first_tok = True
+        for rich_tok, plain_tok in tokens:
+            sep = "" if first_tok else "，"
+            if not first_tok and len(cur_plain) + len(sep) + len(plain_tok) > max_chars:
+                lines.append(cur_rich + "，")
+                cur_rich = "　　" + rich_tok
+                cur_plain = "　　" + plain_tok
+            else:
+                cur_rich += sep + rich_tok
+                cur_plain += sep + plain_tok
+            first_tok = False
+        lines.append(cur_rich)
+
+    for e in entities:
+        attrs = list(e.get("attributes") or [])
+        if not attrs:
+            continue
+        ename = str(e.get("name") or e.get("id") or "").strip()
+        _emit_group(f"<b>{ename}</b>实体的属性：", f"{ename}实体的属性：", attrs)
+
+    for r in relationships:
+        attrs = list(r.get("attributes") or [])
+        if not attrs:
+            continue
+        rname = str(r.get("name") or r.get("id") or "").strip()
+        _emit_group(f"<b>{rname}</b>联系的属性：", f"{rname}联系的属性：", attrs)
+
+    if lines and has_pk:
+        lines.append("注：带下划线的属性为主码。")
+    return lines
 
 
 def _normalize_attr_item(attr: Any) -> dict[str, Any]:
@@ -571,9 +630,10 @@ def _place_skeleton_grid(
                 dist_p = abs(nx - tx) + abs(ny - ty)
                 is_diag = 1 if (nx != tx and ny != ty) else 0
                 ap = _aspect_penalty(occ_list + [(nx, ny)])
+                ap_w = 0.6 if len(occ_list) <= 8 else 2.2
                 center_d = abs(nx - cx_occ) * 0.22 + abs(ny - cy_occ) * 0.22
-                # Slightly favor cardinal adjacency (orthogonal lines!) and balanced 4:3~16:10 box
-                score = dist_p * 2.2 + is_diag * 2.8 + ap * 2.4 + center_d
+                # Strongly favor cardinal straight lines over diagonal bends, plus balanced canvas ratio
+                score = dist_p * 2.2 + is_diag * 8.5 + ap * ap_w + center_d
                 if score < best_score:
                     best_score = score
                     best_xy = (nx, ny)
@@ -624,7 +684,7 @@ def _place_skeleton_grid(
                 for v in adj[uid]:
                     vx, vy = cur_pos[v]
                     d2 = (gx - vx) ** 2 + (gy - vy) ** 2
-                    diag_pen = 1.4 if (gx != vx and gy != vy) else 0.0
+                    diag_pen = 8.5 if (gx != vx and gy != vy) else 0.0
                     edge_c += d2 + diag_pen
 
                 between_pen = 0.0
@@ -655,7 +715,8 @@ def _place_skeleton_grid(
                 min_y = min(y for _, y in keys)
                 max_y = max(y for _, y in keys)
                 area_c = (max_x - min_x + 1) * (max_y - min_y + 1) * 0.16
-                return edge_c + between_pen + area_c + _aspect_penalty(keys) * 1.6
+                ap_w = 0.45 if len(cur_pos) <= 9 else 1.6
+                return edge_c + between_pen + area_c + _aspect_penalty(keys) * ap_w
 
             for _ in range(10):
                 changed = False
@@ -1538,8 +1599,8 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         node = NodeShape(
             uid=eid, edraw_id=next_id, kind="er_entity",
             x=sx, y=sy, width=w, height=h, label=wrapped_name,
-            fill=_FILL_ENTITY, stroke=_STROKE_DARK, stroke_width=1.8,
-            double_border=bool(e.get("weak", False)), bold=True, font_size=12.0,
+            fill=_FILL_ENTITY, stroke=_STROKE_DARK, stroke_width=1.25,
+            double_border=bool(e.get("weak", False)), bold=False, font_size=11.5,
             cpoints=build_standard_cpoints(w, h, "er_entity"),
         )
         next_id += 1
@@ -1558,8 +1619,8 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         node = NodeShape(
             uid=rid, edraw_id=next_id, kind="er_relationship",
             x=sx, y=sy, width=w, height=h, label=wrapped_name,
-            fill=_FILL_REL, stroke=_STROKE_DARK, stroke_width=1.8,
-            double_border=bool(r.get("identifying", False)), bold=True, font_size=11.5,
+            fill=_FILL_REL, stroke=_STROKE_DARK, stroke_width=1.25,
+            double_border=bool(r.get("identifying", False)), bold=False, font_size=11.0,
             cpoints=build_standard_cpoints(w, h, "er_relationship"),
         )
         next_id += 1
@@ -1647,9 +1708,9 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
                 uid=auid, edraw_id=next_id, kind="er_attribute",
                 x=ax, y=ay, width=aw, height=ah, label=aname,
                 fill=_FILL_ATTR_PK if pk else _FILL_ATTR,
-                stroke=_STROKE_DARK, stroke_width=1.6,
+                stroke=_STROKE_DARK, stroke_width=1.1,
                 dashed=derived, double_border=multivalued,
-                underline=pk, bold=pk, font_size=10.5,
+                underline=pk, bold=False, font_size=10.0,
                 cpoints=build_standard_cpoints(aw, ah, "er_attribute"),
             )
             next_id += 1
@@ -1670,7 +1731,7 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
         if attr_nodes:
             _compact_grid_bands(fixed_nodes, attr_nodes, parent_by_attr, grid_pos, pad_x=32.0, pad_y=22.0)
         else:
-            _compact_grid_bands(fixed_nodes, [], {}, grid_pos, pad_x=58.0, pad_y=50.0)
+            _compact_grid_bands(fixed_nodes, [], {}, grid_pos, pad_x=46.0, pad_y=38.0)
 
     # 4. Pre-plan Entity <-> Relationship orthogonal edges BEFORE final attribute relaxation
     #    Detect self-relationships (same entity twice on one diamond) for clean parallel same-side routing;
@@ -1897,7 +1958,7 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
                 end_arrow=False,
                 begin_arrow=False,
                 stroke="#000000",
-                stroke_width=1.7,
+                stroke_width=1.15,
                 font_size=10.5,
             )
         )
@@ -1921,30 +1982,80 @@ def build_er_page(spec: dict[str, Any], *, id_start: int = 1000) -> DiagramPage:
                 end_arrow=False,
                 begin_arrow=False,
                 stroke="#000000",
-                stroke_width=1.4,
+                stroke_width=1.0,
             )
         )
         next_id += 1
 
-    # 6. Page dimensions & centered title (tight margins)
+    # 6. Page dimensions, optional below-diagram attribute text box (local ER), & centered title
     max_x = max(
         [n.right for n in all_nodes] + [p[0] for e in edges for p in e.points] + [b[2] for b in placed_cards],
-        default=720.0,
+        default=680.0,
     )
     max_y = max(
         [n.bottom for n in all_nodes] + [p[1] for e in edges for p in e.points] + [b[3] for b in placed_cards],
-        default=420.0,
+        default=360.0,
     )
-    page_w = max(720.0, max_x + 32.0)
-    page_h = max(360.0, max_y + 32.0)
+
+    role_val = str(spec.get("role", "")).strip().lower()
+    is_global = (role_val == "global") or ("全局" in title) or ("global" in page_name.lower())
+    raw_show_attr_box = spec.get("show_attr_box")
+    show_attr_box = bool(raw_show_attr_box) if raw_show_attr_box is not None else (not show_attrs and not is_global)
+    attr_box_lines = _build_er_attr_box_lines(entities, relationships) if show_attr_box else []
+
+    page_w = max(680.0, max_x + 32.0)
+    if attr_box_lines:
+        attr_font_pt = 10.0
+        attr_font_px = attr_font_pt * 1.333
+        plain_lines = [ln.replace("<b>", "").replace("</b>", "").replace("<u>", "").replace("</u>", "") for ln in attr_box_lines]
+        need_box_w = max(estimate_text_width(pl, attr_font_pt) for pl in plain_lines) + 34.0
+        box_w = max(min(max_x - 32.0, 740.0), min(760.0, need_box_w))
+        page_w = max(page_w, box_w + 64.0)
+        # Center the skeleton horizontally on the final page width for balanced visual framing
+        diag_span_w = max_x - 32.0
+        extra_x = (page_w - 64.0 - diag_span_w) * 0.5
+        if extra_x > 2.0:
+            for n in all_nodes:
+                n.x += extra_x
+            for e in edges:
+                e.points = [(px + extra_x, py) for px, py in e.points]
+                if e.begin_label_pos is not None:
+                    e.begin_label_pos = (e.begin_label_pos[0] + extra_x, e.begin_label_pos[1])
+                if e.end_label_pos is not None:
+                    e.end_label_pos = (e.end_label_pos[0] + extra_x, e.end_label_pos[1])
+                if e.label_pos is not None:
+                    e.label_pos = (e.label_pos[0] + extra_x, e.label_pos[1])
+        box_h = len(attr_box_lines) * (attr_font_px * 1.52) + 22.0
+        box_top = max_y + 24.0
+        all_nodes.append(
+            NodeShape(
+                uid="__attr_box__",
+                edraw_id=next_id,
+                kind="er_attr_box",
+                x=page_w * 0.5,
+                y=box_top + box_h * 0.5,
+                width=box_w,
+                height=box_h,
+                label="\n".join(attr_box_lines),
+                fill="#FFFFFF",
+                stroke="#000000",
+                stroke_width=0.95,
+                bold=False,
+                font_size=attr_font_pt,
+            )
+        )
+        next_id += 1
+        max_y = box_top + box_h
+
+    page_h = max(340.0, max_y + 32.0)
 
     if title:
         all_nodes.append(
             NodeShape(
                 uid="__title__", edraw_id=next_id, kind="label",
                 x=page_w * 0.5, y=30.0,
-                width=max(420.0, estimate_text_width(title, 15.5) + 40.0),
-                height=34.0, label=title, bold=True, font_size=15.5,
+                width=max(420.0, estimate_text_width(title, 15.0) + 40.0),
+                height=34.0, label=title, bold=True, font_size=15.0,
             )
         )
         next_id += 1

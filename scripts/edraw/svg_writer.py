@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
@@ -35,6 +36,76 @@ def _svg_text_width_px(text: str, font_px: float) -> float:
         else:
             w += font_px * 0.56
     return w
+
+
+_SVG_RICH_TAG_RE = re.compile(r"(<u>.*?</u>|<b>.*?</b>)", re.S)
+
+
+def _svg_rich_width_px(text: str, font_px: float) -> float:
+    """Exact glyph-advance width estimate for CJK Songti/SimSun rich text underline alignment."""
+    w = 0.0
+    for ch in text:
+        o = ord(ch)
+        if o >= 0x2E80:
+            w += font_px * 1.00
+        elif ch in "WM@#%&":
+            w += font_px * 0.78
+        elif ch in "ilI1.,:;|! ":
+            w += font_px * 0.32
+        else:
+            w += font_px * 0.54
+    return w
+
+
+def _svg_rich_text_lines(
+    x: float,
+    y: float,
+    text: str,
+    *,
+    font_px: float,
+    color: str = "#000000",
+) -> str:
+    """Render left-aligned multiline rich text with inline <b> and crisp explicit <u> underlines."""
+    lines = text.splitlines() or [""]
+    line_h = font_px * 1.52
+    start_y = y - (len(lines) - 1) * line_h * 0.5
+    out: list[str] = []
+    for i, line in enumerate(lines):
+        ly = start_y + i * line_h
+        tspans: list[str] = []
+        ul_spans: list[tuple[float, float]] = []
+        cur_x = x
+        for tok in _SVG_RICH_TAG_RE.split(line):
+            if not tok:
+                continue
+            if tok.startswith("<u>") and tok.endswith("</u>"):
+                inner = tok[3:-4]
+                seg_w = _svg_rich_width_px(inner, font_px)
+                tspans.append(f"<tspan>{xml_escape(inner)}</tspan>")
+                ul_spans.append((cur_x, cur_x + seg_w))
+                cur_x += seg_w
+            elif tok.startswith("<b>") and tok.endswith("</b>"):
+                inner = tok[3:-4]
+                seg_w = _svg_rich_width_px(inner, font_px)
+                tspans.append(f'<tspan font-weight="700">{xml_escape(inner)}</tspan>')
+                cur_x += seg_w
+            else:
+                seg_w = _svg_rich_width_px(tok, font_px)
+                tspans.append(f"<tspan>{xml_escape(tok)}</tspan>")
+                cur_x += seg_w
+        out.append(
+            f'<text x="{_fmt(x)}" y="{_fmt(ly)}" text-anchor="start" '
+            f'dominant-baseline="central" font-family="{_CJK_FONT_STACK}" '
+            f'font-size="{_fmt(font_px)}" font-weight="400" '
+            f'fill="{color}">{"".join(tspans)}</text>'
+        )
+        uy = ly + font_px * 0.56
+        for ux0, ux1 in ul_spans:
+            out.append(
+                f'<line x1="{_fmt(ux0)}" y1="{_fmt(uy)}" x2="{_fmt(ux1)}" y2="{_fmt(uy)}" '
+                f'stroke="{color}" stroke-width="0.95"/>'
+            )
+    return "\n  ".join(out)
 
 
 def _svg_text_lines(
@@ -396,6 +467,17 @@ def _render_node(node: NodeShape) -> str:
             "  " + _svg_text_lines(
                 node.x + cut * 0.15, node.y, node.label,
                 font_px=font_px, bold=node.bold,
+            )
+        )
+
+    elif node.kind == "er_attr_box":
+        parts.append(
+            f'  <rect x="{_fmt(l)}" y="{_fmt(t)}" width="{_fmt(w)}" height="{_fmt(h)}" '
+            f'fill="{node.fill}" stroke="{node.stroke}" stroke-width="{_fmt(node.stroke_width)}"{dash}/>'
+        )
+        parts.append(
+            "  " + _svg_rich_text_lines(
+                l + 14.0, node.y, node.label, font_px=font_px, color="#000000",
             )
         )
 

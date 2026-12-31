@@ -14,6 +14,7 @@ ShapeKind = Literal[
     "er_entity",         # Rectangle (optionally weak double rectangle)
     "er_relationship",   # Diamond (optionally identifying double diamond)
     "er_attribute",      # Ellipse (optionally pk underlined, multivalued double, derived dashed)
+    "er_attr_box",       # Below-diagram attribute description text box (rich inline PK underline)
     "tfd_lane",          # Horizontal role/department swimlane band with left header
     "tfd_actor",         # Circle: business actor / department / external unit
     "tfd_action",        # Standalone rectangular action box (NWAFU 领料 style)
@@ -223,9 +224,9 @@ def build_standard_cpoints(width: float, height: float, kind: ShapeKind) -> list
         ]
 
     if kind == "er_entity":
-        # Centered symmetric side ports (0.50 / 0.20 / 0.80) so horizontal E-R lines
+        # Centered symmetric side ports (0.50 / 0.19 / 0.81) so horizontal E-R lines
         # align dead-straight with diamond vertices (Height*0.50) AND adjacent parallel
-        # entity legs stay >= 15.6px apart (> 14px double-line threshold on 52px entities).
+        # entity legs stay >= 14.88px apart (> 14px double-line threshold on 48px entities).
         return [
             CPoint(1, width * 0.5, 0.0, "Width*0.5", "0", "top"),
             CPoint(2, width, height * 0.5, "Width*1", "Height*0.5", "right"),
@@ -233,12 +234,12 @@ def build_standard_cpoints(width: float, height: float, kind: ShapeKind) -> list
             CPoint(4, 0.0, height * 0.5, "0", "Height*0.5", "left"),
             CPoint(5, width * 0.28, 0.0, "Width*0.28", "0", "top_l"),
             CPoint(6, width * 0.72, 0.0, "Width*0.72", "0", "top_r"),
-            CPoint(7, width, height * 0.20, "Width*1", "Height*0.20", "right_t"),
-            CPoint(8, width, height * 0.80, "Width*1", "Height*0.80", "right_b"),
+            CPoint(7, width, height * 0.19, "Width*1", "Height*0.19", "right_t"),
+            CPoint(8, width, height * 0.81, "Width*1", "Height*0.81", "right_b"),
             CPoint(9, width * 0.28, height, "Width*0.28", "Height*1", "bottom_l"),
             CPoint(10, width * 0.72, height, "Width*0.72", "Height*1", "bottom_r"),
-            CPoint(11, 0.0, height * 0.20, "0", "Height*0.20", "left_t"),
-            CPoint(12, 0.0, height * 0.80, "0", "Height*0.80", "left_b"),
+            CPoint(11, 0.0, height * 0.19, "0", "Height*0.19", "left_t"),
+            CPoint(12, 0.0, height * 0.81, "0", "Height*0.81", "left_b"),
         ]
 
     if kind in ("tfd_action", "tfd_ledger", "tfd_card"):

@@ -199,18 +199,23 @@ class TestEdrawRound2Fixes(unittest.TestCase):
             ET.fromstring(edx)
             _assert_strict_monochrome(self, svg, edx, page.name)
 
-            # Node titles >= 11pt (renders >= 14px in SVG) and strokes >= 1.6px (except lane border/title)
+            # Node titles and strokes: DFD/TFD >= 11.5pt / 1.6px; E-R textbook fine-line >= 11.0pt / 1.1px
             for node in page.nodes:
-                if node.kind in ("label", "dfd_boundary", "tfd_lane", "er_attribute"):
+                if node.kind in ("label", "dfd_boundary", "tfd_lane", "er_attribute", "er_attr_box"):
                     continue
-                self.assertGreaterEqual(node.font_size, 11.5, f"{page.name}:{node.uid} font too small")
-                self.assertGreaterEqual(node.stroke_width, 1.6, f"{page.name}:{node.uid} stroke too thin")
+                if node.kind in ("er_entity", "er_relationship"):
+                    self.assertGreaterEqual(node.font_size, 11.0, f"{page.name}:{node.uid} font too small")
+                    self.assertGreaterEqual(node.stroke_width, 1.1, f"{page.name}:{node.uid} stroke too thin")
+                else:
+                    self.assertGreaterEqual(node.font_size, 11.5, f"{page.name}:{node.uid} font too small")
+                    self.assertGreaterEqual(node.stroke_width, 1.6, f"{page.name}:{node.uid} stroke too thin")
 
             # Edge labels >= 10pt (~12.4px SVG)
             for edge in page.edges:
                 if edge.label or edge.begin_label or edge.end_label:
                     self.assertGreaterEqual(edge.font_size, 10.0)
-                    self.assertGreaterEqual(edge.stroke_width, 1.6)
+                    min_ew = 1.0 if page is er_page else 1.6
+                    self.assertGreaterEqual(edge.stroke_width, min_ew)
 
     def test_edx_opaque_white_label_background(self) -> None:
         dfd_page = build_dfd_page(_sample_dfd_multi_store())
@@ -1233,6 +1238,51 @@ class TestEdrawRound2Fixes(unittest.TestCase):
                         for seg in s1:
                             ph, _ = _seg_parallel_conflict(seg[0], seg[1], s2, min_pitch=14.0)
                             self.assertEqual(ph, 0, f"diag_spec parallel hug: {er_edges[i].from_uid}-{er_edges[i].to_uid} vs {er_edges[j].from_uid}-{er_edges[j].to_uid}")
+
+    def test_er_local_below_diagram_attribute_textbox(self) -> None:
+        """Local skeleton E-R diagrams auto-render a clean below-diagram attribute text box with native PK underlines."""
+        local_spec = {
+            "title": "课程预约域——分 E-R 图",
+            "page_name": "分ER-课程",
+            "role": "local",
+            "show_attributes": False,
+            "entities": [
+                {"id": "stu", "name": "学生", "attributes": [{"name": "学号", "pk": True}, {"name": "姓名"}, {"name": "性别"}]},
+                {"id": "crs", "name": "课程", "attributes": [{"name": "课程号", "pk": True}, {"name": "课程名"}, {"name": "学分"}]},
+            ],
+            "relationships": [
+                {
+                    "id": "r_sc",
+                    "name": "选修",
+                    "ends": [{"entity": "stu", "card": "m"}, {"entity": "crs", "card": "n"}],
+                    "attributes": [{"name": "选课号", "pk": True}, {"name": "成绩"}],
+                }
+            ],
+        }
+        page = build_er_page(local_spec)
+        self.assertEqual(page.errors, [])
+        box_nodes = [n for n in page.nodes if n.kind == "er_attr_box"]
+        self.assertEqual(len(box_nodes), 1)
+        box = box_nodes[0]
+        self.assertIn("学生</b>实体的属性：<u>学号</u>", box.label)
+        self.assertIn("选修</b>联系的属性：<u>选课号</u>", box.label)
+        diag_bottom = max(n.bottom for n in page.nodes if n.kind in ("er_entity", "er_relationship"))
+        self.assertGreater(box.top, diag_bottom + 12.0)
+
+        svg = build_svg(page)
+        edx = build_edx_xml([page])
+        ET.fromstring(svg)
+        ET.fromstring(edx)
+        _assert_strict_monochrome(self, svg, edx, "LocalAttrBox")
+        # Native RTF underline inside .edx and explicit crisp underline <line> inside .svg
+        self.assertIn(r"\ul\f1", edx)
+        self.assertIn(r"\ulnone", edx)
+        self.assertIn('stroke-width="0.95"', svg)
+
+        # Global E-R diagram must stay pure skeleton (no bottom attribute text box by default)
+        global_spec = dict(local_spec, title="全局 E-R 图", page_name="GlobalER", role="global")
+        gpage = build_er_page(global_spec)
+        self.assertEqual([n for n in gpage.nodes if n.kind == "er_attr_box"], [])
 
 
 if __name__ == "__main__":
